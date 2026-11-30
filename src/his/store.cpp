@@ -70,7 +70,7 @@ constexpr std::array migrations{schema_v1};
 constexpr std::uint64_t event_trim_interval = 10000;
 constexpr std::int64_t us_per_day = 24LL * 60 * 60 * G_USEC_PER_SEC;
 constexpr std::int64_t ns_per_second = 1000000000;
-enum class Gap : std::uint8_t { OVERFLOW, PAUSE, NOT_RUNNING, HIS_BACKLOG };
+enum class Gap : std::uint8_t { OVERFLOW, PAUSE, NOT_RUNNING, HIS_BACKLOG, SCAN_INCOMPLETE };
 
 struct SqlError {
     int code;
@@ -421,7 +421,7 @@ class Store::Impl {
     }
 
     Capture capture(const std::string &path, Origin origin, const std::function<void()> &after_copy,
-                    bool defer_retry, std::optional<std::uint64_t> baseline_bytes) {
+                    bool defer_retry, std::optional<BaselineSource> baseline) {
         const auto valid = core::validate_absolute(path);
         if (!valid) {
             throw valid.error();
@@ -436,11 +436,11 @@ class Store::Impl {
             throw no_space();
         }
 
-        auto capture = capture_once(path, origin, after_copy, baseline_bytes);
+        auto capture = capture_once(path, origin, after_copy, baseline);
         if (capture.changed && !defer_retry) {
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(options_.limits.capture_delay_ms));
-            capture = capture_once(path, origin, after_copy, baseline_bytes);
+            capture = capture_once(path, origin, after_copy, baseline);
         }
         return capture;
     }
@@ -452,6 +452,11 @@ class Store::Impl {
             close.bind(1, g_get_real_time());
             close.run();
         });
+    }
+
+    void note_incomplete_scan(const std::string &root, std::int64_t started_at_us) {
+        const auto ended_at_us = std::max(started_at_us, g_get_real_time());
+        transaction([&] { add_gap(Gap::SCAN_INCOMPLETE, started_at_us, ended_at_us, root); });
     }
 
     void note_pause(bool paused, std::int64_t at) {
@@ -908,8 +913,10 @@ class Store::Impl {
 
     Capture capture_once(const std::string &path, Origin origin,
                          const std::function<void()> &after_copy,
-                         std::optional<std::uint64_t> baseline_bytes) {
-        const UniqueFd source(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+                         std::optional<BaselineSource> baseline) {
+        const UniqueFd source(openat(baseline ? baseline->parent_fd : AT_FDCWD,
+                                     baseline ? baseline->name : path.c_str(),
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
         if (!source) {
             if (origin != Origin::PRE_RESTORE &&
                 (errno == ENOENT || errno == ENOTDIR || errno == ELOOP || errno == EACCES)) {
@@ -923,8 +930,9 @@ class Store::Impl {
             file_error("fstat capture source", path);
         }
         auto limit = std::min(options_.limits.max_file_bytes, max_content_bytes);
-        if (baseline_bytes) {
-            limit = std::min({limit, options_.limits.baseline_max_file_bytes, *baseline_bytes});
+        if (baseline) {
+            limit =
+                std::min({limit, options_.limits.baseline_max_file_bytes, baseline->bytes_left});
         }
         if (!S_ISREG(before.st_mode)) {
             if (origin == Origin::PRE_RESTORE) {
@@ -1238,13 +1246,19 @@ core::Status Store::record(const std::vector<core::EventPtr> &events,
 }
 core::Result<Capture> Store::capture(const std::string &path, Origin origin,
                                      const std::function<void()> &after_copy, bool defer_retry,
-                                     std::optional<std::uint64_t> baseline_bytes) {
+                                     std::optional<BaselineSource> baseline) {
     return impl_->result<Capture>(
-        [&] { return impl_->capture(path, origin, after_copy, defer_retry, baseline_bytes); });
+        [&] { return impl_->capture(path, origin, after_copy, defer_retry, baseline); });
 }
 core::Status Store::start_scan() {
     return impl_->result<void>([&]() -> core::Status {
         impl_->start_scan();
+        return {};
+    });
+}
+core::Status Store::note_incomplete_scan(const std::string &root, std::int64_t started_at_us) {
+    return impl_->result<void>([&]() -> core::Status {
+        impl_->note_incomplete_scan(root, started_at_us);
         return {};
     });
 }

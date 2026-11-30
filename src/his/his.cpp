@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <filesystem>
+#include <dirent.h>
+#include <fcntl.h>
 #include <future>
 #include <map>
 #include <string_view>
@@ -19,13 +21,13 @@
 #include <glibmm/miscutils.h>
 #include <sys/stat.h>
 
+#include "core/fd.hpp"
 #include "core/path.hpp"
 
 namespace filescope::his {
 
 namespace {
 
-namespace disk = std::filesystem;
 using core::ErrorCode;
 using internal::Backlog;
 using internal::Store;
@@ -36,12 +38,30 @@ struct Batch {
     std::optional<Backlog> drop;
 };
 
+constexpr std::size_t max_scan_depth = 256;
+
+struct DirectoryCloser {
+    void operator()(DIR *directory) const noexcept { closedir(directory); }
+};
+
+struct ScanDirectory {
+    std::string path;
+    std::unique_ptr<DIR, DirectoryCloser> stream;
+};
+
 struct Scan {
-    disk::recursive_directory_iterator cursor;
+    std::string root;
     bool recursive;
     std::uint32_t files_left;
     std::uint64_t bytes_left;
+    std::vector<ScanDirectory> stack;
+    std::int64_t started_at_us = 0;
+    bool incomplete = false;
 };
+
+bool scan_error(int error) {
+    return error != 0 && error != EACCES && error != EPERM && error != ENOENT && error != ENOTDIR;
+}
 
 template <typename Callback, typename... Args> void deliver(Callback &callback, Args &&...args) {
     try {
@@ -201,7 +221,7 @@ class History::Impl {
             if (!core::validate_absolute(root) || !ensure_recovery()) {
                 return;
             }
-            const auto path = core::canonicalize(root);
+            auto path = core::canonicalize(root);
             const auto started = store.start_scan();
             if (!started) {
                 write_failed(started.error(), std::nullopt);
@@ -210,16 +230,11 @@ class History::Impl {
             if (internal::excluded_tree(path, options_.data_dir)) {
                 return;
             }
-            std::error_code error;
-            if (!disk::is_directory(disk::symlink_status(path, error))) {
-                return;
-            }
-            disk::recursive_directory_iterator cursor(
-                path, disk::directory_options::skip_permission_denied, error);
-            if (cursor != disk::recursive_directory_iterator{}) {
-                scans_.push_back({std::move(cursor), recursive, options_.limits.baseline_max_files,
-                                  options_.limits.baseline_max_bytes});
-            }
+            scans_.push_back({std::move(path),
+                              recursive,
+                              options_.limits.baseline_max_files,
+                              options_.limits.baseline_max_bytes,
+                              {}});
         });
     }
 
@@ -262,6 +277,15 @@ class History::Impl {
 
     void set_fault(testing::FaultPoint point) {
         enqueue([point](Store &store) { store.set_fault(point); });
+    }
+
+    void set_scan_hooks(std::function<int(const std::string &)> before_open,
+                        std::function<void(const std::string &)> after_open) {
+        enqueue([this, before = std::move(before_open),
+                 after = std::move(after_open)](Store &) mutable {
+            before_scan_open_ = std::move(before);
+            after_scan_open_ = std::move(after);
+        });
     }
 
     void flush() {
@@ -472,37 +496,103 @@ class History::Impl {
         finish_capture(std::move(result));
     }
 
+    int open_scan_directory(Scan &scan, int parent, const char *name, const std::string &path) {
+        if (before_scan_open_) {
+            const auto error = before_scan_open_(path);
+            if (error != 0) {
+                return error;
+            }
+        }
+        core::UniqueFd fd;
+        do {
+            fd.reset(openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        } while (!fd && errno == EINTR);
+        if (!fd) {
+            return errno;
+        }
+        std::unique_ptr<DIR, DirectoryCloser> stream(fdopendir(fd.get()));
+        if (!stream) {
+            return errno;
+        }
+        fd.release();
+        if (after_scan_open_) {
+            after_scan_open_(path);
+        }
+        scan.stack.push_back({path, std::move(stream)});
+        return 0;
+    }
+
+    void finish_scan() {
+        const auto &scan = scans_.front();
+        if (scan.incomplete) {
+            const auto result = store_.note_incomplete_scan(scan.root, scan.started_at_us);
+            if (!result) {
+                write_failed(result.error(), std::nullopt);
+            } else {
+                write_succeeded();
+            }
+        }
+        scans_.pop_front();
+    }
+
     void scan_step() {
         auto &scan = scans_.front();
-        if (scan.cursor == disk::recursive_directory_iterator{} || scan.files_left == 0 ||
-            scan.bytes_left == 0) {
-            scans_.pop_front();
+        if (scan.started_at_us == 0) {
+            scan.started_at_us = g_get_real_time();
+            scan.incomplete =
+                open_scan_directory(scan, AT_FDCWD, scan.root.c_str(), scan.root) != 0;
+        }
+        if (scan.stack.empty() || scan.files_left == 0 || scan.bytes_left == 0) {
+            finish_scan();
             return;
         }
-        const auto path = scan.cursor->path().string();
-        struct stat info {};
-        const bool present = lstat(path.c_str(), &info) == 0;
-        if (!scan.recursive || !present || !S_ISDIR(info.st_mode) ||
-            internal::excluded_tree(path, options_.data_dir)) {
-            scan.cursor.disable_recursion_pending();
+        const auto &directory = scan.stack.back();
+        errno = 0;
+        const auto *entry = readdir(directory.stream.get());
+        if (entry == nullptr) {
+            scan.incomplete |= scan_error(errno);
+            scan.stack.pop_back();
+            return;
         }
-        std::error_code error;
-        scan.cursor.increment(error);
+        const std::string_view name(entry->d_name);
+        if (name == "." || name == "..") {
+            return;
+        }
+        const int parent = dirfd(directory.stream.get());
+        struct stat info {};
+        if (fstatat(parent, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            scan.incomplete |= scan_error(errno);
+            return;
+        }
+        if (S_ISDIR(info.st_mode)) {
+            const auto path = core::path_join(directory.path, entry->d_name);
+            if (scan.recursive && !internal::excluded_tree(path, options_.data_dir)) {
+                if (scan.stack.size() > max_scan_depth) {
+                    scan.incomplete = true;
+                } else {
+                    scan.incomplete |=
+                        scan_error(open_scan_directory(scan, parent, entry->d_name, path));
+                }
+            }
+            return;
+        }
         const auto per_file =
             std::min({options_.limits.baseline_max_file_bytes, options_.limits.max_file_bytes,
                       internal::max_content_bytes});
-        if (!present || !S_ISREG(info.st_mode) ||
-            static_cast<std::uint64_t>(info.st_size) > per_file) {
+        if (!S_ISREG(info.st_mode) || static_cast<std::uint64_t>(info.st_size) > per_file) {
             return;
         }
+        const auto path = core::path_join(directory.path, entry->d_name);
         if (is_excluded(path, options_.data_dir)) {
             return;
         }
         if (static_cast<std::uint64_t>(info.st_size) > scan.bytes_left) {
-            scans_.pop_front();
+            finish_scan();
             return;
         }
-        auto result = store_.capture(path, Origin::BASELINE, {}, false, scan.bytes_left);
+        auto result =
+            store_.capture(path, Origin::BASELINE, {}, false,
+                           internal::BaselineSource{parent, entry->d_name, scan.bytes_left});
         if (result) {
             const auto &stamp = result.value().stamp;
             if (stamp) {
@@ -699,6 +789,8 @@ class History::Impl {
     std::deque<Command> commands_;
     std::size_t pending_ = 0;
     std::deque<Scan> scans_;
+    std::function<int(const std::string &)> before_scan_open_;
+    std::function<void(const std::string &)> after_scan_open_;
     Deadlines deadlines_;
     std::unordered_map<std::string, Deadlines::iterator> captures_;
 
@@ -787,6 +879,10 @@ struct TestAccess {
 namespace testing {
 
 void set_fault(History &history, FaultPoint point) { TestAccess::get(history).set_fault(point); }
+void set_scan_hooks(History &history, std::function<int(const std::string &)> before_open,
+                    std::function<void(const std::string &)> after_open) {
+    TestAccess::get(history).set_scan_hooks(std::move(before_open), std::move(after_open));
+}
 void flush(History &history) { TestAccess::get(history).flush(); }
 void capture(History &history, const std::string &path, Origin origin,
              std::function<void()> after_copy) {
