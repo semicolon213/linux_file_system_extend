@@ -333,9 +333,10 @@ def exercise(app, home, fixture):
 
     # Select through an accessible client while an external change schedules a refresh.
     last = model.get_accessible_at(400, 0)
+    assert last.get_name() == "item-399"
     (scroll_folder / "aab-reload-marker").touch()
     assert table.get_selection_iface().clear_selection()
-    assert model.add_row_selection(row_index(table, "item-399"))
+    assert model.add_row_selection(400)
     wait("external file triggers the second reload", lambda: model.get_n_rows() == 402)
     assert model.get_selected_rows() == [401], model.get_selected_rows()
     assert last.get_state_set().contains(Atspi.StateType.SELECTED), last.get_name()
