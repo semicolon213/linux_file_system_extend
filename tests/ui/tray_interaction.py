@@ -264,7 +264,7 @@ def exercise(app, host, fixture, watched, icon_dir):
     click(stop)
     wait("summary root row disappears", lambda: not named(summary, f"감시 중지: {extra}"),
          timeout=1)
-    find(main, "감시를 중지했습니다")
+    find(main, f"감시를 중지했습니다: {extra}")
     wait("header shows one remaining root", lambda: next((node for node in descendants(main)
          if showing(node) and node.get_name().startswith("감시 경로 1   ")), None), timeout=1)
     wait("tray menu reflects the removed root", lambda: any(

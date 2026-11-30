@@ -22,6 +22,13 @@ X11.XStringToKeysym.restype = ct.c_ulong
 X11.XKeysymToKeycode.argtypes = [ct.c_void_p, ct.c_ulong]
 X11.XKeysymToKeycode.restype = ct.c_ubyte
 X11.XSync.argtypes = [ct.c_void_p, ct.c_int]
+X11.XDefaultRootWindow.argtypes = [ct.c_void_p]
+X11.XDefaultRootWindow.restype = ct.c_ulong
+X11.XTranslateCoordinates.argtypes = [
+    ct.c_void_p, ct.c_ulong, ct.c_ulong, ct.c_int, ct.c_int,
+    ct.POINTER(ct.c_int), ct.POINTER(ct.c_int), ct.POINTER(ct.c_ulong),
+]
+X11.XSetInputFocus.argtypes = [ct.c_void_p, ct.c_ulong, ct.c_int, ct.c_ulong]
 Xtst.XTestFakeKeyEvent.argtypes = [ct.c_void_p, ct.c_uint, ct.c_int, ct.c_ulong]
 Xtst.XTestFakeButtonEvent.argtypes = Xtst.XTestFakeKeyEvent.argtypes
 Xtst.XTestFakeMotionEvent.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_ulong]
@@ -48,6 +55,19 @@ def click(node):
                              bounds.y + bounds.height // 2, 0)
     Xtst.XTestFakeButtonEvent(display, 1, True, 0)
     Xtst.XTestFakeButtonEvent(display, 1, False, 0)
+    X11.XSync(display, False)
+
+
+def focus_window(node):
+    # Xvfb has no window manager to activate the dialog.
+    bounds = node.get_component_iface().get_extents(Atspi.CoordType.SCREEN)
+    root = X11.XDefaultRootWindow(display)
+    x, y, child = ct.c_int(), ct.c_int(), ct.c_ulong()
+    assert X11.XTranslateCoordinates(display, root, root,
+                                    bounds.x + bounds.width // 2, bounds.y + bounds.height // 2,
+                                    ct.byref(x), ct.byref(y), ct.byref(child))
+    assert child.value
+    X11.XSetInputFocus(display, child.value, 1, 0)
     X11.XSync(display, False)
 
 
@@ -424,7 +444,8 @@ def exercise(app, home, fixture):
 
     # An unwatched sibling keeps root removal independent from the home fixture.
     watched = fixture / "watch-me"
-    watched.mkdir()
+    child = watched / "child"
+    child.mkdir(parents=True)
     first_file, second_file = watched / "alive", watched / "alternate"
     first_file.touch()
     second_file.touch()
@@ -441,11 +462,15 @@ def exercise(app, home, fixture):
         return next((node for node in descendants(app) if showing(node)
                      and node.get_name().startswith(f"감시 경로 {count}   ")), None)
 
+    stop_prompt = f"{watched} 감시를 중지할까요? 하위 폴더 전체의 감시가 꺼집니다"
+    stop_toast = f"감시를 중지했습니다: {watched}"
+
     def stop_watch(action, marker):
         wait("watch header shows both roots", lambda: watch_count(2))
         action()
         wait("watch header drops a root", lambda: watch_count(1), timeout=1)
-        find(app, "감시를 중지했습니다")
+        assert not named(app, stop_prompt)
+        find(app, stop_toast)
         path = watched / marker
         path.touch()
         file(marker)
@@ -469,6 +494,37 @@ def exercise(app, home, fixture):
     (watched / "unlogged-after-button").unlink()
     (watched / "unlogged-after-menu").unlink()
     print("PASS stop watching via folder band and blank menu, preserving earlier log entries",
+          flush=True)
+
+    navigate(child)
+    wait("child is covered by the watched root", lambda: watch_count(2))
+    click(button("감시 중지"))
+    dialog = wait("watch confirmation dialog", lambda: next(
+        (node for node in descendants(app) if node.get_role() in (Atspi.Role.ALERT, Atspi.Role.DIALOG)
+         and named(node, stop_prompt)), None))
+    cancel = find(dialog, "취소", Atspi.Role.PUSH_BUTTON)
+    focus_window(find(dialog, stop_prompt))
+    wait("Cancel has keyboard focus",
+         lambda: cancel.get_state_set().contains(Atspi.StateType.FOCUSED))
+    key("Return")
+    wait("Enter cancels watch removal", lambda: not named(app, stop_prompt))
+    assert watch_count(2)
+    child_marker = child / "still-watched"
+    child_marker.touch()
+    wait("cancel preserves child events", lambda: row(log, str(child_marker), 2))
+
+    stop_from_blank_menu()
+    find(app, stop_prompt)
+    click(button("중지"))
+    wait("confirm removes the watched root", lambda: watch_count(1))
+    find(app, stop_toast)
+    button("감시 시작")
+    navigate(watched)
+    child_marker.unlink()
+    child.rmdir()
+    click(button("감시 시작"))
+    button("감시 중지")
+    print("PASS subfolder watch stop cancels by default and removes the root on confirmation",
           flush=True)
 
     force_overflow(app, first_file, second_file)
