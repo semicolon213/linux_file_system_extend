@@ -10,6 +10,7 @@
 #include <chrono>
 #include <csignal>
 #include <fcntl.h>
+#include <functional>
 #include <poll.h>
 #include <unistd.h>
 
@@ -222,97 +223,96 @@ core::Result<T> run_git(std::vector<std::string> &args, char *const *env, const 
     }
 }
 
-template <typename T> class GitRequest {
-  public:
-    using Slot = sigc::slot<void(core::Result<T>)>;
-    using Parser = core::Result<T> (*)(std::string_view);
-
-    GitRequest(std::vector<std::string> args, Parser parser, GCancellable *cancellable)
-        : args_(std::move(args)), parser_(parser), cancellable_(cancellable) {}
-
-    static void start(std::vector<std::string> args, GCancellable *cancellable, Slot done,
-                      Parser parser, std::optional<core::Error> error) {
-        auto reply = std::make_unique<Reply>(Reply{
-            std::move(done), {cancellable ? g_object_ref(cancellable) : nullptr, g_object_unref}});
-        // Poll the cancellable directly so GTask never connects a cross-thread signal closure.
-        const GObjectPtr<GTask> task(g_task_new(nullptr, nullptr, on_done, reply.release()),
-                                     g_object_unref);
-        if (cancelled(cancellable)) {
-            return_result(task.get(), make_error(ErrorCode::CANCELLED, "cancelled"));
-            return;
-        }
-        if (error) {
-            return_result(task.get(), std::move(*error));
-            return;
-        }
-        const auto git = find_git();
-        if (!git) {
-            return_result(task.get(),
-                          make_error(ErrorCode::NOT_SUPPORTED, "git not found in PATH"));
-            return;
-        }
-
-        args.front() = *git;
-        auto state = std::make_unique<GitRequest>(std::move(args), parser, cancellable);
-        state->submitted_.store(true, std::memory_order_release);
-        g_task_set_task_data(task.get(), state.release(), [](gpointer data) {
-            const std::unique_ptr<GitRequest> owned(static_cast<GitRequest *>(data));
-            // GLib may drop its last task reference on the worker after main-context delivery.
-            g_assert_true(owned->delivered_.load(std::memory_order_acquire));
-        });
-        g_task_run_in_thread(task.get(), work);
-    }
-
-  private:
-    struct Reply {
-        Slot done;
-        GObjectPtr<GCancellable> cancellable;
-    };
-
-    static void work(GTask *task, gpointer, gpointer data, GCancellable *) {
-        auto &self = *static_cast<GitRequest *>(data);
-        g_assert_true(self.submitted_.load(std::memory_order_acquire));
-        return_result(task, run_git(self.args_, self.env_.get(), self.limits_, self.cancellable_,
-                                    self.parser_));
-    }
-
-    static void return_result(GTask *task, core::Result<T> result) {
-        auto value = std::make_unique<core::Result<T>>(std::move(result));
-        auto *self = static_cast<GitRequest *>(g_task_get_task_data(task));
-        if (self) {
-            self->returned_.store(true, std::memory_order_release);
-        }
-        g_task_return_pointer(task, value.release(), [](gpointer data) {
-            const std::unique_ptr<core::Result<T>> owned(static_cast<core::Result<T> *>(data));
-        });
-    }
-
-    static void on_done(GObject *, GAsyncResult *result, gpointer data) {
-        const std::unique_ptr<Reply> reply(static_cast<Reply *>(data));
-        auto *task = G_TASK(result);
-        auto *self = static_cast<GitRequest *>(g_task_get_task_data(task));
-        if (self) {
-            g_assert_true(self->returned_.load(std::memory_order_acquire));
-            self->delivered_.store(true, std::memory_order_release);
-        }
-        const std::unique_ptr<core::Result<T>> completion(
-            static_cast<core::Result<T> *>(g_task_propagate_pointer(task, nullptr)));
-        if (cancelled(reply->cancellable.get())) {
-            reply->done(make_error(ErrorCode::CANCELLED, "cancelled"));
-        } else {
-            reply->done(std::move(*completion));
-        }
-    }
-
-    std::vector<std::string> args_;
-    Parser parser_;
-    GCancellable *cancellable_;
-    Environment env_ = git_environment();
-    const GitLimits limits_ = git_limits;
-    std::atomic<bool> submitted_{false};
-    std::atomic<bool> returned_{false};
-    std::atomic<bool> delivered_{false};
+struct GitWork {
+    std::function<void()> run;
+    std::atomic<bool> queued{false};
 };
+
+GThreadPool *git_pool() {
+    static const std::unique_ptr<GThreadPool, void (*)(GThreadPool *)> pool(
+        g_thread_pool_new(
+            [](gpointer data, gpointer) {
+                const std::unique_ptr<GitWork> work(static_cast<GitWork *>(data));
+                g_assert_true(work->queued.load(std::memory_order_acquire));
+                work->run();
+            },
+            nullptr, 10, FALSE, nullptr),
+        [](GThreadPool *value) { g_thread_pool_free(value, FALSE, FALSE); });
+    return pool.get();
+}
+
+gboolean dispatch_git_result(GSource *, GSourceFunc callback, gpointer data) {
+    return callback(data);
+}
+
+template <typename T>
+void start_git(std::vector<std::string> args, GCancellable *cancellable,
+               sigc::slot<void(core::Result<T>)> done, core::Result<T> (*parse)(std::string_view),
+               std::optional<core::Error> error) {
+    struct Completion {
+        GObjectPtr<GCancellable> cancellable{nullptr, g_object_unref};
+        std::optional<core::Result<T>> result;
+        std::atomic<bool> ready{false};
+    };
+    auto completion = std::make_shared<Completion>();
+    completion->cancellable.reset(cancellable ? g_object_ref(cancellable) : nullptr);
+    struct Reply {
+        std::shared_ptr<Completion> completion;
+        sigc::slot<void(core::Result<T>)> done;
+    };
+    auto reply = std::make_unique<Reply>(Reply{completion, std::move(done)});
+
+    // Allocate GLib's callback data on the context that will free it.
+    static GSourceFuncs source_functions = {nullptr, nullptr, dispatch_git_result,
+                                            nullptr, nullptr, nullptr};
+    const std::shared_ptr<GSource> source(g_source_new(&source_functions, sizeof(GSource)),
+                                          g_source_unref);
+    g_source_set_callback(
+        source.get(),
+        [](gpointer data) -> gboolean {
+            const auto &reply = *static_cast<Reply *>(data);
+            const auto &completion = *reply.completion;
+            g_assert_true(completion.ready.load(std::memory_order_acquire));
+            if (cancelled(completion.cancellable.get())) {
+                reply.done(make_error(ErrorCode::CANCELLED, "cancelled"));
+            } else {
+                reply.done(std::move(completion.result.value()));
+            }
+            return G_SOURCE_REMOVE;
+        },
+        reply.release(),
+        [](gpointer data) { const std::unique_ptr<Reply> owned(static_cast<Reply *>(data)); });
+    g_source_attach(source.get(), g_main_context_get_thread_default());
+
+    auto complete = [completion, source](core::Result<T> result) {
+        completion->result.emplace(std::move(result));
+        completion->ready.store(true, std::memory_order_release);
+        g_source_set_ready_time(source.get(), 0);
+    };
+    if (cancelled(cancellable)) {
+        complete(make_error(ErrorCode::CANCELLED, "cancelled"));
+        return;
+    }
+    if (error) {
+        complete(std::move(*error));
+        return;
+    }
+    const auto git = find_git();
+    if (!git) {
+        complete(make_error(ErrorCode::NOT_SUPPORTED, "git not found in PATH"));
+        return;
+    }
+
+    args.front() = *git;
+    auto work = std::make_unique<GitWork>();
+    const std::shared_ptr<char *> env = git_environment();
+    work->run = [args = std::move(args), env, limits = git_limits, completion,
+                 complete = std::move(complete), parse]() mutable {
+        complete(run_git(args, env.get(), limits, completion->cancellable.get(), parse));
+    };
+    work->queued.store(true, std::memory_order_release);
+    g_thread_pool_push(git_pool(), work.release(), nullptr);
+}
 
 std::optional<core::Error> validate_log(const LogQuery &query) {
     if (query.max_count == 0 || query.max_count > 10000) {
@@ -344,12 +344,11 @@ void reset_git_limits() { git_limits = {}; }
 void status_async(const std::string &repo_root, const Glib::RefPtr<Gio::Cancellable> &cancellable,
                   StatusSlot done) {
     const auto valid = core::validate_absolute(repo_root);
-    GitRequest<Status>::start(
-        {"", "-C", repo_root, "--no-optional-locks", "-c", "core.fsmonitor=false", "-c",
-         "core.quotepath=false", "-c", "color.ui=false", "status", "--porcelain=v2", "-z",
-         "--branch", "--untracked-files=normal"},
-        cancellable ? cancellable->gobj() : nullptr, std::move(done), parse_status_v2,
-        valid ? std::nullopt : std::optional<core::Error>(valid.error()));
+    start_git<Status>({"", "-C", repo_root, "--no-optional-locks", "-c", "core.fsmonitor=false",
+                       "-c", "core.quotepath=false", "-c", "color.ui=false", "status",
+                       "--porcelain=v2", "-z", "--branch", "--untracked-files=normal"},
+                      cancellable ? cancellable->gobj() : nullptr, std::move(done), parse_status_v2,
+                      valid ? std::nullopt : std::optional<core::Error>(valid.error()));
 }
 
 void log_async(LogQuery query, const Glib::RefPtr<Gio::Cancellable> &cancellable, LogSlot done) {
@@ -373,9 +372,8 @@ void log_async(LogQuery query, const Glib::RefPtr<Gio::Cancellable> &cancellable
         args.emplace_back("--");
         args.push_back(*query.path);
     }
-    GitRequest<std::vector<Commit>>::start(std::move(args),
-                                           cancellable ? cancellable->gobj() : nullptr,
-                                           std::move(done), parse_log, validate_log(query));
+    start_git<std::vector<Commit>>(std::move(args), cancellable ? cancellable->gobj() : nullptr,
+                                   std::move(done), parse_log, validate_log(query));
 }
 
 } // namespace filescope::dev
