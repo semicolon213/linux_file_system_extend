@@ -220,14 +220,20 @@ void fake_programs(const std::string &root) {
     write_script(fake_git, "printf '? one\\000'\n");
     dev::testing::set_git_limits(std::chrono::seconds(5), 6);
     g_assert_true(status(root).ok());
+    write_script(fake_git, "printf '? one\\000'\nprintf xyz >&2\n");
+    dev::testing::set_git_limits(std::chrono::seconds(5), 8);
+    assert_error(status(root), core::ErrorCode::TOO_LARGE);
 
     write_script(fake_git,
                  "printf '%s\\nother line\\n' '" + std::string(240, 'x') + "' >&2\nexit 2\n");
+    dev::testing::reset_git_limits();
     const auto failure = status(root);
     assert_error(failure, core::ErrorCode::FAILED);
     g_assert_true(failure.error().message == std::string(200, 'x'));
 
-    write_script(fake_git, "printf '%s' \"$$\" > \"$HOME/git-pid\"\nexec /bin/sleep 30\n");
+    write_script(
+        fake_git,
+        "printf '%s' \"$$\" > \"$HOME/git-pid\"\nexec >/dev/null 2>&1\nexec /bin/sleep 30\n");
     dev::testing::set_git_limits(std::chrono::milliseconds(500), 8192);
     const auto timeout = status(root);
     assert_error(timeout, core::ErrorCode::FAILED);

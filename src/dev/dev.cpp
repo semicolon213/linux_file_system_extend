@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <map>
 #include <sys/stat.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 
 #include <glibmm/miscutils.h>
@@ -183,15 +186,38 @@ core::Result<void> open_in_editor(const std::string &editor_id, const std::strin
         return core::make_error(core::ErrorCode::NOT_FOUND, "editor not found");
     }
 
-    const char *argv[] = {editor->program.c_str(), path.c_str(), nullptr};
-    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- GLib flags can be combined.
-    const auto flags = static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                                     G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    GError *error = nullptr;
-    const detail::GObjectPtr<GSubprocess> process(g_subprocess_newv(argv, flags, &error),
-                                                  g_object_unref);
-    if (!process) {
-        return detail::consume_error(error);
+    detail::SpawnActions setup;
+    int error = setup.error;
+    for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+        if (error == 0) {
+            const int mode = fd == STDIN_FILENO ? O_RDONLY : O_WRONLY;
+            error = posix_spawn_file_actions_addopen(&setup.actions, fd, "/dev/null", mode, 0);
+        }
+    }
+    if (error == 0) {
+        error = posix_spawn_file_actions_addclosefrom_np(&setup.actions, STDERR_FILENO + 1);
+    }
+    auto program = editor->program;
+    auto argument = path;
+    char *argv[] = {program.data(), argument.data(), nullptr};
+    pid_t child = -1;
+    if (error == 0) {
+        error = posix_spawnp(&child, argv[0], &setup.actions, nullptr, argv, environ);
+    }
+    if (error != 0) {
+        return core::error_from_errno(error, "posix_spawnp", program);
+    }
+
+    try {
+        std::thread([child] {
+            int status = 0;
+            detail::wait_child(child, status, 0);
+        }).detach();
+    } catch (const std::system_error &failure) {
+        kill(child, SIGKILL);
+        int status = 0;
+        detail::wait_child(child, status, 0);
+        return core::make_error(core::ErrorCode::FAILED, failure.what());
     }
     return {};
 }
