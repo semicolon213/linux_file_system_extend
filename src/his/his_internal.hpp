@@ -50,11 +50,16 @@ class Store {
     core::Status note_incomplete_scan(const std::string &root, std::int64_t started_at_us);
     core::Status note_pause(bool paused, std::int64_t at);
     core::Result<fs::FileStamp> restore(VersionId id, fs::Confirmation confirmation,
-                                        const std::function<void(Version)> &added);
+                                        const std::function<void(Version)> &added,
+                                        const std::optional<std::string> &target);
     core::Result<fs::FileStamp> recover_file(VersionId id);
     core::Result<FileHistory> load(const std::string &path);
     core::Result<std::vector<FileHistory>> deleted(const std::string &dir);
     core::Result<std::string> content(VersionId id);
+    core::Result<Timeline> timeline(const TimelineQuery &query);
+    core::Result<Checkpoint> create_checkpoint(const std::string &root, const std::string &label);
+    core::Result<std::vector<Checkpoint>> checkpoints(const std::string &root);
+    core::Status delete_checkpoint(CheckpointId id);
     core::Status close();
     void set_fault(testing::FaultPoint point);
 

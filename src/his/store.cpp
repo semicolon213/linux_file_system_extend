@@ -8,6 +8,7 @@
 #include <limits>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #include <fcntl.h>
@@ -23,7 +24,11 @@
 namespace filescope::his {
 
 namespace testing {
-enum class FaultPoint : std::uint8_t { AFTER_BLOB_RENAME, AFTER_COMMIT_BEFORE_UNLINK };
+enum class FaultPoint : std::uint8_t {
+    AFTER_BLOB_RENAME,
+    AFTER_COMMIT_BEFORE_UNLINK,
+    AFTER_MIGRATION_BACKFILL,
+};
 using Rows = std::vector<std::vector<std::optional<std::string>>>;
 } // namespace testing
 
@@ -66,7 +71,23 @@ CREATE TABLE gaps(
 PRAGMA user_version=1;
 )sql";
 
-constexpr std::array migrations{schema_v1};
+constexpr char schema_v2[] = R"sql(
+CREATE TABLE renames(
+  id INTEGER PRIMARY KEY, at_us INTEGER NOT NULL, from_path BLOB NOT NULL,
+  to_path BLOB NOT NULL, is_dir INTEGER NOT NULL
+);
+CREATE INDEX renames_to ON renames(to_path, at_us);
+CREATE INDEX renames_from ON renames(from_path, at_us);
+ALTER TABLE files ADD COLUMN moved_to BLOB;
+CREATE TABLE checkpoints(
+  id INTEGER PRIMARY KEY, created_at_us INTEGER NOT NULL, root BLOB NOT NULL, label BLOB NOT NULL
+);
+CREATE INDEX checkpoints_root ON checkpoints(root, created_at_us);
+)sql";
+
+// The timeline SQL assigns these kinds ranks 1 through 4 and sorts descending.
+constexpr std::array timeline_order{TimelineKind::GAP, TimelineKind::CHECKPOINT,
+                                    TimelineKind::EVENT, TimelineKind::VERSION};
 constexpr std::uint64_t event_trim_interval = 10000;
 constexpr std::int64_t us_per_day = 24LL * 60 * 60 * G_USEC_PER_SEC;
 constexpr std::int64_t ns_per_second = 1000000000;
@@ -130,7 +151,9 @@ class Statement {
     explicit Statement(sqlite3_stmt *stmt) : stmt_(stmt) {}
     Statement(const Statement &) = delete;
     Statement &operator=(const Statement &) = delete;
-    ~Statement() {
+    ~Statement() { reset(); }
+
+    void reset() {
         sqlite3_reset(stmt_);
         sqlite3_clear_bindings(stmt_);
     }
@@ -140,6 +163,13 @@ class Statement {
         check(sqlite3_bind_blob64(stmt_, index, value.data(), value.size(), SQLITE_TRANSIENT));
     }
     void bind_null(int index) { check(sqlite3_bind_null(stmt_, index)); }
+    void bind_integer(int index, const std::optional<std::int64_t> &value) {
+        if (value) {
+            bind(index, *value);
+        } else {
+            bind_null(index);
+        }
+    }
     bool row() {
         const int code = sqlite3_step(stmt_);
         if (code == SQLITE_ROW) {
@@ -156,6 +186,9 @@ class Statement {
     }
     bool is_null(int index) const { return sqlite3_column_type(stmt_, index) == SQLITE_NULL; }
     std::int64_t integer(int index) const { return sqlite3_column_int64(stmt_, index); }
+    std::optional<std::int64_t> optional_integer(int index) const {
+        return is_null(index) ? std::nullopt : std::make_optional(integer(index));
+    }
     std::string bytes(int index) const {
         const auto *data = static_cast<const char *>(sqlite3_column_blob(stmt_, index));
         return data ? std::string(data, sqlite3_column_bytes(stmt_, index)) : std::string();
@@ -213,6 +246,23 @@ std::string hex_digest(const std::string &digest) {
     }
     return hex;
 }
+
+Version read_version(const Statement &row, int first) {
+    return {row.integer(first),
+            row.bytes(first + 1),
+            static_cast<std::uint32_t>(row.integer(first + 2)),
+            row.integer(first + 3),
+            static_cast<Origin>(row.integer(first + 4)),
+            static_cast<std::uint64_t>(row.integer(first + 5)),
+            row.integer(first + 6),
+            static_cast<std::uint32_t>(row.integer(first + 7)),
+            hex_digest(row.bytes(first + 8))};
+}
+
+struct HistoryPath {
+    std::string path;
+    std::optional<std::int64_t> before;
+};
 
 bool hex_name(std::string_view name, std::size_t size) {
     return name.size() == size && name.find_first_not_of("0123456789abcdefABCDEF") == name.npos;
@@ -476,27 +526,45 @@ class Store::Impl {
     }
 
     core::Result<fs::FileStamp> restore(VersionId id, fs::Confirmation confirmation,
-                                        const std::function<void(Version)> &added) {
+                                        const std::function<void(Version)> &added,
+                                        const std::optional<std::string> &target) {
         if (confirmation != fs::Confirmation::CONFIRMED) {
             return core::make_error(ErrorCode::NOT_CONFIRMED,
                                     "History restore requires confirmation");
         }
+        if (target) {
+            const auto valid = core::validate_absolute(*target);
+            if (!valid) {
+                return valid.error();
+            }
+        }
         const auto source = version_source(id);
-        const auto safe = core::check_protected(source.path, core::PathOp::WRITE);
+        const auto path = target ? core::canonicalize(*target) : source.path;
+        if (target && path != source.path) {
+            const auto chain = history_paths(path);
+            const bool found = std::any_of(chain.begin() + 1, chain.end(), [&](const auto &step) {
+                return source.path == step.path && source.captured_at_us < *step.before;
+            });
+            if (!found) {
+                return core::make_error(ErrorCode::NOT_FOUND,
+                                        "Version is outside the name history");
+            }
+        }
+        const auto safe = core::check_protected(path, core::PathOp::WRITE);
         if (!safe) {
             return safe.error();
         }
         // PRE_RESTORE can prune the selected version, so keep the blob linked through install.
         const TempFile pinned(tmp_ + "/restore-XXXXXX");
         pin_blob(source.blob, pinned);
-        auto saved = capture(source.path, Origin::PRE_RESTORE, {}, false, std::nullopt);
+        auto saved = capture(path, Origin::PRE_RESTORE, {}, false, std::nullopt);
         if (!saved.stamp) {
             return core::make_error(ErrorCode::CONFLICT, "File changed during history capture");
         }
         if (saved.version) {
             added(std::move(*saved.version));
         }
-        return fs::install_file(source.path, pinned.path, saved.stamp, source.mode);
+        return fs::install_file(path, pinned.path, saved.stamp, source.mode);
     }
 
     core::Result<fs::FileStamp> recover_file(VersionId id) {
@@ -535,20 +603,27 @@ class Store::Impl {
                 history.deleted_at_us = statement.integer(0);
             }
         }
-        {
-            auto statement =
-                sql("SELECT id, number, captured_at_us, origin, size, mtime_ns, mode, sha256 "
-                    "FROM versions WHERE path=?1 ORDER BY number DESC LIMIT ?2");
-            statement.bind(1, path);
-            statement.bind(2, latest_only ? 1 : -1);
-            while (statement.row()) {
-                history.versions.push_back(
-                    {statement.integer(0), path, static_cast<std::uint32_t>(statement.integer(1)),
-                     statement.integer(2), static_cast<Origin>(statement.integer(3)),
-                     static_cast<std::uint64_t>(statement.integer(4)), statement.integer(5),
-                     static_cast<std::uint32_t>(statement.integer(6)),
-                     hex_digest(statement.bytes(7))});
+        const auto paths =
+            latest_only ? std::vector<HistoryPath>{{path, std::nullopt}} : history_paths(path);
+        for (const auto &step : paths) {
+            if (step.before) {
+                history.previous_paths.push_back(step.path);
             }
+            auto statement = sql("SELECT id,path,number,captured_at_us,origin,size,mtime_ns,mode,"
+                                 "sha256 FROM versions WHERE path=?1 AND "
+                                 "(?2 IS NULL OR captured_at_us<?2) ORDER BY number DESC LIMIT ?3");
+            statement.bind(1, step.path);
+            statement.bind_integer(2, step.before);
+            statement.bind(3, latest_only ? 1 : -1);
+            while (statement.row()) {
+                history.versions.push_back(read_version(statement, 0));
+            }
+        }
+        if (!latest_only) {
+            std::sort(
+                history.versions.begin(), history.versions.end(), [](const auto &a, const auto &b) {
+                    return std::tie(a.captured_at_us, a.id) > std::tie(b.captured_at_us, b.id);
+                });
         }
         if (!history.versions.empty()) {
             auto statement =
@@ -570,7 +645,8 @@ class Store::Impl {
         }
         const auto [start, end] = prefix_range(dir);
         auto statement = sql("SELECT path FROM files WHERE path>=?1 AND path<?2 AND "
-                             "deleted_at_us IS NOT NULL AND EXISTS(SELECT 1 FROM versions v "
+                             "deleted_at_us IS NOT NULL AND moved_to IS NULL "
+                             "AND EXISTS(SELECT 1 FROM versions v "
                              "WHERE v.path=files.path) ORDER BY path");
         statement.bind(1, start);
         statement.bind(2, end);
@@ -581,14 +657,188 @@ class Store::Impl {
         return histories;
     }
 
+    Timeline timeline(const TimelineQuery &query) {
+        if (const auto valid = core::validate_absolute(query.path); !valid) {
+            throw valid.error();
+        }
+        const auto cursor = query.until_id ? std::find(timeline_order.begin(), timeline_order.end(),
+                                                       query.until_id->kind)
+                                           : timeline_order.end();
+        if (query.limit == 0 || query.limit > 5000 ||
+            (query.until_id && (!query.until_us || cursor == timeline_order.end()))) {
+            throw core::make_error(ErrorCode::FAILED, "Invalid timeline page");
+        }
+        const auto path = core::canonicalize(query.path);
+        const auto [start, end] = prefix_range(path);
+        const auto paths = !query.subtree && query.follow_renames
+                               ? history_paths(path)
+                               : std::vector<HistoryPath>{{path, std::nullopt}};
+        std::string text = "WITH scope(path,before_us) AS (VALUES ";
+        for (std::size_t index = 0; index < paths.size(); ++index) {
+            if (index != 0) {
+                text += ',';
+            }
+            text +=
+                "(?" + std::to_string(10 + 2 * index) + ",?" + std::to_string(11 + 2 * index) + ')';
+        }
+        text += "), items(at_us,rank,id) AS (";
+        if (query.subtree) {
+            text += R"sql(
+                SELECT captured_at_us,4,id FROM versions WHERE path=?6 OR (path>=?7 AND path<?8)
+                UNION ALL
+                SELECT observed_at_us,3,id FROM events WHERE path=?6 OR (path>=?7 AND path<?8)
+            )sql";
+        } else {
+            text += R"sql(
+                SELECT v.captured_at_us,4,v.id FROM scope s JOIN versions v ON v.path=s.path
+                 WHERE s.before_us IS NULL OR v.captured_at_us<s.before_us
+                UNION ALL
+                SELECT e.observed_at_us,3,e.id FROM scope s JOIN events e ON e.path=s.path
+                 WHERE s.before_us IS NULL OR e.observed_at_us<s.before_us
+            )sql";
+        }
+        text += R"sql(
+                UNION ALL
+                SELECT created_at_us,2,id FROM checkpoints
+                 WHERE root=?6 OR (?9 AND root>=?7 AND root<?8)
+                UNION ALL
+                SELECT started_at_us,1,id FROM gaps
+                 WHERE root IS NULL OR root=?6 OR root=X'2f'
+                    OR substr(?6,1,length(root)+1)=CAST(root || '/' AS BLOB)
+                    OR (?9 AND root>=?7 AND root<?8)
+            ), page AS MATERIALIZED (
+                SELECT at_us,rank,id FROM items
+                 WHERE (?1 IS NULL OR at_us>=?1)
+                   AND (?2 IS NULL OR (at_us,rank,id)<(?2,?3,?4))
+                 ORDER BY at_us DESC,rank DESC,id DESC LIMIT ?5
+            )
+            SELECT p.at_us,p.rank,p.id,e.path,e.old_path,e.kind,e.is_dir,e.size_delta,
+                   c.root,c.label,g.root,g.ended_at_us,
+                   v.id,v.path,v.number,v.captured_at_us,v.origin,v.size,v.mtime_ns,v.mode,v.sha256
+              FROM page p
+              LEFT JOIN events e ON p.rank=3 AND e.id=p.id
+              LEFT JOIN checkpoints c ON p.rank=2 AND c.id=p.id
+              LEFT JOIN gaps g ON p.rank=1 AND g.id=p.id
+              LEFT JOIN versions v ON p.rank=4 AND v.id=p.id
+             ORDER BY p.at_us DESC,p.rank DESC,p.id DESC
+        )sql";
+        sqlite3_stmt *raw = nullptr;
+        const int code = sqlite3_prepare_v2(db_.get(), text.c_str(), -1, &raw, nullptr);
+        const Prepared prepared(raw);
+        check_sql(db_.get(), code);
+        Statement statement(prepared.get());
+        statement.bind_integer(1, query.since_us);
+        statement.bind_integer(2, query.until_us);
+        statement.bind(3, query.until_id ? cursor - timeline_order.begin() + 1 : 0);
+        statement.bind(4, query.until_id ? query.until_id->row_id : 0);
+        statement.bind(5, query.limit + 1);
+        statement.bind(6, path);
+        statement.bind(7, start);
+        statement.bind(8, end);
+        statement.bind(9, query.subtree);
+        if (!query.subtree) {
+            int index = 10;
+            for (const auto &step : paths) {
+                statement.bind(index++, step.path);
+                statement.bind_integer(index++, step.before);
+            }
+        }
+        Timeline result;
+        while (statement.row()) {
+            if (result.entries.size() == query.limit) {
+                result.truncated = true;
+                break;
+            }
+            TimelineEntry entry;
+            entry.at_us = statement.integer(0);
+            entry.kind = timeline_order.at(statement.integer(1) - 1);
+            entry.id = {entry.kind, statement.integer(2)};
+            switch (entry.kind) {
+            case TimelineKind::EVENT:
+                entry.path = statement.bytes(3);
+                entry.event_kind = static_cast<core::EventKind>(statement.integer(5));
+                if (*entry.event_kind == core::EventKind::RENAME ||
+                    *entry.event_kind == core::EventKind::MOVE) {
+                    entry.old_path = statement.bytes(4);
+                }
+                entry.is_dir = statement.integer(6) != 0;
+                entry.size_delta = statement.optional_integer(7);
+                break;
+            case TimelineKind::CHECKPOINT:
+                entry.path = statement.bytes(8);
+                entry.checkpoint =
+                    Checkpoint{entry.id.row_id, entry.path, statement.bytes(9), entry.at_us};
+                break;
+            case TimelineKind::GAP:
+                entry.path = statement.bytes(10);
+                entry.gap_ended_at_us = statement.optional_integer(11);
+                break;
+            case TimelineKind::VERSION:
+                entry.version = read_version(statement, 12);
+                entry.path = entry.version->path;
+                break;
+            }
+            result.entries.push_back(std::move(entry));
+        }
+        return result;
+    }
+
+    Checkpoint create_checkpoint(const std::string &root, const std::string &label) {
+        Checkpoint checkpoint{0, root, label, g_get_real_time()};
+        transaction([&] {
+            auto insert = sql("INSERT INTO checkpoints(root,label,created_at_us) VALUES(?1,?2,?3)");
+            insert.bind(1, root);
+            insert.bind(2, label);
+            insert.bind(3, checkpoint.created_at_us);
+            insert.run();
+            checkpoint.id = sqlite3_last_insert_rowid(db_.get());
+            auto trim =
+                sql("DELETE FROM checkpoints WHERE id IN (SELECT id FROM checkpoints "
+                    "WHERE root=?1 ORDER BY created_at_us DESC,id DESC LIMIT -1 OFFSET 100)");
+            trim.bind(1, root);
+            trim.run();
+        });
+        return checkpoint;
+    }
+
+    std::vector<Checkpoint> checkpoints(const std::string &root) {
+        if (const auto valid = core::validate_absolute(root); !valid) {
+            throw valid.error();
+        }
+        auto statement = sql("SELECT id,root,label,created_at_us FROM checkpoints "
+                             "WHERE root=?1 ORDER BY created_at_us DESC,id DESC");
+        statement.bind(1, core::canonicalize(root));
+        std::vector<Checkpoint> result;
+        while (statement.row()) {
+            result.push_back({statement.integer(0), statement.bytes(1), statement.bytes(2),
+                              statement.integer(3)});
+        }
+        return result;
+    }
+
+    core::Status delete_checkpoint(CheckpointId id) {
+        bool deleted = false;
+        transaction([&] {
+            auto statement = sql("DELETE FROM checkpoints WHERE id=?1");
+            statement.bind(1, id);
+            statement.run();
+            deleted = sqlite3_changes(db_.get()) != 0;
+        });
+        if (!deleted) {
+            return core::make_error(ErrorCode::NOT_FOUND, "Checkpoint not found");
+        }
+        return {};
+    }
+
     struct VersionSource {
         std::string path;
         std::string blob;
         std::uint32_t mode;
+        std::int64_t captured_at_us;
     };
 
     VersionSource version_source(VersionId id) {
-        auto statement = sql("SELECT path,sha256,mode FROM versions WHERE id=?1");
+        auto statement = sql("SELECT path,sha256,mode,captured_at_us FROM versions WHERE id=?1");
         statement.bind(1, id);
         if (!statement.row()) {
             throw core::make_error(ErrorCode::NOT_FOUND, "History version not found");
@@ -598,7 +848,7 @@ class Store::Impl {
             throw core::make_error(ErrorCode::IO, "Invalid history blob digest");
         }
         return {statement.bytes(0), hex_digest(digest),
-                static_cast<std::uint32_t>(statement.integer(2))};
+                static_cast<std::uint32_t>(statement.integer(2)), statement.integer(3)};
     }
 
     UniqueFd open_shard(const std::string &hex) const {
@@ -670,6 +920,49 @@ class Store::Impl {
     std::optional<testing::FaultPoint> fault_;
 
   private:
+    std::vector<HistoryPath> history_paths(const std::string &path) {
+        std::vector<HistoryPath> paths{{path, std::nullopt}};
+        constexpr std::size_t max_renames = 32;
+        while (paths.size() <= max_renames) {
+            const auto &step = paths.back();
+            auto match = sql("SELECT at_us,id,from_path FROM renames WHERE to_path=?1 "
+                             "AND (?2 OR is_dir=1) AND (?3 IS NULL OR at_us<?3) "
+                             "ORDER BY at_us DESC,id DESC LIMIT 1");
+            std::pair<std::int64_t, std::int64_t> newest{};
+            std::string previous;
+            auto candidate = step.path;
+            for (;;) {
+                match.bind(1, candidate);
+                match.bind(2, candidate == step.path);
+                match.bind_integer(3, step.before);
+                if (match.row()) {
+                    const auto key = std::make_pair(match.integer(0), match.integer(1));
+                    if (previous.empty() || key > newest) {
+                        newest = key;
+                        previous = match.bytes(2);
+                        if (candidate != step.path) {
+                            const auto offset = candidate == "/" ? 1 : candidate.size() + 1;
+                            previous = core::path_join(previous, step.path.substr(offset));
+                        }
+                    }
+                }
+                match.reset();
+                if (candidate == "/") {
+                    break;
+                }
+                const auto slash = candidate.find_last_of('/');
+                candidate.resize(std::max<std::size_t>(1, slash));
+            }
+            if (!core::validate_absolute(previous) ||
+                std::any_of(paths.begin(), paths.end(),
+                            [&](const auto &seen) { return seen.path == previous; })) {
+                break;
+            }
+            paths.push_back({std::move(previous), newest.first});
+        }
+        return paths;
+    }
+
     Statement sql(const char *text) {
         auto &cached = statements_[text];
         if (!cached) {
@@ -724,15 +1017,7 @@ class Store::Impl {
         }
         db_ = connect(db_path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX);
         check_sql(db_.get(), sqlite3_busy_timeout(db_.get(), 2000));
-        std::size_t version = 0;
-        {
-            auto statement = sql("PRAGMA user_version");
-            statement.row();
-            version = static_cast<std::size_t>(statement.integer(0));
-        }
-        if (version > migrations.size()) {
-            throw core::make_error(ErrorCode::NOT_SUPPORTED, "History database schema is newer");
-        }
+        const auto version = schema_version();
         for (const auto &path : paths) {
             if (check_db_file(path) && chmod(path.c_str(), 0600) != 0) {
                 file_error("chmod database file", path);
@@ -746,9 +1031,42 @@ class Store::Impl {
         }
         exec(db_.get(),
              "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY");
-        for (; version < migrations.size(); ++version) {
-            transaction([&] { exec(db_.get(), migrations[version]); });
+        constexpr std::array migrations{&Impl::migrate_v1, &Impl::migrate_v2};
+        for (auto step = version; step < static_cast<std::int64_t>(migrations.size()); ++step) {
+            transaction([&] {
+                if (schema_version() == step) {
+                    (this->*migrations.at(step))();
+                }
+            });
         }
+    }
+
+    std::int64_t schema_version() {
+        auto statement = sql("PRAGMA user_version");
+        statement.row();
+        const auto version = statement.integer(0);
+        if (version < 0 || version > 2) {
+            throw core::make_error(ErrorCode::NOT_SUPPORTED, "History database schema is newer");
+        }
+        return version;
+    }
+
+    void migrate_v1() { exec(db_.get(), schema_v1); }
+
+    void migrate_v2() {
+        exec(db_.get(), schema_v2);
+        auto events = sql("SELECT observed_at_us,old_path,path,is_dir FROM events "
+                          "WHERE kind IN (7,8) AND old_path IS NOT NULL ORDER BY id");
+        while (events.row()) {
+            const auto from = events.bytes(1);
+            if (!from.empty() && !is_excluded(from, options_.data_dir)) {
+                add_rename(events.integer(0), from, events.bytes(2), events.integer(3) != 0);
+            }
+        }
+        if (fault_ == testing::FaultPoint::AFTER_MIGRATION_BACKFILL) {
+            _exit(77);
+        }
+        exec(db_.get(), "PRAGMA user_version=2");
     }
 
     std::string blob_path(const std::string &hex) const {
@@ -837,9 +1155,16 @@ class Store::Impl {
             mark_deleted(event.path, event.is_dir, event.observed_at_us);
             break;
         case EventKind::RENAME:
-        case EventKind::MOVE:
-            mark_deleted(event.old_path, event.is_dir, event.observed_at_us);
+        case EventKind::MOVE: {
+            const bool track =
+                !event.old_path.empty() && !is_excluded(event.old_path, options_.data_dir);
+            if (track) {
+                add_rename(event.observed_at_us, event.old_path, event.path, event.is_dir);
+            }
+            mark_deleted(event.old_path, event.is_dir, event.observed_at_us,
+                         track ? &event.path : nullptr);
             break;
+        }
         case EventKind::CREATE:
         case EventKind::CLOSE_WRITE:
             if (!event.is_dir) {
@@ -863,29 +1188,54 @@ class Store::Impl {
     }
 
     void clear_deleted(const std::string &path) {
-        auto clear =
-            sql("UPDATE files SET deleted_at_us=NULL WHERE path=?1 AND deleted_at_us IS NOT NULL");
+        auto clear = sql("UPDATE files SET deleted_at_us=NULL,moved_to=NULL "
+                         "WHERE path=?1 AND deleted_at_us IS NOT NULL");
         clear.bind(1, path);
         clear.run();
     }
 
-    void mark_deleted(const std::string &path, bool directory, std::int64_t now) {
+    void add_rename(std::int64_t at, const std::string &from, const std::string &to,
+                    bool directory) {
+        auto insert =
+            sql("INSERT INTO renames(at_us,from_path,to_path,is_dir) VALUES(?1,?2,?3,?4)");
+        insert.bind(1, at);
+        insert.bind(2, from);
+        insert.bind(3, to);
+        insert.bind(4, directory);
+        insert.run();
+    }
+
+    void mark_deleted(const std::string &path, bool directory, std::int64_t now,
+                      const std::string *target = nullptr) {
         if (path.empty() || owned_path(path)) {
             return;
         }
         if (directory) {
             const auto [start, end] = prefix_range(path);
-            auto statement = sql("UPDATE files SET deleted_at_us=?1 WHERE path>=?2 AND path<?3 "
+            auto statement = sql("UPDATE files SET deleted_at_us=?1,moved_to=CASE WHEN ?4 IS NULL "
+                                 "THEN moved_to ELSE CAST(?4 || substr(path,length(?2)+1) AS BLOB) "
+                                 "END WHERE path>=?2 AND path<?3 "
                                  "AND EXISTS(SELECT 1 FROM versions v WHERE v.path=files.path)");
             statement.bind(1, now);
             statement.bind(2, start);
             statement.bind(3, end);
+            if (target) {
+                statement.bind(4, prefix_range(*target).first);
+            } else {
+                statement.bind_null(4);
+            }
             statement.run();
         } else {
-            auto statement = sql("UPDATE files SET deleted_at_us=?1 WHERE path=?2 AND "
+            auto statement = sql("UPDATE files SET deleted_at_us=?1,moved_to=coalesce(?3,moved_to) "
+                                 "WHERE path=?2 AND "
                                  "EXISTS(SELECT 1 FROM versions v WHERE v.path=files.path)");
             statement.bind(1, now);
             statement.bind(2, path);
+            if (target) {
+                statement.bind(3, *target);
+            } else {
+                statement.bind_null(3);
+            }
             statement.run();
         }
     }
@@ -909,6 +1259,8 @@ class Store::Impl {
                                                       std::numeric_limits<std::int64_t>::max());
         excess.bind(1, static_cast<std::int64_t>(max_rows));
         excess.run();
+        exec(db_.get(), "DELETE FROM renames WHERE id IN (SELECT id FROM renames "
+                        "ORDER BY at_us DESC,id DESC LIMIT -1 OFFSET 50000)");
     }
 
     Capture capture_once(const std::string &path, Origin origin,
@@ -1052,9 +1404,9 @@ class Store::Impl {
         blob.bind(3, version.captured_at_us);
         blob.run();
 
-        auto file =
-            sql("INSERT INTO files(path,last_number) VALUES(?1,1) ON CONFLICT(path) "
-                "DO UPDATE SET last_number=last_number+1,deleted_at_us=NULL RETURNING last_number");
+        auto file = sql("INSERT INTO files(path,last_number) VALUES(?1,1) ON CONFLICT(path) "
+                        "DO UPDATE SET last_number=last_number+1,deleted_at_us=NULL,moved_to=NULL "
+                        "RETURNING last_number");
         file.bind(1, version.path);
         file.row();
         const auto number = file.integer(0);
@@ -1269,8 +1621,10 @@ core::Status Store::note_pause(bool paused, std::int64_t at) {
     });
 }
 core::Result<fs::FileStamp> Store::restore(VersionId id, fs::Confirmation confirmation,
-                                           const std::function<void(Version)> &added) {
-    return impl_->result<fs::FileStamp>([&] { return impl_->restore(id, confirmation, added); });
+                                           const std::function<void(Version)> &added,
+                                           const std::optional<std::string> &target) {
+    return impl_->result<fs::FileStamp>(
+        [&] { return impl_->restore(id, confirmation, added, target); });
 }
 core::Result<fs::FileStamp> Store::recover_file(VersionId id) {
     return impl_->result<fs::FileStamp>([&] { return impl_->recover_file(id); });
@@ -1283,6 +1637,19 @@ core::Result<std::vector<FileHistory>> Store::deleted(const std::string &dir) {
 }
 core::Result<std::string> Store::content(VersionId id) {
     return impl_->result<std::string>([&] { return impl_->content(id); });
+}
+core::Result<Timeline> Store::timeline(const TimelineQuery &query) {
+    return impl_->result<Timeline>([&] { return impl_->timeline(query); });
+}
+core::Result<Checkpoint> Store::create_checkpoint(const std::string &root,
+                                                  const std::string &label) {
+    return impl_->result<Checkpoint>([&] { return impl_->create_checkpoint(root, label); });
+}
+core::Result<std::vector<Checkpoint>> Store::checkpoints(const std::string &root) {
+    return impl_->result<std::vector<Checkpoint>>([&] { return impl_->checkpoints(root); });
+}
+core::Status Store::delete_checkpoint(CheckpointId id) {
+    return impl_->result<void>([&] { return impl_->delete_checkpoint(id); });
 }
 core::Status Store::close() {
     auto result = impl_->result<void>([&]() -> core::Status {
@@ -1300,6 +1667,13 @@ bool Store::over_limit() const { return impl_->over_limit_; }
 } // namespace internal
 
 namespace testing {
+
+core::Status open_with_fault(const Options &options, FaultPoint point) {
+    internal::Store store(options);
+    store.set_fault(point);
+    const auto opened = store.open();
+    return opened ? store.close() : core::Status(opened.error());
+}
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): fixture takes a database path, then SQL.
 core::Result<Rows> query(const std::string &db_path, const std::string &sql,
