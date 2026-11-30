@@ -1,0 +1,6 @@
+add_executable(test_pre test_pre.cpp)
+target_link_libraries(test_pre PRIVATE filescope_pre filescope_test_support PkgConfig::GLIB)
+target_compile_definitions(test_pre PRIVATE FILESCOPE_PRE_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
+filescope_configure_target(test_pre)
+filescope_add_test(test_pre test_pre)
+set_tests_properties(test_pre PROPERTIES LABELS unit TIMEOUT 30)
