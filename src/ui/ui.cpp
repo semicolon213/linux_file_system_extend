@@ -3359,7 +3359,7 @@ class MainWindow::Impl : public sigc::trackable {
             if (info.reason == mon::WatchReason::USER) {
                 deleted_roots_.erase(info.path);
                 update_watch_band();
-                show_toast("감시를 중지했습니다");
+                show_toast("감시를 중지했습니다: " + display_path(info.path));
             }
         }
         if (info.reason == mon::WatchReason::ROOT_DELETED) {
@@ -3418,6 +3418,27 @@ class MainWindow::Impl : public sigc::trackable {
         }
         const auto &path = tab->history.current();
         if (const auto root = watcher_->find_root(path); root != 0) {
+            const auto roots = watcher_->list_roots();
+            const auto info = std::find_if(roots.begin(), roots.end(),
+                                           [root](const auto &entry) { return entry.id == root; });
+            if (info == roots.end()) {
+                return;
+            }
+            if (core::canonicalize(path) != info->path) {
+                Gtk::MessageDialog dialog(
+                    window_,
+                    display_path(info->path) +
+                        " 감시를 중지할까요? 하위 폴더 전체의 감시가 꺼집니다",
+                    false, Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE, true);
+                auto *cancel = dialog.add_button("취소", Gtk::RESPONSE_CANCEL);
+                dialog.add_button("중지", Gtk::RESPONSE_OK);
+                dialog.set_default_response(Gtk::RESPONSE_CANCEL);
+                dialog.show_all();
+                cancel->grab_focus();
+                if (dialog.run() != Gtk::RESPONSE_OK) {
+                    return;
+                }
+            }
             stop_folder_watch(root);
             return;
         }
