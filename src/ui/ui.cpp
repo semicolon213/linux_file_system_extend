@@ -3361,11 +3361,17 @@ class MainWindow::Impl : public sigc::trackable {
         }
         tab->state->set_visible_child(entries.empty() ? "empty" : "list");
         if (background && !entries.empty() && !tab->pending_selection && !tab->pending_change) {
-            // GTK recomputes the adjustment bounds after the model changes.
-            tab->scroll_restore = Glib::signal_idle().connect([adjustment, scroll_offset] {
+            if (const auto clock = tab->tree->get_frame_clock(); clock && tab->tree->get_mapped()) {
+                // GTK anchors surviving rows during layout, so restore the offset after layout.
+                tab->scroll_restore =
+                    clock->signal_paint().connect([tab, adjustment, scroll_offset] {
+                        tab->scroll_restore.disconnect();
+                        adjustment->set_value(scroll_offset);
+                    });
+                clock->request_phase(Gdk::FRAME_CLOCK_PHASE_PAINT);
+            } else {
                 adjustment->set_value(scroll_offset);
-                return false;
-            });
+            }
         }
         if (tab->pending_selection) {
             if (select_file(*tab, *tab->pending_selection) && current_tab() == tab &&
