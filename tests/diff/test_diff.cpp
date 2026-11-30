@@ -333,6 +333,137 @@ void test_image_resize_and_errors() {
     }
 }
 
+void assert_range(const ByteRange &actual, const ByteRange &expected) {
+    g_assert_cmpuint(actual.offset, ==, expected.offset);
+    g_assert_cmpuint(actual.length, ==, expected.length);
+}
+
+void test_binary_equal_and_resize() {
+    for (auto bytes : {""sv, "\0\xff"sv}) {
+        const auto diff = compare_binary(bytes, bytes);
+        g_assert_cmpuint(diff.old_size, ==, bytes.size());
+        g_assert_cmpuint(diff.new_size, ==, bytes.size());
+        g_assert_cmpuint(diff.changed_bytes, ==, 0);
+        g_assert_cmpuint(diff.range_count, ==, 0);
+        g_assert_true(diff.ranges.empty());
+        g_assert_false(diff.first_difference.has_value());
+    }
+
+    const std::string before(100, '\0');
+    const std::string after(150, '\0');
+    const auto longer = compare_binary(before, after);
+    const auto shorter = compare_binary(after, before);
+    g_assert_cmpuint(longer.old_size, ==, 100);
+    g_assert_cmpuint(longer.new_size, ==, 150);
+    g_assert_cmpuint(shorter.old_size, ==, 150);
+    g_assert_cmpuint(shorter.new_size, ==, 100);
+    for (const auto *diff : {&longer, &shorter}) {
+        g_assert_cmpuint(diff->changed_bytes, ==, 0);
+        g_assert_cmpuint(diff->range_count, ==, 0);
+        g_assert_true(diff->ranges.empty());
+        g_assert_true(diff->first_difference == 100);
+    }
+    g_assert_true(compare_binary({}, after).first_difference == 0);
+}
+
+void test_binary_single_and_merged() {
+    const std::string before(1024, '\0');
+    auto after = before;
+    after[100] = '\xff';
+    const auto single = compare_binary(before, after);
+    g_assert_cmpuint(single.changed_bytes, ==, 1);
+    g_assert_cmpuint(single.range_count, ==, 1);
+    g_assert_cmpuint(single.ranges.size(), ==, 1);
+    g_assert_true(single.first_difference == 100);
+    assert_range(single.ranges.front(), {100, 1});
+
+    after[100] = '\0';
+    after[10] = '\x01';
+    after[15] = '\x01';
+    for (auto gap : {8U, 4U, 3U}) {
+        BinaryOptions options;
+        options.merge_gap = gap;
+        const auto diff = compare_binary(before, after, options);
+        const bool merged = gap >= 4;
+        g_assert_cmpuint(diff.changed_bytes, ==, 2);
+        g_assert_cmpuint(diff.range_count, ==, merged ? 1 : 2);
+        g_assert_cmpuint(diff.ranges.size(), ==, diff.range_count);
+        g_assert_true(diff.first_difference == 10);
+        assert_range(diff.ranges.front(), {10, merged ? 6U : 1U});
+        if (!merged) {
+            assert_range(diff.ranges.back(), {15, 1});
+        }
+    }
+}
+
+void test_binary_range_limit() {
+    const std::string before(3000, '\0');
+    auto after = before;
+    for (std::size_t i = 0; i < after.size(); i += 10) {
+        after[i] = '\x01';
+    }
+
+    for (auto cap : {256U, 0U}) {
+        BinaryOptions options;
+        options.max_ranges = cap;
+        const auto diff = compare_binary(before, after, options);
+        g_assert_cmpuint(diff.changed_bytes, ==, 300);
+        g_assert_cmpuint(diff.range_count, ==, 300);
+        g_assert_cmpuint(diff.ranges.size(), ==, cap);
+        g_assert_true(diff.first_difference == 0);
+        for (std::size_t i = 0; i < diff.ranges.size(); ++i) {
+            assert_range(diff.ranges[i], {i * 10, 1});
+        }
+    }
+}
+
+void test_binary_random_pairs() {
+    std::mt19937 rng(4957);
+    std::uniform_int_distribution<std::size_t> size(0, 128);
+    std::bernoulli_distribution byte;
+    for (unsigned trial = 0; trial < 200; ++trial) {
+        std::string before(size(rng), '\0');
+        std::string after(size(rng), '\0');
+        for (auto *input : {&before, &after}) {
+            for (auto &value : *input) {
+                value = byte(rng) ? '\xff' : '\0';
+            }
+        }
+
+        const auto common_size = std::min(before.size(), after.size());
+        BinaryOptions options;
+        options.merge_gap = trial % 9;
+        const auto diff = compare_binary(before, after, options);
+        g_assert_cmpuint(diff.ranges.size(), ==, diff.range_count);
+        std::size_t changed_bytes = 0;
+        auto range = diff.ranges.begin();
+        for (std::size_t i = 0; i < common_size; ++i) {
+            if (range != diff.ranges.end() && i == range->offset + range->length) {
+                ++range;
+            }
+            if (before[i] != after[i]) {
+                ++changed_bytes;
+                g_assert_true(range != diff.ranges.end() && range->offset <= i);
+            }
+        }
+        g_assert_cmpuint(diff.changed_bytes, ==, changed_bytes);
+    }
+}
+
+void test_binary_8_mib() {
+    const std::string before(8UL * 1024 * 1024, '\0');
+    const std::string after(before.size(), '\xff');
+    const auto started = std::chrono::steady_clock::now();
+    const auto diff = compare_binary(before, after);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    g_test_message("Two 8 MiB inputs, all bytes changed: %lld ms",
+                   static_cast<long long>(elapsed.count()));
+    g_assert_cmpuint(diff.changed_bytes, ==, before.size());
+    g_assert_cmpuint(diff.ranges.size(), ==, 1);
+    assert_range(diff.ranges.front(), {0, before.size()});
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -352,5 +483,10 @@ int main(int argc, char **argv) {
     g_test_add_func("/diff/image/threshold-and-neighbors", test_image_threshold_and_neighbors);
     g_test_add_func("/diff/image/region-limit", test_image_region_limit);
     g_test_add_func("/diff/image/resize-and-errors", test_image_resize_and_errors);
+    g_test_add_func("/diff/binary/equal-and-resize", test_binary_equal_and_resize);
+    g_test_add_func("/diff/binary/single-and-merged", test_binary_single_and_merged);
+    g_test_add_func("/diff/binary/range-limit", test_binary_range_limit);
+    g_test_add_func("/diff/binary/random-pairs", test_binary_random_pairs);
+    g_test_add_func("/diff/binary/8-mib", test_binary_8_mib);
     return g_test_run();
 }

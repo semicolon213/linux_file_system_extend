@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -72,5 +73,26 @@ struct ImageOptions {
 
 core::Result<ImageDiff> compare_images(const ImageView &before, const ImageView &after,
                                        const ImageOptions &options = {});
+
+struct ByteRange {
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+};
+
+struct BinaryDiff {
+    std::uint64_t old_size = 0, new_size = 0;
+    std::uint64_t changed_bytes = 0;
+    std::vector<ByteRange> ranges;
+    std::uint32_t range_count = 0;
+    std::optional<std::uint64_t> first_difference;
+};
+
+struct BinaryOptions {
+    std::uint32_t merge_gap = 8;
+    std::uint32_t max_ranges = 256;
+};
+
+BinaryDiff compare_binary(std::string_view before, std::string_view after,
+                          const BinaryOptions &options = {});
 
 } // namespace filescope::diff
