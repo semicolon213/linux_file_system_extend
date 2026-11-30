@@ -1,0 +1,5 @@
+add_executable(test_disk test_disk.cpp)
+target_link_libraries(test_disk PRIVATE filescope_disk filescope_test_support)
+filescope_configure_target(test_disk)
+filescope_add_test(disk test_disk)
+set_tests_properties(disk PROPERTIES LABELS unit ENVIRONMENT "TMPDIR=/tmp")
