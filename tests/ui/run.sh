@@ -25,6 +25,7 @@ case "${2:-}" in
     r3-search) run_suite r3_search_interaction "$1" ;;
     r3-trash) run_suite r3_trash_interaction "$1" ;;
     r3-history) run_suite r3_history_interaction "$1" ;;
+    r3-disk) run_suite r3_disk_interaction "$1" ;;
     *)
         run_suite interaction "$1"
         run_suite history_interaction "$1"
@@ -34,5 +35,6 @@ case "${2:-}" in
         run_suite r3_search_interaction "$1"
         run_suite r3_trash_interaction "$1"
         run_suite r3_history_interaction "$1"
+        run_suite r3_disk_interaction "$1"
         ;;
 esac
