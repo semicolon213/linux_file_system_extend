@@ -16,25 +16,37 @@ report_matches() {
 }
 
 report_matches "core may depend only on GLib" src/core \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|sigc\+\+/|job/|fs/|mon/|nav/|dash/|diff/|his/|search/|trash/|ui/)'
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|sigc\+\+/|job/|fs/|mon/|nav/|dash/|diff/|his/|search/|trash/|disk/|pre/|dev/|ui/)'
 report_matches "dash may depend only on core and GLib" src/dash \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|job/|fs/|mon/|nav/|ui/)'
-report_matches "job must not depend on GTK, fs, mon, nav, dash, or ui" src/job \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|fs/|mon/|nav/|dash/|ui/)'
-report_matches "fs must not depend on GTK, mon, nav, dash, or ui" src/fs \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|mon/|nav/|dash/|ui/)'
-report_matches "mon must not depend on GTK, fs, job, nav, dash, or ui" src/mon \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|fs/|job/|nav/|dash/|ui/)'
-report_matches "nav must not depend on GTK, fs, job, mon, dash, or ui" src/nav \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|fs/|job/|mon/|dash/|ui/)'
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|job/|fs/|mon/|nav/|disk/|pre/|dev/|ui/)'
+report_matches "forbidden dependency in job" src/job \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|fs/|mon/|nav/|dash/|disk/|pre/|dev/|ui/)'
+report_matches "forbidden dependency in fs" src/fs \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|mon/|nav/|dash/|disk/|pre/|dev/|ui/)'
+report_matches "forbidden dependency in mon" src/mon \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|fs/|job/|nav/|dash/|disk/|pre/|dev/|ui/)'
+report_matches "forbidden dependency in nav" src/nav \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|fs/|job/|mon/|dash/|disk/|pre/|dev/|ui/)'
 report_matches "diff may depend only on core and GLib" src/diff \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|gdk-pixbuf/|job/|fs/|mon/|nav/|dash/|his/|search/|trash/|ui/)'
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|gdk-pixbuf/|job/|fs/|mon/|nav/|dash/|his/|search/|trash/|disk/|pre/|dev/|ui/)'
 report_matches "his may depend only on core, fs, GLib, and SQLite" src/his \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|job/|mon/|nav/|dash/|diff/|search/|trash/|ui/)'
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|job/|mon/|nav/|dash/|diff/|search/|trash/|disk/|pre/|dev/|ui/)'
 report_matches "search may depend only on core and GLib" src/search \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|job/|fs/|mon/|nav/|dash/|his/|diff/|trash/|ui/)'
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|job/|fs/|mon/|nav/|dash/|his/|diff/|trash/|disk/|pre/|dev/|ui/)'
 report_matches "trash may depend only on core, job, fs, and GLib" src/trash \
-    '^[[:space:]]*#include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|mon/|nav/|dash/|his/|diff/|search/|ui/)'
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|mon/|nav/|dash/|his/|diff/|search/|disk/|pre/|dev/|ui/)'
+
+report_matches "disk may depend only on core and GLib" src/disk \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|(job|fs|mon|nav|dash|his|diff|search|trash|pre|dev|ui)/)'
+report_matches "pre may depend only on core and GLib without sigc++ signals" src/pre \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|(gdk-pixbuf|sigc\+\+|job|fs|mon|nav|dash|his|diff|search|trash|disk|dev|ui)/)'
+report_matches "dev may depend only on core and GLib" src/dev \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|(job|fs|mon|nav|dash|his|diff|search|trash|disk|pre|ui)/)'
+
+report_matches "shell execution is forbidden" src \
+    '(^|[^[:alnum:]_])((system|popen)[[:space:]]*\(|(g_)?spawn_command_line_)|"/bin/sh"|"sh"[[:space:]]*,[[:space:]]*"-c"'
+report_matches "libgit2 includes are forbidden" src \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]git2\.h[>"]'
 
 while IFS= read -r file; do
     [[ "$file" == src/his/* ]] && continue
