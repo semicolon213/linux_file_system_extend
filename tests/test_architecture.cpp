@@ -18,13 +18,18 @@ bool run_architecture_check(const std::string &root) {
     return g_spawn_check_wait_status(status, nullptr);
 }
 
-void write_source(const std::string &directory, const char *include) {
+void write_source(const std::string &directory, const char *contents) {
     g_assert_cmpint(g_mkdir_with_parents(directory.c_str(), 0700), ==, 0);
     std::ofstream source(Glib::build_filename(directory, "sample.cpp"));
     g_assert_true(source.good());
-    source << "#include \"" << include << "\"\n";
+    source << contents << '\n';
     source.close();
     g_assert_true(source.good());
+}
+
+void write_include(const std::string &directory, const char *include) {
+    const std::string contents = "#include \"" + std::string(include) + "\"";
+    write_source(directory, contents.c_str());
 }
 
 void copy_architecture_script(const std::string &root) {
@@ -47,11 +52,11 @@ void test_architecture_rejects_core_dependencies() {
     copy_architecture_script(environment.root());
     const std::string core = Glib::build_filename(environment.root(), "src", "core");
 
-    write_source(core, "mon/mon.hpp");
+    write_include(core, "mon/mon.hpp");
     g_assert_false(run_architecture_check(environment.root()));
-    write_source(core, "gtkmm.h");
+    write_include(core, "gtkmm.h");
     g_assert_false(run_architecture_check(environment.root()));
-    write_source(core, "core/error.hpp");
+    write_include(core, "core/error.hpp");
     g_assert_true(run_architecture_check(environment.root()));
 }
 
@@ -62,7 +67,7 @@ struct DependencyCase {
     bool allowed;
 };
 
-constexpr DependencyCase r2_dependencies[] = {
+constexpr DependencyCase dependencies[] = {
     {"/architecture/diff/gtk", "diff", "gtkmm.h", false},
     {"/architecture/diff/pixbuf", "diff", "gdk-pixbuf/gdk-pixbuf.h", false},
     {"/architecture/search/history", "search", "his/his.hpp", false},
@@ -71,15 +76,47 @@ constexpr DependencyCase r2_dependencies[] = {
     {"/architecture/his/ayatana", "his", "libayatana-appindicator/app-indicator.h", false},
     {"/architecture/his/sqlite", "his", "sqlite3.h", true},
     {"/architecture/ui/ayatana", "ui", "libayatana-appindicator/app-indicator.h", true},
+    {"/architecture/disk/gtk", "disk", "gtkmm.h", false},
+    {"/architecture/disk/fs", "disk", "fs/fs.hpp", false},
+    {"/architecture/disk/sigc", "disk", "sigc++/signal.h", true},
+    {"/architecture/pre/pixbuf", "pre", "gdk-pixbuf/gdk-pixbuf.h", false},
+    {"/architecture/pre/diff", "pre", "diff/diff.hpp", false},
+    {"/architecture/pre/sigc", "pre", "sigc++/signal.h", false},
+    {"/architecture/dev/git2", "dev", "git2.h", false},
+    {"/architecture/dev/job", "dev", "job/job.hpp", false},
+    {"/architecture/his/disk", "his", "disk/disk.hpp", false},
+    {"/architecture/search/pre", "search", "pre/pre.hpp", false},
+    {"/architecture/dash/dev", "dash", "dev/dev.hpp", false},
+    {"/architecture/ui/disk", "ui", "disk/disk.hpp", true},
+    {"/architecture/ui/pre", "ui", "pre/pre.hpp", true},
+    {"/architecture/ui/dev", "ui", "dev/dev.hpp", true},
+    {"/architecture/ui/git2", "ui", "git2.h", false},
 };
 
-void test_architecture_r2_dependency(gconstpointer data) {
+void test_architecture_dependency(gconstpointer data) {
     const auto &test_case = *static_cast<const DependencyCase *>(data);
     filescope::test::TestEnvironment environment;
     copy_architecture_script(environment.root());
-    write_source(Glib::build_filename(environment.root(), "src", test_case.module),
-                 test_case.include);
+    write_include(Glib::build_filename(environment.root(), "src", test_case.module),
+                  test_case.include);
     g_assert_cmpint(run_architecture_check(environment.root()), ==, test_case.allowed);
+}
+
+void test_architecture_rejects_shell_execution() {
+    filescope::test::TestEnvironment environment;
+    copy_architecture_script(environment.root());
+    const std::string dev = Glib::build_filename(environment.root(), "src", "dev");
+    for (const char *contents :
+         {"popen(", "system(", "g_spawn_command_line_sync", "Glib::spawn_command_line_async",
+          "\"/bin/sh\"", "{\"sh\", \"-c\""}) {
+        write_source(dev, contents);
+        g_assert_false(run_architecture_check(environment.root()));
+    }
+    write_source(dev, "// file system\nconst char *label = \"file system\";");
+    g_assert_true(run_architecture_check(environment.root()));
+
+    write_source(Glib::build_filename(environment.root(), "src", "ui"), "std::system (");
+    g_assert_false(run_architecture_check(environment.root()));
 }
 
 } // namespace
@@ -88,8 +125,9 @@ int main(int argc, char **argv) {
     g_test_init(&argc, &argv, nullptr);
     g_test_add_func("/architecture/core/dependency-check",
                     test_architecture_rejects_core_dependencies);
-    for (const auto &test_case : r2_dependencies) {
-        g_test_add_data_func(test_case.path, &test_case, test_architecture_r2_dependency);
+    for (const auto &test_case : dependencies) {
+        g_test_add_data_func(test_case.path, &test_case, test_architecture_dependency);
     }
+    g_test_add_func("/architecture/src/shell-execution", test_architecture_rejects_shell_execution);
     return g_test_run();
 }
