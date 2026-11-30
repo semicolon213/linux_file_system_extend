@@ -1001,14 +1001,14 @@ class Searcher {
 
 #### R3 추가 (search.hpp)
 
-SRC-002(실시간 검색: 다시 시작 규칙은 기존 start 그대로, 300ms 입력 대기는 ui §7 R3), SRC-005(내용), SRC-006(정규식), SRC-007(glob), SRC-008(크기), SRC-009(날짜), SRC-012(복합 조건). 새 패키지 없이 `Glib::Regex`와 `GPatternSpec`(`g_pattern_match`)을 쓴다. 색인(SRC-013~015)은 R4 이후다.
+SRC-002(실시간 검색: 다시 시작 규칙은 기존 start 그대로, 300ms 입력 대기는 ui §7 R3), SRC-005(내용), SRC-006(정규식), SRC-007(glob), SRC-008(크기), SRC-009(날짜), SRC-012(복합 조건). 새 패키지 없이 `Glib::Regex`와 `GPatternSpec`(`g_pattern_spec_match`)을 쓴다. 색인(SRC-013~015)은 R4 이후다.
 
 ```cpp
 namespace filescope::search {
 
 enum class NameMode {
     SUBSTRING, // R2 동작: casefold 부분 일치
-    GLOB,      // SRC-007: g_pattern_match. 패턴과 표시 이름을 모두 casefold한 뒤 이름 전체와 맞춘다('*', '?'만, 경로 구분자 없음)
+    GLOB,      // SRC-007: g_pattern_spec_match. 패턴과 표시 이름을 모두 casefold한 뒤 이름 전체와 맞춘다('*', '?'만, 경로 구분자 없음)
     REGEX,     // SRC-006: Glib::Regex(CASELESS | OPTIMIZE), 표시 이름에서 부분 일치(match)
 };
 

@@ -148,7 +148,7 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 | SRC-002 | R3-T02, R3-T09 | TC-SRC-002: 진행 중 재시작 시 이전 취소 먼저, 300ms 입력 대기 1회 검색 | PLANNED |
 | SRC-005 | R3-T02, R3-T09 | TC-SRC-005: casefold 내용 일치, NUL·비 UTF-8·4MiB 초과 건너뜀 수, FIFO 비차단 | PLANNED |
 | SRC-006 | R3-T02, R3-T09 | TC-SRC-006: Glib::Regex 이름 일치, 잘못된 패턴 FAILED, 느린 패턴 종료 | PLANNED |
-| SRC-007 | R3-T02, R3-T09 | TC-SRC-007: g_pattern_match 이름 전체 일치(대소문자 무시) | PLANNED |
+| SRC-007 | R3-T02, R3-T09 | TC-SRC-007: g_pattern_spec_match 이름 전체 일치(대소문자 무시) | PLANNED |
 | SRC-008 | R3-T02, R3-T09 | TC-SRC-008: 크기 범위(포함), 정규 파일만, min > max FAILED | PLANNED |
 | SRC-009 | R3-T02, R3-T09 | TC-SRC-009: mtime 범위(after 포함, before 제외) | PLANNED |
 | SRC-012 | R3-T02, R3-T09 | TC-SRC-012: 조건 AND, 싼 조건 먼저(내용은 통과 파일만 읽음) | PLANNED |
@@ -281,7 +281,7 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 ### 결정 기록 (2026-11-30, 사용자): R3 범위
 
 - 사용자가 권장안을 채택했다. R3는 새 시스템 패키지 없는 MVP다.
-  - 검색 SRC-002, 005~009, 012 (`Glib::Regex`, `g_pattern_match`)
+  - 검색 SRC-002, 005~009, 012 (`Glib::Regex`, `g_pattern_spec_match`)
   - 휴지통 TRASH-004, 007, 008, 011
   - 이력 HIS-002, 003, 006, 010, 015
   - 디스크 DISK-001(P0, R3 배정), 003, 004(Cairo treemap), 006, 007, 008, 010, 011, 014

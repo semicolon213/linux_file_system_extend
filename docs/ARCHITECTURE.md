@@ -144,7 +144,7 @@ tests/
 R1: core, job, fs, mon, nav, dash, ui. R2: his(SQLite, 자동 버전·복원), diff(줄 Diff·이미지 비교), search(기능 ID SRC, 디렉터리 이름은 `search`), trash(휴지통 관리), ui 트레이·요약 창·변경 내용 패널. pre 모듈은 R3로 미룬다(R2의 PRE-001/003은 fs::read_text/write_text와 ui 편집기로 충분하다). 변경 내용 패널과 Diff는 R2 이력에 의존한다. libarchive, GtkSourceView4, VTE, Poppler, libgit2는 해당 기능 릴리스에서 도입한다.
 
 R3(2026-11-30 사용자 결정, ADR-0010): 새 시스템 패키지 없이 disk(사용량·용량 분석·treemap 배치), pre(CSV·HEX·구간 읽기), dev(git CLI·프로젝트 감지·편집기 실행)를 더하고 search(정규식·glob·크기·날짜·내용·복합), trash(지정 위치 복원·충돌 정책·거르기), diff(`compare_binary`), his(타임라인·이름 추적·체크포인트, DB v2)를 넓힌다. 의존성 변화:
-- 새 pkg-config 패키지 없음. 정규식은 `Glib::Regex`, glob은 `GPatternSpec`(`g_pattern_match`), 이미지는 `Gdk::Pixbuf`(ui), treemap은 cairomm(ui), git은 실행 시 `git` 프로그램(없으면 NOT_SUPPORTED)이다.
+- 새 pkg-config 패키지 없음. 정규식은 `Glib::Regex`, glob은 `GPatternSpec`(`g_pattern_spec_match`), 이미지는 `Gdk::Pixbuf`(ui), treemap은 cairomm(ui), git은 실행 시 `git` 프로그램(없으면 NOT_SUPPORTED)이다.
 - libgit2는 들이지 않는다(git CLI로 대체, ADR-0010). libarchive(PRE-014, docx·odt 비교)와 GtkSourceView4(PRE-002)는 R3-T12 선택 과제이며, 하게 되면 패키지 설치 확인과 이 절·ADR 보완이 먼저다. VTE(DEV-001~003), Poppler(PRE-005), GStreamer는 R4 이후다.
 - 자동화(AUTO)와 백업(BACK)은 R4로 옮긴다.
 

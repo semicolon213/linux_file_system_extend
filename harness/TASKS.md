@@ -736,7 +736,7 @@ R3 파일 소유권: 루트 빌드 파일·check-architecture.sh·tests/test_arc
   - SRC-002 재시작: 내용 검색 진행 중 start 재호출 → 이전 id CANCELLED가 먼저, 새 결과만 새 id. 1만 파일 내용 검색 중 cancel → 1초 안 CANCELLED.
   - R2 search 테스트 전부 통과.
 - 필수 테스트 / 게이트: G1~G6, G8(1만 파일 내용 검색 시간 기록)
-- 예상 위험 / 차단 조건: glibmm `Glib::Regex::match`는 match limit 실패를 false로만 알릴 수 있다. 테스트는 "끝나고 크래시 없음"만 판정한다. `g_pattern_match`는 UTF-8 문자열 기준이라 casefold한 표시 이름을 넘긴다.
+- 예상 위험 / 차단 조건: glibmm `Glib::Regex::match`는 match limit 실패를 false로만 알릴 수 있다. 테스트는 "끝나고 크래시 없음"만 판정한다. `g_pattern_spec_match`는 UTF-8 문자열 기준이라 casefold한 표시 이름을 넘긴다.
 - 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
 
 ## R3-T03 trash 지정 위치 복원·충돌 정책
