@@ -23,6 +23,10 @@ using presentation::display_path;
 using presentation::format_bytes;
 using presentation::format_time;
 
+constexpr std::array kCleanupTitles{"빈 파일", "빈 폴더", "끊어진 링크"};
+constexpr std::array kCleanupIcons{"text-x-generic-symbolic", "folder-symbolic",
+                                   "emblem-symbolic-link"};
+
 void style(Gtk::Widget &widget, const char *name) { widget.get_style_context()->add_class(name); }
 
 Gtk::Label &label(Gtk::Box &box, const Glib::ustring &text = {}, bool expand = false) {
@@ -115,12 +119,14 @@ class UsageBar final : public Gtk::DrawingArea {
 
 class Treemap final : public Gtk::DrawingArea {
   public:
-    Treemap(Gtk::Label &path, Gtk::Label &omitted, Gtk::Button &up)
+    Treemap(Gtk::Label &path, Gtk::Button &up, Gtk::Label &omitted)
         : path_(path), omitted_(omitted), up_(up) {
         set_can_focus(true);
         get_accessible()->set_name("디스크 용량 지도");
         set_has_tooltip(true);
-        add_events(Gdk::POINTER_MOTION_MASK | Gdk::LEAVE_NOTIFY_MASK | Gdk::BUTTON_PRESS_MASK);
+        add_events(Gdk::POINTER_MOTION_MASK);
+        add_events(Gdk::LEAVE_NOTIFY_MASK);
+        add_events(Gdk::BUTTON_PRESS_MASK);
         up_.signal_clicked().connect(sigc::mem_fun(*this, &Treemap::up));
         signal_query_tooltip().connect(sigc::mem_fun(*this, &Treemap::tooltip));
     }
@@ -205,7 +211,7 @@ class Treemap final : public Gtk::DrawingArea {
         }
         if (const auto index = hit(event->x, event->y)) {
             grab_focus();
-            set_focus(*index);
+            set_focus(index);
             if (event->type == GDK_2BUTTON_PRESS) {
                 descend(*index);
             }
@@ -319,7 +325,7 @@ class Treemap final : public Gtk::DrawingArea {
             if (rect.depth == 1) {
                 parent = &rect;
                 expected += positive_children(rect.node);
-            } else {
+            } else if (parent) {
                 const auto header = std::min(18.0, parent->height);
                 const auto scale = (parent->height - header) / parent->height;
                 rect.y = parent->y + header + (rect.y - parent->y) * scale;
@@ -838,7 +844,7 @@ class DiskView::Impl : public sigc::trackable {
         style(*up, "fs-disk-compact");
         map_bar->pack_end(*up, false, false);
         map_page->pack_start(*map_bar, false, false);
-        map_ = Gtk::make_managed<Treemap>(path, omitted, *up);
+        map_ = Gtk::make_managed<Treemap>(path, *up, omitted);
         map_page->pack_start(*map_, true, true);
         results_->add(*map_page, "map", "지도");
 
@@ -903,16 +909,15 @@ class DiskView::Impl : public sigc::trackable {
         auto &controls = category(*page, "정리 대상 종류");
         Gtk::RadioButton::Group group;
         cleanup_ = Gtk::make_managed<Gtk::Stack>();
-        const std::array titles{"빈 파일", "빈 폴더", "끊어진 링크"};
         const std::array blanks{"빈 파일이 없습니다", "빈 폴더가 없습니다",
                                 "끊어진 링크가 없습니다"};
         for (std::size_t index = 0; index < cleanup_stores_.size(); ++index) {
-            auto &choice = segment(controls, group, titles[index]);
+            auto &choice = segment(controls, group, kCleanupTitles[index]);
             cleanup_buttons_[index] = &choice;
             choice.signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &Impl::select_category),
                                                        &choice, cleanup_, std::to_string(index)));
             cleanup_stores_[index] = Gtk::ListStore::create(columns_);
-            auto &list = table(cleanup_stores_[index], titles[index]);
+            auto &list = table(cleanup_stores_[index], kCleanupTitles[index]);
             name_column(list);
             text_column(list, "위치", columns_.location);
             bind_open(list, true);
@@ -1065,8 +1070,7 @@ class DiskView::Impl : public sigc::trackable {
             }
             return;
         }
-        report_ = result.value();
-        fill_results();
+        fill_results(report_.emplace(result.value()));
         show_state("report");
     }
 
@@ -1100,47 +1104,47 @@ class DiskView::Impl : public sigc::trackable {
         row[columns_.logical] = format_bytes(size.logical);
     }
 
-    void fill_tree(std::uint32_t index, const Gtk::TreeModel::Children &children,
-                   std::uint64_t parent_size) {
-        const auto &node = report_->nodes[index];
+    void fill_tree(const disk::Report &report, std::uint32_t index,
+                   const Gtk::TreeModel::Children &children, std::uint64_t parent_size) {
+        const auto &node = report.nodes[index];
         const auto iter = tree_store_->append(children);
-        const auto row = *iter;
+        const auto &row = *iter;
         fill_path(row, node.path, "folder-symbolic");
         fill_size(row, node.size);
         row[columns_.count] = std::to_string(node.files);
-        const auto weight = bytes(node.size, report_->metric);
+        const auto weight = bytes(node.size, report.metric);
         row[columns_.share] = percent(weight, parent_size);
         for (auto child : node.children) {
-            fill_tree(child, iter->children(), weight);
+            fill_tree(report, child, iter->children(), weight);
         }
     }
 
-    void fill_results() {
-        const auto size = report_->nodes.empty() ? disk::Size{} : report_->nodes.front().size;
-        const auto weight = bytes(size, report_->metric);
-        summary_->set_text(totals(report_->files, report_->dirs) + " · 할당 " +
+    void fill_results(const disk::Report &report) {
+        const auto size = report.nodes.empty() ? disk::Size{} : report.nodes.front().size;
+        const auto weight = bytes(size, report.metric);
+        summary_->set_text(totals(report.files, report.dirs) + " · 할당 " +
                            format_bytes(size.allocated) + " · 논리 " + format_bytes(size.logical) +
                            " · " + format_time(g_get_real_time(), false) + " 분석");
-        fill_notes();
-        const bool allocated = report_->metric == disk::Metric::ALLOCATED;
+        fill_notes(report);
+        const bool allocated = report.metric == disk::Metric::ALLOCATED;
         for (const auto &[alloc, logic] : metric_headers_) {
             alloc->get_button()->get_style_context()->remove_class("fs-disk-metric");
             logic->get_button()->get_style_context()->remove_class("fs-disk-metric");
             style(*(allocated ? alloc : logic)->get_button(), "fs-disk-metric");
         }
-        if (!report_->nodes.empty()) {
-            fill_tree(0, tree_store_->children(), weight);
+        if (!report.nodes.empty()) {
+            fill_tree(report, 0, tree_store_->children(), weight);
             tree_->expand_row(Gtk::TreeModel::Path("0"), false);
         }
-        map_->set_report(&*report_);
-        for (const auto &ext : report_->extensions) {
+        map_->set_report(&report);
+        for (const auto &ext : report.extensions) {
             const auto row = *extensions_->append();
             row[columns_.name] = ext.ext.empty() ? "확장자 없음" : "." + display_path(ext.ext);
             row[columns_.count] = std::to_string(ext.files);
-            row[columns_.share] = percent(bytes(ext.size, report_->metric), weight);
+            row[columns_.share] = percent(bytes(ext.size, report.metric), weight);
             fill_size(row, ext.size);
         }
-        for (const auto &item : report_->largest_files) {
+        for (const auto &item : report.largest_files) {
             const auto row = *large_stores_[0]->append();
             fill_path(row, item.path, "text-x-generic-symbolic");
             fill_size(row, item.size);
@@ -1148,62 +1152,58 @@ class DiskView::Impl : public sigc::trackable {
                 Glib::DateTime::create_now_local(item.mtime_ns / G_TIME_SPAN_SECOND / 1000);
             row[columns_.date] = date ? date.format("%Y-%m-%d %H:%M") : "—";
         }
-        for (const auto &item : report_->largest_dirs) {
+        for (const auto &item : report.largest_dirs) {
             const auto row = *large_stores_[1]->append();
             fill_path(row, item.path, "folder-symbolic");
             fill_size(row, item.size);
             row[columns_.count] = std::to_string(item.files);
         }
-        fill_cleanup(0, report_->empty_files, report_->empty_files_count, "빈 파일",
-                     "text-x-generic-symbolic");
-        fill_cleanup(1, report_->empty_dirs, report_->empty_dirs_count, "빈 폴더",
-                     "folder-symbolic");
-        fill_cleanup(2, report_->broken_links, report_->broken_links_count, "끊어진 링크",
-                     "emblem-symbolic-link");
+        fill_cleanup(0, report.empty_files, report.empty_files_count);
+        fill_cleanup(1, report.empty_dirs, report.empty_dirs_count);
+        fill_cleanup(2, report.broken_links, report.broken_links_count);
     }
 
-    void fill_notes() {
+    void fill_notes(const disk::Report &report) {
         std::string notes;
-        if (!report_->denied.empty()) {
-            notes += "접근 불가 " + std::to_string(report_->denied.size()) +
-                     (report_->denied_more ? "+ · " : " · ");
+        if (!report.denied.empty()) {
+            notes += "접근 불가 " + std::to_string(report.denied.size()) +
+                     (report.denied_more ? "+ · " : " · ");
         }
-        if (!report_->mount_points.empty()) {
-            notes += "들어가지 않은 마운트 " + std::to_string(report_->mount_points.size()) + " · ";
+        if (!report.mount_points.empty()) {
+            notes += "들어가지 않은 마운트 " + std::to_string(report.mount_points.size()) + " · ";
         }
-        if (report_->hardlinks_deduplicated != 0) {
-            notes += "하드 링크 " + std::to_string(report_->hardlinks_deduplicated) +
-                     "개는 한 번만 셈 · ";
+        if (report.hardlinks_deduplicated != 0) {
+            notes +=
+                "하드 링크 " + std::to_string(report.hardlinks_deduplicated) + "개는 한 번만 셈 · ";
         }
-        if (report_->errors != 0) {
-            notes += "기타 오류 " + std::to_string(report_->errors) + " · ";
+        if (report.errors != 0) {
+            notes += "기타 오류 " + std::to_string(report.errors) + " · ";
         }
         notes_->set_text(notes + "분석 이후 변경은 반영되지 않습니다");
-        const bool has_details = !report_->denied.empty() || !report_->mount_points.empty();
+        const bool has_details = !report.denied.empty() || !report.mount_points.empty();
         details_button_->set_visible(has_details);
         std::string paths;
         std::size_t count = 0;
-        for (const auto *entries : {&report_->denied, &report_->mount_points}) {
+        for (const auto *entries : {&report.denied, &report.mount_points}) {
             for (const auto &path : *entries) {
                 if (count++ < 100) {
                     paths += display_path(path) + "\n";
                 }
             }
         }
-        if (count > 100 || report_->denied_more) {
+        if (count > 100 || report.denied_more) {
             paths += "외 더 있음";
         }
         details_paths_->set_text(paths);
     }
 
-    // The category label is the visible UI text and the icon is a themed icon identifier.
-    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-    void fill_cleanup(std::size_t index, const std::vector<std::string> &paths, std::uint64_t count,
-                      const char *name, const char *icon) {
+    void fill_cleanup(std::size_t index, const std::vector<std::string> &paths,
+                      std::uint64_t count) {
         for (const auto &path : paths) {
-            fill_path(*cleanup_stores_[index]->append(), path, icon);
+            fill_path(*cleanup_stores_[index]->append(), path, kCleanupIcons[index]);
         }
-        cleanup_buttons_[index]->set_label(std::string(name) + " " + std::to_string(count));
+        cleanup_buttons_[index]->set_label(std::string(kCleanupTitles[index]) + " " +
+                                           std::to_string(count));
         cleanup_states_[index]->set_visible_child(paths.empty() ? "empty" : "list");
         cleanup_notes_[index]->set_visible(count > paths.size());
         cleanup_notes_[index]->set_text("처음 " + std::to_string(paths.size()) +
