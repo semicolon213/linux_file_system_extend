@@ -55,7 +55,7 @@
 | R3-T07 pre | READY (R3-T01 병합 뒤 착수) | R3-T01 |
 | R3-T08 dev | READY (R3-T01 병합 뒤 착수) | R3-T01 |
 | R3-T09 ui 검색·휴지통·이력 화면 | READY | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
-| R3-T10 ui 디스크 화면 | BLOCKED (선행 작업) | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T10 ui 디스크 화면 | READY | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T11 ui 미리보기·개발 도구 화면 | BLOCKED (선행 작업) | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T12 libarchive·GtkSourceView (선택) | BACKLOG | 사용자 결정·패키지 설치, ARCHITECTURE §6·ADR 보완 |
 
