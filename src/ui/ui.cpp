@@ -1993,14 +1993,17 @@ class MainWindow::Impl : public sigc::trackable {
         auto *page = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
         auto *bar = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
         add_class(*bar, "fs-trash-tools");
+        auto *filters = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        auto *actions = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        actions->set_halign(Gtk::ALIGN_END);
         auto *title = Gtk::make_managed<Gtk::Label>("휴지통");
         add_class(*title, "fs-empty-title");
-        bar->pack_start(*title, false, false);
-        build_trash_filters(*bar);
+        filters->pack_start(*title, false, false);
+        build_trash_filters(*filters);
         trash_status_ = Gtk::make_managed<Gtk::Label>();
         trash_status_->set_xalign(0);
         trash_status_->set_line_wrap(true);
-        bar->pack_start(*trash_status_, true, true);
+        filters->pack_start(*trash_status_, true, true);
         auto *restore_buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
         add_class(*restore_buttons, "linked");
         trash_restore_ = Gtk::make_managed<Gtk::Button>("원래 위치로 복원");
@@ -2017,16 +2020,32 @@ class MainWindow::Impl : public sigc::trackable {
         menu->show_all();
         trash_restore_menu_->set_popup(*menu);
         restore_buttons->pack_start(*trash_restore_menu_, false, false);
-        bar->pack_start(*restore_buttons, false, false);
+        actions->pack_start(*restore_buttons, false, false);
         trash_delete_ = Gtk::make_managed<Gtk::Button>("영구 삭제…");
         trash_empty_ = Gtk::make_managed<Gtk::Button>("휴지통 비우기…");
         trash_delete_->signal_clicked().connect([this] { confirm_trash_delete(false); });
         trash_empty_->signal_clicked().connect([this] { confirm_trash_delete(true); });
         for (auto *button : {trash_delete_, trash_empty_}) {
-            bar->pack_start(*button, false, false);
+            actions->pack_start(*button, false, false);
             button->set_sensitive(false);
         }
-        page->pack_start(*bar, false, false);
+        auto *toolbar = Gtk::make_managed<Gtk::ScrolledWindow>();
+        toolbar->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+        bar->pack_start(*filters, true, true);
+        bar->pack_end(*actions, false, false);
+        toolbar->add(*bar);
+        toolbar->signal_size_allocate().connect([bar, filters, actions](Gtk::Allocation &size) {
+            int filters_min = 0, actions_min = 0, natural = 0;
+            filters->get_preferred_width(filters_min, natural);
+            actions->get_preferred_width(actions_min, natural);
+            const auto orientation = size.get_width() >= filters_min + actions_min + 30
+                                         ? Gtk::ORIENTATION_HORIZONTAL
+                                         : Gtk::ORIENTATION_VERTICAL;
+            if (bar->get_orientation() != orientation) {
+                bar->set_orientation(orientation);
+            }
+        });
+        page->pack_start(*toolbar, false, false);
         trash_error_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
         add_class(*trash_error_, "fs-band");
         trash_error_->set_no_show_all(true);

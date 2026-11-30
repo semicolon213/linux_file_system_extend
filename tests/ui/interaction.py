@@ -34,7 +34,8 @@ Xtst.XTestFakeButtonEvent.argtypes = Xtst.XTestFakeKeyEvent.argtypes
 Xtst.XTestFakeMotionEvent.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_ulong]
 display = X11.XOpenDisplay(None)
 assert display, "Xvfb display is unavailable"
-JOB_ITEMS = 20000
+# Empty files keep the copy busy without consuming tmpfs data blocks.
+JOB_ITEMS = 90_000
 
 
 def key(symbol, *modifiers):
@@ -361,7 +362,7 @@ def exercise(app, home, fixture):
     wait("queued job leaves the waiting list", lambda: not named(app, "대기 1개"))
     assert (job_target / "queued-cancel").is_file()
     queued_result = find(app, "작업을 취소했습니다 · 완료된 항목 0개")
-    click(button("작업 결과 닫기"))
+    assert button("작업 결과 닫기").get_action_iface().do_action(0)
     wait("queued cancellation result is dismissed", lambda: not showing(queued_result))
 
     select("queued-trash")
@@ -387,7 +388,7 @@ def exercise(app, home, fixture):
     find(app, "이 폴더를 감시하지 않습니다")
     assert sum(1 for _ in (job_target / "job-source").glob("*")) < JOB_ITEMS
     assert sum(1 for _ in (fixture / "job-origin/job-source").iterdir()) == JOB_ITEMS
-    print("PASS unwatched refresh, queued cancellation, 20000-file copy cancellation within 1s "
+    print(f"PASS unwatched refresh, queued cancellation, {JOB_ITEMS}-file copy cancellation within 1s "
           "and queued Trash", flush=True)
 
     navigate(second)
@@ -629,6 +630,9 @@ def main():
     fixture = Path(sys.argv[2])
     home = fixture / "home"
     assert home == Path(os.environ["HOME"]), "run through tests/ui/run.sh"
+    gtk_config = Path(os.environ["XDG_CONFIG_HOME"]) / "gtk-3.0"
+    gtk_config.mkdir()
+    (gtk_config / "settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
     first = home / "first"
     second = home / "second"
     first.mkdir()
@@ -640,7 +644,7 @@ def main():
     job_source = fixture / "job-origin/job-source"
     job_source.mkdir(parents=True)
     for i in range(JOB_ITEMS):
-        (job_source / f"item-{i:04d}").write_bytes(b"copy fixture\n")
+        (job_source / f"item-{i:06d}").touch()
 
     run(binary, lambda app: exercise(app, home, fixture))
 

@@ -345,8 +345,20 @@ std::string hex_offset(std::uint64_t offset) {
 void show_hex_window(Gtk::TextView &view, std::string_view bytes, std::string_view other,
                      std::size_t offset, bool after) {
     const auto buffer = view.get_buffer();
+    const auto mark_end = [&view, &buffer] {
+        auto tag = buffer->get_tag_table()->lookup("파일 끝");
+        if (!tag) {
+            tag = buffer->create_tag("파일 끝");
+            Gdk::RGBA dim;
+            if (view.get_style_context()->lookup_color("fs_dim", dim)) {
+                tag->property_foreground_rgba() = dim;
+            }
+        }
+        buffer->insert_with_tag(buffer->end(), "(파일 끝)", tag);
+    };
     if (offset >= bytes.size()) {
-        buffer->set_text("(파일 끝)");
+        buffer->set_text("");
+        mark_end();
         return;
     }
     const auto window = bytes.substr(offset, 256);
@@ -375,6 +387,9 @@ void show_hex_window(Gtk::TextView &view, std::string_view bytes, std::string_vi
             }
         }
         line = formatted.value().find('\n', line) + 1;
+    }
+    if (window.size() < 256 && other.size() > offset + window.size()) {
+        mark_end();
     }
 }
 
@@ -2059,7 +2074,6 @@ class ChangePanel::Impl : public sigc::trackable {
         if (confirmation_ || !watched || !can_checkpoint(target_.path)) {
             return;
         }
-        const auto root = *watched;
         confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
         confirmation_->get_style_context()->add_class("fs-change-confirm");
         body_->pack_start(*confirmation_, false, false);
@@ -2080,7 +2094,7 @@ class ChangePanel::Impl : public sigc::trackable {
         auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
         confirmation_->pack_start(*buttons, false, false);
         auto &cancel = append_button(*buttons, "취소", [this] { cancel_confirmation(); });
-        auto &create = append_button(*buttons, "만들기", [this, root, memo] {
+        auto &create = append_button(*buttons, "만들기", [this, root = *watched, memo] {
             const auto text = memo->get_text();
             if (text.empty() || text.bytes() > 200 || !can_checkpoint(target_.path) ||
                 watch_root_(target_.path) != root) {

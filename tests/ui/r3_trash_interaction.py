@@ -61,8 +61,12 @@ def exercise(app, home, trash):
     click(find(app, "여기에 복원"))
     wait("missing-info item restored in chosen folder", lambda: (directory / "missing.txt").exists())
     label(app, "1개를 " + str(directory) + "에 복원했습니다")
-    find(app, "폴더 열기")
+    click(find(app, "폴더 열기"))
+    find(app, "파일 목록")
     find(app, "휴지통 3")
+    click(find(app, "휴지통 3"))
+    table = find(app, "휴지통 항목")
+    model = table.get_table_iface()
 
     original = home / "restore.txt"
     original.write_text("occupant")
