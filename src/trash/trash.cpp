@@ -14,6 +14,7 @@
 #include <utility>
 
 #include <gio/gio.h>
+#include <glibmm/convert.h>
 #include <glibmm/miscutils.h>
 
 #include "core/fd.hpp"
@@ -24,6 +25,7 @@ namespace {
 
 using core::ErrorCode;
 using core::Result;
+using fs::ConflictPolicy;
 using ListResult = Result<std::vector<Item>>;
 constexpr std::string_view kInfoSuffix = ".trashinfo";
 
@@ -298,18 +300,85 @@ Result<void> unlink_info(const TrashDirectories &dirs, const std::string &name) 
     return {};
 }
 
-Result<void> restore_file(const TrashDirectories &dirs, const std::string &id, std::string &path,
-                          const job::Job &job) {
+Result<void> validate_id(const std::string &id) {
+    if (!core::validate_name(id)) {
+        return core::make_error(ErrorCode::INVALID_PATH, "Invalid trash item id");
+    }
+    return {};
+}
+
+Result<void> read_restore_path(const TrashDirectories &dirs, const RestoreRequest &request,
+                               std::string &path, GCancellable *token = nullptr) {
     Item item;
-    item.id = id;
-    read_info(dirs.info.get(), item, job.cancellable()->gobj());
-    if (job.is_cancelled()) {
+    item.id = request.id;
+    read_info(dirs.info.get(), item, token);
+    if (cancelled(token)) {
         return cancelled_error();
     }
-    if (!dirs.files || item.info_missing) {
+    if (!dirs.files || (item.info_missing && !request.target_dir)) {
         return core::make_error(ErrorCode::NOT_FOUND, "Trash item or its metadata is missing");
     }
-    path = std::move(item.original_path);
+    if (!request.target_dir) {
+        path = std::move(item.original_path);
+    } else {
+        const auto name = item.info_missing
+                              ? request.id
+                              : item.original_path.substr(item.original_path.find_last_of('/') + 1);
+        path = core::path_join(*request.target_dir, name);
+    }
+    return {};
+}
+
+bool same_directory(int fd, const std::string &path) {
+    struct stat opened {};
+    struct stat current {};
+    return fstat(fd, &opened) == 0 && lstat(path.c_str(), &current) == 0 &&
+           opened.st_dev == current.st_dev && opened.st_ino == current.st_ino;
+}
+
+std::string descriptor_path(int fd) { return "/proc/self/fd/" + std::to_string(fd); }
+
+std::string opened_path(int fd) {
+    const std::unique_ptr<char, decltype(&g_free)> resolved(
+        g_file_read_link(descriptor_path(fd).c_str(), nullptr), g_free);
+    return resolved ? resolved.get() : "";
+}
+
+Result<void> trash_conflict(const TrashDirectories &dirs, const std::string &id, int target,
+                            const std::string &parent, const std::string &name,
+                            const job::Job &job) {
+    const auto path = core::path_join(parent, name);
+    struct stat source {};
+    if (fstatat(dirs.files.get(), id.c_str(), &source, AT_SYMLINK_NOFOLLOW) != 0) {
+        return core::error_from_errno(errno, "stat trash item", id);
+    }
+    struct stat existing {};
+    if (fstatat(target, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+            return {};
+        }
+        return core::error_from_errno(errno, "stat restore destination", path);
+    }
+    if (S_ISDIR(source.st_mode) != S_ISDIR(existing.st_mode)) {
+        return core::make_error(S_ISDIR(existing.st_mode) ? ErrorCode::IS_DIRECTORY
+                                                          : ErrorCode::NOT_DIRECTORY,
+                                "Cannot overwrite a directory with a non-directory or vice versa");
+    }
+    const auto trash_root = opened_path(dirs.root.get());
+    if (trash_root.empty() || !same_directory(target, parent) ||
+        core::is_ancestor(trash_root, path) || core::is_ancestor(path, trash_root)) {
+        return core::make_error(ErrorCode::CONFLICT, "Cannot trash the restore destination");
+    }
+    return fs::trash(path, job.cancellable());
+}
+
+Result<void> restore_file(const TrashDirectories &dirs, const RestoreRequest &request,
+                          ConflictPolicy policy, job::ItemResult &item, const job::Job &job) {
+    auto &path = item.path;
+    if (const auto read = read_restore_path(dirs, request, path, job.cancellable()->gobj());
+        !read) {
+        return read.error();
+    }
     if (const auto safe = core::check_protected(path, core::PathOp::WRITE); !safe) {
         return safe.error();
     }
@@ -320,33 +389,100 @@ Result<void> restore_file(const TrashDirectories &dirs, const std::string &id, s
     if (!target) {
         return core::error_from_errno(errno, "open restore directory", parent);
     }
-    // Check the directory the kernel opened, including any symlinked ancestors.
-    const std::string fd_path = "/proc/self/fd/" + std::to_string(target.get());
-    const std::unique_ptr<char, decltype(&g_free)> resolved(
-        g_file_read_link(fd_path.c_str(), nullptr), g_free);
-    if (!resolved) {
+    const auto resolved = opened_path(target.get());
+    if (resolved.empty()) {
         return core::make_error(ErrorCode::IO, "Cannot resolve restore directory");
     }
     if (const auto safe =
-            core::check_protected(core::path_join(resolved.get(), name), core::PathOp::WRITE);
+            core::check_protected(core::path_join(resolved, name), core::PathOp::WRITE);
         !safe) {
         return safe.error();
     }
     if (job.is_cancelled()) {
         return cancelled_error();
     }
-    if (renameat2(dirs.files.get(), id.c_str(), target.get(), name.c_str(), RENAME_NOREPLACE) !=
-        0) {
-        return core::error_from_errno(errno, "restore trash item", path);
+    const auto move = [&](const std::string &basename) {
+        if (renameat2(dirs.files.get(), request.id.c_str(), target.get(), basename.c_str(),
+                      RENAME_NOREPLACE) == 0) {
+            return 0;
+        }
+        return errno == ENOTEMPTY ? EEXIST : errno;
+    };
+    int error = move(name);
+    if (error == EEXIST) {
+        switch (policy) {
+        case ConflictPolicy::FAIL:
+            break;
+        case ConflictPolicy::SKIP:
+            item.skipped = true;
+            return {};
+        case ConflictPolicy::KEEP_BOTH: {
+            constexpr int max_retries = 100;
+            const auto directory = descriptor_path(target.get());
+            for (int attempt = 0; attempt < max_retries && error == EEXIST; ++attempt) {
+                if (job.is_cancelled()) {
+                    return cancelled_error();
+                }
+                const auto candidate = fs::keep_both_name(directory, name);
+                if (!candidate) {
+                    return candidate.error();
+                }
+                if (job.is_cancelled()) {
+                    return cancelled_error();
+                }
+                path = core::path_join(parent, candidate.value());
+                error = move(candidate.value());
+            }
+            break;
+        }
+        case ConflictPolicy::OVERWRITE:
+            if (const auto trashed =
+                    trash_conflict(dirs, request.id, target.get(), resolved, name, job);
+                !trashed) {
+                return trashed.error();
+            }
+            error = move(name);
+            break;
+        }
     }
-    return unlink_info(dirs, info_name(id));
+    if (error != 0) {
+        return core::error_from_errno(error, "restore trash item", path);
+    }
+    return unlink_info(dirs, info_name(request.id));
 }
 
-bool same_directory(int fd, const std::string &path) {
-    struct stat opened {};
-    struct stat current {};
-    return fstat(fd, &opened) == 0 && lstat(path.c_str(), &current) == 0 &&
-           opened.st_dev == current.st_dev && opened.st_ino == current.st_ino;
+Result<void> run_restore(const std::vector<RestoreRequest> &requests, ConflictPolicy policy,
+                         job::Job &job) {
+    if (job.is_cancelled()) {
+        return cancelled_error();
+    }
+    TrashDirectories dirs{trash_dir(), {}, {}, {}};
+    if (const auto opened = open_trash(dirs); !opened) {
+        return opened.error();
+    }
+    job.report_total(-1, static_cast<std::int32_t>(requests.size()));
+    std::uint32_t progress = 0;
+    bool failed = false;
+    for (const auto &request : requests) {
+        if (job.is_cancelled()) {
+            return cancelled_error();
+        }
+        job::ItemResult item{core::path_join(dirs.path + "/files", request.id), {}, false};
+        const auto result = restore_file(dirs, request, policy, item, job);
+        if (!result) {
+            item.error = result.error();
+            failed = true;
+        }
+        job.report_progress(0, ++progress, item.path);
+        job.add_item_result(std::move(item));
+        if (!result && result.error().code == ErrorCode::CANCELLED) {
+            return result.error();
+        }
+    }
+    if (failed) {
+        return core::make_error(ErrorCode::PARTIAL, "One or more trash items failed");
+    }
+    return {};
 }
 
 Result<void> delete_file(const TrashDirectories &dirs, const std::string &id, const job::Job &job,
@@ -366,7 +502,7 @@ Result<void> delete_file(const TrashDirectories &dirs, const std::string &id, co
     return unlink_info(dirs, info_name(id));
 }
 
-enum class Action : std::uint8_t { RESTORE, DELETE, EMPTY };
+enum class Action : std::uint8_t { DELETE, EMPTY };
 
 Result<void> run_job(Action action, const std::vector<std::string> &selected, job::Job &job) {
     if (job.is_cancelled()) {
@@ -397,9 +533,8 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
         if (job.is_cancelled()) {
             return cancelled_error();
         }
-        std::string path = core::path_join(dirs.path + "/files", id);
-        const auto result = action == Action::RESTORE ? restore_file(dirs, id, path, job)
-                                                      : delete_file(dirs, id, job, path);
+        const auto path = core::path_join(dirs.path + "/files", id);
+        const auto result = delete_file(dirs, id, job, path);
         job.add_item_result({path, result ? std::nullopt : std::optional(result.error()), false});
         job.report_progress(0, ++progress, path);
         if (!result && result.error().code == ErrorCode::CANCELLED) {
@@ -441,8 +576,8 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
 Result<job::JobId> submit(job::JobQueue &queue, const std::vector<std::string> &ids, Action action,
                           const char *title) {
     for (const auto &id : ids) {
-        if (!core::validate_name(id)) {
-            return core::make_error(ErrorCode::INVALID_PATH, "Invalid trash item id");
+        if (const auto valid = validate_id(id); !valid) {
+            return valid.error();
         }
     }
     return queue.submit(title, [ids, action](job::Job &job) { return run_job(action, ids, job); });
@@ -479,7 +614,98 @@ void list_async(const Glib::RefPtr<Gio::Cancellable> &cancellable, ListSlot done
 }
 
 Result<job::JobId> restore(job::JobQueue &queue, const std::vector<std::string> &ids) {
-    return submit(queue, ids, Action::RESTORE, "Restore from trash");
+    std::vector<RestoreRequest> requests;
+    requests.reserve(ids.size());
+    for (const auto &id : ids) {
+        requests.push_back({id, std::nullopt});
+    }
+    return restore_to(queue, requests, ConflictPolicy::FAIL, fs::Confirmation::NONE);
+}
+
+Result<std::vector<std::string>> find_conflicts(const std::vector<RestoreRequest> &requests) {
+    for (const auto &request : requests) {
+        if (const auto valid = validate_id(request.id); !valid) {
+            return valid.error();
+        }
+        if (request.target_dir) {
+            if (const auto valid = core::validate_absolute(*request.target_dir); !valid) {
+                return valid.error();
+            }
+        }
+    }
+    TrashDirectories dirs{trash_dir(), {}, {}, {}};
+    if (const auto opened = open_trash(dirs); !opened) {
+        return opened.error();
+    }
+    std::vector<std::string> conflicts;
+    for (const auto &request : requests) {
+        std::string path;
+        if (const auto read = read_restore_path(dirs, request, path); !read) {
+            return read.error();
+        }
+        struct stat status {};
+        if (lstat(path.c_str(), &status) == 0) {
+            conflicts.push_back(request.id);
+        } else if (errno != ENOENT) {
+            return core::error_from_errno(errno, "lstat restore destination", path);
+        }
+    }
+    return conflicts;
+}
+
+Result<job::JobId> restore_to(job::JobQueue &queue, const std::vector<RestoreRequest> &requests,
+                              ConflictPolicy policy, fs::Confirmation confirmation) {
+    if (policy == ConflictPolicy::OVERWRITE && confirmation != fs::Confirmation::CONFIRMED) {
+        return core::make_error(ErrorCode::NOT_CONFIRMED, "Overwrite requires confirmation");
+    }
+    for (const auto &request : requests) {
+        if (const auto valid = validate_id(request.id); !valid) {
+            return valid.error();
+        }
+        if (!request.target_dir) {
+            continue;
+        }
+        const auto &directory = *request.target_dir;
+        if (const auto valid = core::validate_absolute(directory); !valid) {
+            return valid.error();
+        }
+        struct stat status {};
+        if (stat(directory.c_str(), &status) != 0) {
+            return core::error_from_errno(errno, "stat restore directory", directory);
+        }
+        if (!S_ISDIR(status.st_mode)) {
+            return core::make_error(ErrorCode::NOT_DIRECTORY,
+                                    "Restore destination is not a directory");
+        }
+    }
+    return queue.submit("Restore from trash", [requests, policy](job::Job &job) {
+        return run_restore(requests, policy, job);
+    });
+}
+
+std::vector<Item> filter_items(const std::vector<Item> &items, const ItemFilter &filter) {
+    const auto text = filter.text.casefold();
+    std::vector<Item> matched;
+    for (const auto &item : items) {
+        if (filter.deleted_after_us &&
+            (!item.deleted_at_us || *item.deleted_at_us < *filter.deleted_after_us)) {
+            continue;
+        }
+        if (filter.deleted_before_us &&
+            (!item.deleted_at_us || *item.deleted_at_us >= *filter.deleted_before_us)) {
+            continue;
+        }
+        if (!text.empty() &&
+            (item.original_path.empty() ||
+             (Glib::filename_display_name(item.original_path).casefold().find(text) ==
+                  Glib::ustring::npos &&
+              Glib::filename_display_basename(item.original_path).casefold().find(text) ==
+                  Glib::ustring::npos))) {
+            continue;
+        }
+        matched.push_back(item);
+    }
+    return matched;
 }
 
 Result<job::JobId> delete_items(job::JobQueue &queue, const std::vector<std::string> &ids,

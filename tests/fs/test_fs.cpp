@@ -346,6 +346,23 @@ void test_conflict_scan_and_protection() {
                     static_cast<int>(ErrorCode::PROTECTED_PATH));
 }
 
+void test_keep_both_name() {
+    filescope::test::TestEnvironment environment;
+    const auto &dir = environment.root();
+    const auto assert_name = [&dir](const char *name, const char *expected) {
+        const auto candidate = filescope::fs::keep_both_name(dir, name);
+        g_assert_true(candidate.ok());
+        g_assert_cmpstr(candidate.value().c_str(), ==, expected);
+    };
+    assert_name("x.txt", "x.txt");
+    write_file(join(dir, "x.txt"), "original");
+    assert_name("x.txt", "x (1).txt");
+    g_assert_cmpint(symlink("missing", join(dir, "x (1).txt").c_str()), ==, 0);
+    assert_name("x.txt", "x (2).txt");
+    write_file(join(dir, "README"), "original");
+    assert_name("README", "README (1)");
+}
+
 void test_create_permission_denied() {
     if (geteuid() == 0) {
         g_test_skip("permission denial is not reproducible as root");
@@ -374,6 +391,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/fs/text/too-large", test_text_too_large);
     g_test_add_func("/fs/text/write-failure-cleanup", test_text_write_failure_cleanup);
     g_test_add_func("/fs/conflicts-protection", test_conflict_scan_and_protection);
+    g_test_add_func("/fs/keep-both-name", test_keep_both_name);
     g_test_add_func("/fs/create-permission-denied", test_create_permission_denied);
     g_test_add_func("/fs/install/replace", test_install_replace);
     g_test_add_func("/fs/install/create", test_install_create);

@@ -30,6 +30,8 @@ core::Result<void> trash(const std::string &path,
 // [any] Returns source paths whose basenames already exist in dest_dir.
 core::Result<std::vector<std::string>> find_conflicts(const std::vector<std::string> &sources,
                                                       const std::string &dest_dir);
+// [any] Finds an available basename using the KEEP_BOTH naming rule.
+core::Result<std::string> keep_both_name(const std::string &dir, const std::string &name);
 
 inline constexpr std::size_t kTextMaxBytes = std::size_t{4} * 1024U * 1024U;
 

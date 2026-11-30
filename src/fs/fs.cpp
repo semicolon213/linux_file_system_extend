@@ -381,15 +381,15 @@ struct ResolvedTarget {
     bool replace = false;
 };
 
-core::Result<ResolvedTarget> keep_both_path(const std::string &target, const job::Job &job) {
-    const std::string directory = parent_path(target);
-    const std::string name = base_name(target);
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): directory precedes basename.
+core::Result<std::string> numbered_name(const std::string &directory, const std::string &name,
+                                        const job::Job *job) {
     const std::size_t dot = name.find_last_of('.');
     const bool has_extension = dot != std::string::npos && dot != 0;
     const std::string stem = has_extension ? name.substr(0, dot) : name;
     const std::string extension = has_extension ? name.substr(dot) : "";
     for (unsigned index = 1;; ++index) {
-        if (job.is_cancelled()) {
+        if (job != nullptr && job->is_cancelled()) {
             return cancelled_error();
         }
         std::string candidate_name = stem;
@@ -401,7 +401,7 @@ core::Result<ResolvedTarget> keep_both_path(const std::string &target, const job
         struct stat ignored {};
         if (lstat(candidate.c_str(), &ignored) != 0) {
             if (errno == ENOENT) {
-                return ResolvedTarget{candidate};
+                return candidate_name;
             }
             return core::error_from_errno(errno, "lstat", candidate);
         }
@@ -425,8 +425,14 @@ core::Result<ResolvedTarget> resolve_target(const std::string &source, const std
         return core::make_error(core::ErrorCode::EXISTS, "Destination already exists");
     case ConflictPolicy::SKIP:
         return ResolvedTarget{target, true};
-    case ConflictPolicy::KEEP_BOTH:
-        return keep_both_path(target, job);
+    case ConflictPolicy::KEEP_BOTH: {
+        const auto directory = parent_path(target);
+        const auto name = numbered_name(directory, base_name(target), &job);
+        if (!name) {
+            return name.error();
+        }
+        return ResolvedTarget{core::path_join(directory, name.value())};
+    }
     case ConflictPolicy::OVERWRITE: {
         if (confirmation != Confirmation::CONFIRMED) {
             return core::make_error(core::ErrorCode::NOT_CONFIRMED,
@@ -885,6 +891,25 @@ void set_source_removal_hook(void (*hook)(const std::string &)) noexcept {
 void force_next_cross_device_move() noexcept { force_cross_device.store(true); }
 
 } // namespace testing
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): directory precedes basename.
+core::Result<std::string> keep_both_name(const std::string &dir, const std::string &name) {
+    if (const auto valid = core::validate_absolute(dir); !valid) {
+        return valid.error();
+    }
+    if (const auto valid = core::validate_name(name); !valid) {
+        return valid.error();
+    }
+    const auto path = core::path_join(dir, name);
+    struct stat ignored {};
+    if (lstat(path.c_str(), &ignored) == 0) {
+        return numbered_name(dir, name, nullptr);
+    }
+    if (errno == ENOENT) {
+        return name;
+    }
+    return core::error_from_errno(errno, "lstat", path);
+}
 
 bool FileStamp::operator==(const FileStamp &other) const noexcept {
     return dev == other.dev && ino == other.ino && size == other.size && mtime_ns == other.mtime_ns;
