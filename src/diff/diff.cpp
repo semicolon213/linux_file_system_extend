@@ -331,4 +331,43 @@ core::Result<ImageDiff> compare_images(const ImageView &before, const ImageView 
     return result;
 }
 
+BinaryDiff compare_binary(std::string_view before, std::string_view after,
+                          const BinaryOptions &options) {
+    BinaryDiff result;
+    result.old_size = before.size();
+    result.new_size = after.size();
+    const auto common_size = std::min(before.size(), after.size());
+    const auto *old_bytes = before.data();
+    const auto *new_bytes = after.data();
+    std::size_t range_count = 0;
+    std::size_t range_begin = 0;
+    std::size_t last_difference = 0;
+    for (std::size_t i = 0; i < common_size; ++i) {
+        if (old_bytes[i] == new_bytes[i]) {
+            continue;
+        }
+        if (range_count == 0) {
+            result.first_difference = i;
+            range_begin = i;
+            range_count = 1;
+        } else if (i - last_difference - 1 > options.merge_gap) {
+            if (range_count <= options.max_ranges) {
+                result.ranges.push_back({range_begin, last_difference - range_begin + 1});
+            }
+            range_begin = i;
+            ++range_count;
+        }
+        ++result.changed_bytes;
+        last_difference = i;
+    }
+    if (range_count != 0 && range_count <= options.max_ranges) {
+        result.ranges.push_back({range_begin, last_difference - range_begin + 1});
+    }
+    if (!result.first_difference && result.old_size != result.new_size) {
+        result.first_difference = common_size;
+    }
+    result.range_count = static_cast<std::uint32_t>(range_count);
+    return result;
+}
+
 } // namespace filescope::diff
