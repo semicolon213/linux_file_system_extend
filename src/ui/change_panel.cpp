@@ -506,14 +506,20 @@ class ChangePanel::Impl : public sigc::trackable {
         return true;
     }
 
-    void set_trash_target(const std::string &path, const sigc::slot<void> &restore) {
-        if (trash_mode_ && trash_path_ == path) {
-            trash_restore_ = restore;
+    void set_trash_target(const std::string &path, bool info_missing,
+                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere) {
+        const bool same = trash_mode_ && trash_path_ == path &&
+                          trash_info_missing_ == info_missing &&
+                          trash_restore_.empty() == restore.empty() &&
+                          trash_elsewhere_.empty() == elsewhere.empty();
+        trash_restore_ = restore;
+        trash_elsewhere_ = elsewhere;
+        if (same) {
             return;
         }
         trash_path_ = path;
         trash_mode_ = true;
-        trash_restore_ = restore;
+        trash_info_missing_ = info_missing;
         if (showing_text() && !text_editing_) {
             close_text();
         }
@@ -974,8 +980,19 @@ class ChangePanel::Impl : public sigc::trackable {
             return;
         }
         append_label(*head_, display_path(Glib::path_get_basename(trash_path_)), "fs-empty-title");
-        append_label(*head_, display_path(trash_path_), "fs-change-path");
-        append_button(*head_, "원래 위치로 복원", [this] { trash_restore_(); });
+        if (!trash_info_missing_) {
+            append_label(*head_, display_path(trash_path_), "fs-change-path");
+        }
+        auto &restore = append_button(*head_, "원래 위치로 복원", [this] { trash_restore_(); });
+        restore.get_style_context()->add_class("suggested-action");
+        restore.set_sensitive(!trash_restore_.empty());
+        auto &elsewhere =
+            append_button(*head_, "다른 위치로 복원…", [this] { trash_elsewhere_(); });
+        elsewhere.set_sensitive(!trash_elsewhere_.empty());
+        if (trash_info_missing_) {
+            append_label(*body_, "원래 위치 정보가 없어 다른 위치로만 복원할 수 있습니다");
+            return;
+        }
         auto &versions = append_label(*body_, history_ ? "보관 버전을 불러오는 중…" : "이력 꺼짐");
         if (history_) {
             history_->load_history_async(
@@ -1498,7 +1515,8 @@ class ChangePanel::Impl : public sigc::trackable {
     std::shared_ptr<std::optional<fs::TextFile>> text_file_result_;
     std::shared_ptr<TextSave> text_save_result_;
     std::string text_path_, trash_path_;
-    sigc::slot<void> trash_restore_;
+    bool trash_info_missing_ = false;
+    sigc::slot<void> trash_restore_, trash_elsewhere_;
     bool text_editing_ = false, edit_after_read_ = false, writing_text_ = false;
     bool text_conflict_ = false, text_overwrite_confirmation_ = false, trash_mode_ = false;
 
@@ -1565,8 +1583,10 @@ bool ChangePanel::finish_text_job(job::JobId id, const std::optional<core::Error
     return impl_->finish_text_job(id, error);
 }
 
-void ChangePanel::set_trash_target(const std::string &path, const sigc::slot<void> &restore) {
-    impl_->set_trash_target(path, restore);
+void ChangePanel::set_trash_target(const std::string &path, bool info_missing,
+                                   const sigc::slot<void> &restore,
+                                   const sigc::slot<void> &elsewhere) {
+    impl_->set_trash_target(path, info_missing, restore, elsewhere);
 }
 
 void ChangePanel::shutdown() { impl_->shutdown(); }
