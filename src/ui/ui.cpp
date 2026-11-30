@@ -15,11 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <deque>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -51,6 +53,73 @@ constexpr std::size_t kMaxSessionEvents = 200'000;
 constexpr int kWindowWidth = 1366;
 constexpr int kWindowHeight = 860;
 constexpr int kToastBottomMargin = 40;
+
+constexpr std::array<const char *, 4> kSizeUnits{"B", "KB", "MB", "GB"};
+
+// A blank date has no bound. An invalid date is distinct from a blank date.
+bool parse_date(const Glib::ustring &text, bool inclusive_end, std::int64_t scale,
+                std::optional<std::int64_t> &value) {
+    value.reset();
+    if (text.empty()) {
+        return true;
+    }
+    const auto &raw = text.raw();
+    if (raw.size() != 10 || raw[4] != '-' || raw[7] != '-') {
+        return false;
+    }
+    const auto number = [&raw](std::size_t offset, std::size_t length) {
+        const auto *start = raw.data() + offset;
+        const auto *end = start + length;
+        int result = 0;
+        const auto parsed = std::from_chars(start, end, result);
+        return parsed.ec == std::errc{} && parsed.ptr == end && *start != '-' ? result : -1;
+    };
+    const int year = number(0, 4);
+    const int month = number(5, 2);
+    const int day = number(8, 2);
+    if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        !g_date_valid_dmy(static_cast<GDateDay>(day), static_cast<GDateMonth>(month),
+                          static_cast<GDateYear>(year))) {
+        return false;
+    }
+    auto date = Glib::DateTime::create_local(year, month, day, 0, 0, 0);
+    if (date && inclusive_end) {
+        date = date.add_days(1);
+    }
+    if (!date) {
+        return false;
+    }
+    const auto seconds = date.to_unix();
+    if (seconds < std::numeric_limits<std::int64_t>::min() / scale ||
+        seconds > std::numeric_limits<std::int64_t>::max() / scale) {
+        return false;
+    }
+    value = seconds * scale;
+    return true;
+}
+
+bool parse_size(const Gtk::Entry &entry, const Gtk::ComboBoxText &unit,
+                std::optional<std::uint64_t> &value) {
+    const auto text = entry.get_text();
+    if (text.empty()) {
+        return true;
+    }
+    const auto &raw = text.raw();
+    const auto *end = raw.data() + raw.size();
+    std::uint64_t amount = 0;
+    const auto parsed = std::from_chars(raw.data(), end, amount);
+    const int unit_index = unit.get_active_row_number();
+    if (unit_index < 0) {
+        return false;
+    }
+    const auto scale = std::uint64_t{1} << (10 * unit_index);
+    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+        amount > std::numeric_limits<std::uint64_t>::max() / scale) {
+        return false;
+    }
+    value = amount * scale;
+    return true;
+}
 
 std::string window_config_path() {
     return Glib::build_filename(Glib::get_user_config_dir(), "filescope", "window.ini");
@@ -90,6 +159,14 @@ treeview header button { min-height: 32px; border-radius: 0; border-width: 0 0 1
 .fs-sidebar-title { color: @fs_dim; font-size: 11px; font-weight: 600; padding: 4px 12px; }
 .fs-band { background: @fs_ink; color: @fs_bg; padding: 6px 12px; font-weight: 500; }
 .fs-band.quiet { background: @fs_raise; color: @fs_ink; border-bottom: 1px solid @fs_line; }
+.fs-search-conditions { background: @fs_bg; border-bottom: 1px solid @fs_line; padding: 0 12px; }
+.fs-search-conditions label { color: @fs_dim; font-size: 12px; }
+.fs-search-conditions entry { min-height: 24px; border: 1px solid @fs_line; border-radius: 4px; }
+.fs-search-conditions entry:focus { border-color: @fs_sel; }
+.fs-search-conditions button, .fs-trash-tools button, .fs-trash-tools entry { min-height: 24px; }
+.fs-trash-tools { border-bottom: 1px solid @fs_line; padding: 4px 12px; }
+headerbar button.fs-search-filter { min-width: 28px; padding: 0; }
+entry.fs-invalid, .fs-search-conditions entry.fs-invalid { border-color: @fs_ink; }
 .fs-empty-title { font-size: 16px; font-weight: 600; color: @fs_ink; }
 .fs-empty-copy { color: @fs_ink_2; }
 .fs-skeleton { background: @fs_raise; min-height: 10px; border-radius: 2px; }
@@ -115,6 +192,9 @@ treeview header button { min-height: 32px; border-radius: 0; border-width: 0 0 1
 .fs-change-confirm { border: 1px solid @fs_ink_2; border-radius: 4px; padding: 8px 12px; }
 .fs-change-diff { border: 1px solid @fs_line; border-radius: 4px; }
 .fs-change-diff text { background: @fs_bg; color: @fs_ink; }
+.fs-history-table.view { -GtkTreeView-vertical-separator: 2; }
+.fs-history-table header button { min-height: 24px; }
+.fs-change-panel button.suggested-action { background: @fs_sel; color: @fs_bg; }
 .fs-trash-confirm, .fs-trash-confirm .dialog-vbox { background: @fs_bg_2; color: @fs_ink; }
 button.fs-danger-confirm { background: @fs_ink; color: @fs_bg; }
 entry.fs-path-entry { border-color: @fs_sel; }
@@ -602,6 +682,8 @@ class MainWindow::Impl : public sigc::trackable {
         Gtk::MenuItem *row_paste = nullptr;
         Gtk::MenuItem *blank_paste = nullptr;
         Gtk::MenuItem *watch_action = nullptr;
+        Gtk::MenuItem *checkpoint_action = nullptr;
+        Gtk::MenuItem *blank_checkpoint_action = nullptr;
         sigc::connection selection_changed;
         sigc::connection scroll_restore;
         Gtk::Stack *state = nullptr;
@@ -668,6 +750,7 @@ class MainWindow::Impl : public sigc::trackable {
         tick_timer_.disconnect();
         metrics_timer_.disconnect();
         toast_timer_.disconnect();
+        search_timer_.disconnect();
         if (completion_cancel_) {
             completion_cancel_->cancel();
         }
@@ -681,6 +764,9 @@ class MainWindow::Impl : public sigc::trackable {
         tree_cancel_->cancel();
         if (trash_cancel_) {
             trash_cancel_->cancel();
+        }
+        if (trash_restore_check_) {
+            trash_restore_check_->cancel();
         }
         searcher_.reset();
         watcher_events_.disconnect();
@@ -772,7 +858,18 @@ class MainWindow::Impl : public sigc::trackable {
         toast_->set_margin_bottom(kToastBottomMargin);
         toast_label_ = Gtk::make_managed<Gtk::Label>();
         add_class(*toast_label_, "fs-toast");
-        toast_->add(*toast_label_);
+        auto *toast_row = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+        toast_row->pack_start(*toast_label_);
+        toast_action_ = Gtk::make_managed<Gtk::Button>("폴더 열기");
+        toast_action_->set_no_show_all(true);
+        toast_action_->signal_clicked().connect([this] {
+            if (!toast_folder_.empty()) {
+                navigate(toast_folder_, true);
+                toast_->set_reveal_child(false);
+            }
+        });
+        toast_row->pack_end(*toast_action_, false, false);
+        toast_->add(*toast_row);
         overlay->add_overlay(*toast_);
         overlay->set_overlay_pass_through(*toast_, true);
 
@@ -811,6 +908,21 @@ class MainWindow::Impl : public sigc::trackable {
         auto *create_menu = Gtk::make_managed<Gtk::Menu>();
         add_class(*create_menu, "fs-file-menu");
         append_create_actions(*create_menu);
+        auto &checkpoint = append_menu_action(*create_menu, "체크포인트 만들기…", [this] {
+            if (auto *tab = current_tab()) {
+                create_checkpoint(selected_folder(*tab).value_or(tab->history.current()));
+            }
+        });
+        create_menu->signal_map().connect([this, &checkpoint] {
+            if (auto *tab = current_tab()) {
+                checkpoint.set_sensitive(
+                    watched_root(selected_folder(*tab).value_or(tab->history.current()))
+                        .has_value());
+            } else {
+                checkpoint.set_sensitive(false);
+            }
+        });
+        checkpoint.set_tooltip_text("감시 중인 폴더에서만 만들 수 있습니다");
         create_menu->show_all();
         create->set_popup(*create_menu);
         create->set_image_from_icon_name("list-add-symbolic");
@@ -850,9 +962,30 @@ class MainWindow::Impl : public sigc::trackable {
         search_->set_placeholder_text("이 폴더에서 검색");
         search_->set_size_request(220, 30);
         set_accessible(*search_, "이 폴더에서 검색");
-        search_->signal_search_changed().connect(sigc::mem_fun(*this, &Impl::start_search));
+        search_->signal_changed().connect(sigc::mem_fun(*this, &Impl::schedule_search));
         search_->signal_stop_search().connect([this] { leave_results(true); });
-        header_->pack_end(*search_);
+        auto *search_box = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+        search_box->pack_start(*search_, false, false);
+        search_conditions_button_ = Gtk::make_managed<Gtk::ToggleButton>();
+        auto *filter_icon = Gtk::make_managed<Gtk::Image>();
+        const auto theme = Gtk::IconTheme::get_default();
+        filter_icon->set_from_icon_name(theme && theme->has_icon("view-filter-symbolic")
+                                            ? "view-filter-symbolic"
+                                            : "preferences-system-symbolic",
+                                        Gtk::ICON_SIZE_BUTTON);
+        search_conditions_button_->set_image(*filter_icon);
+        search_conditions_button_->set_size_request(30, 30);
+        add_class(*search_conditions_button_, "fs-search-filter");
+        set_accessible(*search_conditions_button_, "검색 조건");
+        search_conditions_button_->set_tooltip_text("검색 조건 (Ctrl+Shift+F)");
+        search_condition_click_ = search_conditions_button_->signal_clicked().connect(
+            sigc::mem_fun(*this, &Impl::toggle_search_conditions));
+        search_box->pack_start(*search_conditions_button_, false, false);
+        search_condition_count_ = Gtk::make_managed<Gtk::Label>();
+        add_class(*search_condition_count_, "fs-data");
+        search_condition_count_->set_no_show_all(true);
+        search_box->pack_start(*search_condition_count_, false, false);
+        header_->pack_end(*search_box);
 
         metrics_ = Gtk::make_managed<Gtk::Label>();
         add_class(*metrics_, "fs-data");
@@ -1070,7 +1203,9 @@ class MainWindow::Impl : public sigc::trackable {
         auto *work = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
         center_ = Gtk::make_managed<Gtk::Stack>();
         center_->set_homogeneous(false);
-        center_->add(*notebook_, "folders");
+        folder_page_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        folder_page_->pack_start(*notebook_, true, true);
+        center_->add(*folder_page_, "folders");
         build_results();
         build_trash();
         work->pack_start(*center_, true, true);
@@ -1094,10 +1229,24 @@ class MainWindow::Impl : public sigc::trackable {
                     }
                 }
                 return events;
-            });
+            },
+            sigc::mem_fun(*this, &Impl::watched_root));
         work->pack_end(*panel_, false, false);
         work->signal_size_allocate().connect([this](Gtk::Allocation &) {
             const int width = window_.get_allocated_width();
+            int condition_width = 40;
+            for (const auto *section : search_condition_ranges_->get_children()) {
+                int minimum = 0, natural = 0;
+                section->get_preferred_width(minimum, natural);
+                condition_width += minimum;
+            }
+            const auto orientation =
+                width < 1280 || center_->get_allocated_width() < condition_width
+                    ? Gtk::ORIENTATION_VERTICAL
+                    : Gtk::ORIENTATION_HORIZONTAL;
+            if (search_condition_ranges_->get_orientation() != orientation) {
+                search_condition_ranges_->set_orientation(orientation);
+            }
             const int panel_width = width >= 1440 ? 440 : width >= 1280 ? 380 : 320;
             if (panel_->property_width_request().get_value() != panel_width) {
                 panel_->set_size_request(panel_width, -1);
@@ -1107,14 +1256,153 @@ class MainWindow::Impl : public sigc::trackable {
         content_->add2(*right);
     }
 
+    Gtk::Entry *condition_entry(Gtk::Box &box, const Glib::ustring &name, int width,
+                                const Glib::ustring &placeholder = {}) {
+        auto *entry = Gtk::make_managed<Gtk::Entry>();
+        entry->set_width_chars(1);
+        entry->set_size_request(width, 26);
+        entry->set_placeholder_text(placeholder);
+        set_accessible(*entry, name);
+        box.pack_start(*entry, false, false);
+        return entry;
+    }
+
+    static void condition_label(Gtk::Label &label, Gtk::Widget &entry) {
+        label.set_mnemonic_widget(entry);
+    }
+
+    Gtk::Entry *condition_date(Gtk::Box &box, const Glib::ustring &name) {
+        auto *entry = condition_entry(box, name, 96, "YYYY-MM-DD");
+        add_class(*entry, "fs-data");
+        auto *button = Gtk::make_managed<Gtk::MenuButton>();
+        button->set_image_from_icon_name("x-office-calendar-symbolic", Gtk::ICON_SIZE_MENU);
+        button->set_size_request(22, 26);
+        set_accessible(*button, "달력 열기");
+        auto *popover = Gtk::make_managed<Gtk::Popover>(*button);
+        auto *calendar = Gtk::make_managed<Gtk::Calendar>();
+        calendar->signal_day_selected().connect([entry, calendar] {
+            guint year = 0, month = 0, day = 0;
+            calendar->get_date(year, month, day);
+            std::ostringstream value;
+            value << std::setfill('0') << std::setw(4) << year << '-' << std::setw(2) << month + 1
+                  << '-' << std::setw(2) << day;
+            entry->set_text(value.str());
+        });
+        calendar->signal_day_selected_double_click().connect([popover] { popover->popdown(); });
+        popover->add(*calendar);
+        calendar->show();
+        button->set_popover(*popover);
+        box.pack_start(*button, false, false);
+        return entry;
+    }
+
+    void build_search_conditions(Gtk::Box &page) {
+        search_conditions_ = Gtk::make_managed<Gtk::Revealer>();
+        search_conditions_->set_no_show_all(true);
+        search_conditions_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+        auto *rows = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        add_class(*rows, "fs-search-conditions");
+        auto *first = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        first->set_size_request(-1, 38);
+        auto *name = Gtk::make_managed<Gtk::Label>("이름 방식");
+        first->pack_start(*name, false, false);
+        auto *modes = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+        add_class(*modes, "linked");
+        Gtk::RadioButton::Group group;
+        const std::array<const char *, 3> names{"부분 일치", "glob", "정규식"};
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            auto *mode = Gtk::make_managed<Gtk::RadioButton>(group, names[i]);
+            mode->set_mode(false);
+            set_accessible(*mode, Glib::ustring("이름 방식: ") + names[i]);
+            modes->pack_start(*mode, false, false);
+            search_modes_[i] = mode;
+            mode->signal_toggled().connect([this, i, mode] {
+                if (mode->get_active()) {
+                    search_mode_ = static_cast<search::NameMode>(i);
+                    schedule_search();
+                }
+            });
+        }
+        condition_label(*name, *search_modes_.front());
+        first->pack_start(*modes, false, false);
+        auto *content_label = Gtk::make_managed<Gtk::Label>("내용");
+        content_label->set_margin_start(10);
+        first->pack_start(*content_label, false, false);
+        search_content_ = condition_entry(*first, "내용 포함 문자열", 200, "파일 안의 글자");
+        condition_label(*content_label, *search_content_);
+        rows->pack_start(*first, false, false);
+
+        search_condition_ranges_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 16);
+        auto *sizes = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+        sizes->set_size_request(-1, 38);
+        auto *size_label = Gtk::make_managed<Gtk::Label>("크기");
+        sizes->pack_start(*size_label, false, false);
+        for (std::size_t i = 0; i < search_sizes_.size(); ++i) {
+            auto *entry = condition_entry(*sizes, i == 0 ? "최소 크기" : "최대 크기", 72);
+            entry->set_alignment(1);
+            entry->set_input_purpose(Gtk::INPUT_PURPOSE_DIGITS);
+            add_class(*entry, "fs-data");
+            auto *unit = Gtk::make_managed<Gtk::ComboBoxText>();
+            for (const auto *text : kSizeUnits) {
+                unit->append(text);
+            }
+            unit->set_active(0);
+            unit->set_size_request(56, 26);
+            set_accessible(*unit, i == 0 ? "최소 크기 단위" : "최대 크기 단위");
+            sizes->pack_start(*unit, false, false);
+            search_sizes_[i] = entry;
+            search_units_[i] = unit;
+            unit->signal_changed().connect(sigc::mem_fun(*this, &Impl::schedule_search));
+            if (i == 0) {
+                sizes->pack_start(*Gtk::make_managed<Gtk::Label>("~"), false, false);
+            }
+        }
+        condition_label(*size_label, *search_sizes_.front());
+        search_condition_ranges_->pack_start(*sizes, false, false);
+
+        auto *dates = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+        dates->set_size_request(-1, 38);
+        auto *date_label = Gtk::make_managed<Gtk::Label>("수정 날짜");
+        dates->pack_start(*date_label, false, false);
+        search_dates_[0] = condition_date(*dates, "수정 날짜 시작");
+        condition_label(*date_label, *search_dates_[0]);
+        dates->pack_start(*Gtk::make_managed<Gtk::Label>("~"), false, false);
+        search_dates_[1] = condition_date(*dates, "수정 날짜 끝");
+        search_conditions_clear_ = Gtk::make_managed<Gtk::Button>("조건 지우기");
+        search_conditions_clear_->set_sensitive(false);
+        search_conditions_clear_->set_size_request(-1, 26);
+        search_conditions_clear_->signal_clicked().connect(
+            sigc::mem_fun(*this, &Impl::clear_search_conditions));
+        dates->pack_end(*search_conditions_clear_, false, false);
+        search_condition_ranges_->pack_start(*dates, true, true);
+        rows->pack_start(*search_condition_ranges_, false, false);
+        search_name_hint_ =
+            Gtk::make_managed<Gtk::Label>("이름을 입력해야 찾습니다. 이름을 모르면 glob *");
+        search_name_hint_->set_xalign(0);
+        search_name_hint_->set_no_show_all(true);
+        rows->pack_start(*search_name_hint_, false, false);
+        for (auto *entry : {search_content_, search_sizes_[0], search_sizes_[1], search_dates_[0],
+                            search_dates_[1]}) {
+            entry->signal_changed().connect(sigc::mem_fun(*this, &Impl::schedule_search));
+        }
+        auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+        scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+        scroll->add(*rows);
+        search_conditions_->add(*scroll);
+        scroll->show_all();
+        page.pack_start(*search_conditions_, false, false);
+    }
+
     void build_results() {
         auto *page = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        search_page_ = page;
         search_title_ = Gtk::make_managed<Gtk::Label>();
         search_title_->set_xalign(0);
         search_title_->set_ellipsize(Pango::ELLIPSIZE_END);
         add_class(*search_title_, "fs-empty-title");
         page->pack_start(*search_title_, false, false);
         auto *bar = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        search_bar_ = bar;
         add_class(*bar, "fs-band");
         add_class(*bar, "quiet");
         search_spinner_ = Gtk::make_managed<Gtk::Spinner>();
@@ -1127,7 +1415,24 @@ class MainWindow::Impl : public sigc::trackable {
         search_back_ = Gtk::make_managed<Gtk::Button>();
         search_back_->signal_clicked().connect([this] { leave_results(true); });
         bar->pack_end(*search_back_, false, false);
+        search_retry_ = Gtk::make_managed<Gtk::Button>("다시 시도");
+        search_retry_->set_no_show_all(true);
+        search_retry_->signal_clicked().connect(sigc::mem_fun(*this, &Impl::start_search));
+        bar->pack_end(*search_retry_, false, false);
+        search_details_ = Gtk::make_managed<Gtk::MenuButton>();
+        search_details_->set_label("자세히");
+        search_details_->set_no_show_all(true);
+        auto *details = Gtk::make_managed<Gtk::Popover>(*search_details_);
+        auto *explanation = Gtk::make_managed<Gtk::Label>(
+            "4 MiB 초과, 텍스트가 아님(UTF-8 아님·NUL), 읽기 실패 파일은 내용을 보지 않았습니다");
+        explanation->set_line_wrap(true);
+        explanation->set_max_width_chars(48);
+        details->add(*explanation);
+        explanation->show();
+        search_details_->set_popover(*details);
+        bar->pack_end(*search_details_, false, false);
         page->pack_start(*bar, false, false);
+        build_search_conditions(*page);
 
         auto *chip_scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
         chip_scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
@@ -1187,6 +1492,14 @@ class MainWindow::Impl : public sigc::trackable {
         search_empty_ = Gtk::make_managed<Gtk::Label>();
         add_class(*search_empty_, "fs-empty-title");
         blank->pack_start(*search_empty_, false, false);
+        search_empty_summary_ = Gtk::make_managed<Gtk::Label>();
+        add_class(*search_empty_summary_, "fs-data");
+        search_empty_summary_->set_line_wrap(true);
+        blank->pack_start(*search_empty_summary_, false, false);
+        search_empty_clear_ = Gtk::make_managed<Gtk::Button>("조건 지우기");
+        search_empty_clear_->signal_clicked().connect(
+            sigc::mem_fun(*this, &Impl::clear_search_conditions));
+        blank->pack_start(*search_empty_clear_, false, false);
         auto *up = Gtk::make_managed<Gtk::Button>("상위 폴더에서 다시 찾기");
         up->signal_clicked().connect([this] {
             const auto query = search_query_;
@@ -1197,22 +1510,136 @@ class MainWindow::Impl : public sigc::trackable {
         });
         blank->pack_start(*up, false, false);
         search_state_->add(*blank, "empty");
+        search_state_->add(*Gtk::make_managed<Gtk::Box>(), "invalid");
         page->pack_start(*search_state_, true, true);
         center_->add(*page, "search");
+    }
+
+    void place_search_conditions(Gtk::Box &page, int position) {
+        if (search_conditions_->get_parent() == &page) {
+            return;
+        }
+        search_conditions_->reference();
+        auto *previous = static_cast<Gtk::Box *>(search_conditions_->get_parent());
+        previous->remove(*search_conditions_);
+        page.pack_start(*search_conditions_, false, false);
+        page.reorder_child(*search_conditions_, position);
+        search_conditions_->unreference();
+    }
+
+    bool open_search_conditions() const { return search_conditions_->get_reveal_child(); }
+
+    void reveal_search_conditions(bool open) {
+        search_conditions_->set_reveal_child(open);
+        search_conditions_->set_visible(open);
+        update_search_conditions();
+    }
+
+    void toggle_search_conditions() {
+        const bool open = !open_search_conditions();
+        const bool results = center_->get_visible_child_name() == "search";
+        if (!results) {
+            search_->grab_focus();
+            place_search_conditions(*folder_page_, 0);
+        }
+        reveal_search_conditions(open);
+    }
+
+    int search_condition_count() const {
+        return static_cast<int>(search_mode_ != search::NameMode::SUBSTRING) +
+               !search_content_->get_text().empty() +
+               (!search_sizes_[0]->get_text().empty() || !search_sizes_[1]->get_text().empty()) +
+               (!search_dates_[0]->get_text().empty() || !search_dates_[1]->get_text().empty());
+    }
+
+    void update_search_conditions() {
+        const int count = search_condition_count();
+        search_condition_click_.block();
+        search_conditions_button_->set_active(open_search_conditions() || count != 0);
+        search_condition_click_.unblock();
+        search_conditions_clear_->set_sensitive(count != 0);
+        search_empty_clear_->set_sensitive(count != 0);
+        search_condition_count_->set_text(std::to_string(count));
+        search_condition_count_->set_visible(count != 0);
+        search_name_hint_->set_visible(search_->get_text().empty());
+    }
+
+    void clear_search_conditions() {
+        search_modes_.front()->set_active(true);
+        search_content_->set_text("");
+        for (std::size_t i = 0; i < search_sizes_.size(); ++i) {
+            search_sizes_[i]->set_text("");
+            search_dates_[i]->set_text("");
+            search_units_[i]->set_active(0);
+        }
+    }
+
+    static void search_input_error(Gtk::Entry &entry, const Glib::ustring &message) {
+        entry.get_style_context()->add_class("fs-invalid");
+        entry.set_icon_from_icon_name("dialog-warning-symbolic", Gtk::ENTRY_ICON_SECONDARY);
+        entry.set_icon_activatable(false, Gtk::ENTRY_ICON_SECONDARY);
+        entry.set_icon_tooltip_text(message, Gtk::ENTRY_ICON_SECONDARY);
+        entry.get_accessible()->set_description(message);
+    }
+
+    static void reset_search_input(Gtk::Entry &entry, const Glib::ustring &icon = {}) {
+        entry.get_style_context()->remove_class("fs-invalid");
+        if (icon.empty()) {
+            entry.unset_icon(Gtk::ENTRY_ICON_SECONDARY);
+        } else {
+            entry.set_icon_from_icon_name(icon, Gtk::ENTRY_ICON_SECONDARY);
+        }
+        entry.set_icon_activatable(icon == "edit-clear-symbolic", Gtk::ENTRY_ICON_SECONDARY);
+        entry.set_icon_tooltip_text("", Gtk::ENTRY_ICON_SECONDARY);
+        entry.get_accessible()->set_description("");
+    }
+
+    void schedule_search() {
+        if (shutdown_ || !search_conditions_) {
+            return;
+        }
+        search_timer_.disconnect();
+        update_search_conditions();
+        reset_search_input(*search_, search_->get_text().empty() ? "" : "view-more-symbolic");
+        for (auto *entry :
+             {search_sizes_[0], search_sizes_[1], search_dates_[0], search_dates_[1]}) {
+            reset_search_input(*entry);
+        }
+        if (search_->get_text().empty()) {
+            if (center_->get_visible_child_name() == "search") {
+                leave_results();
+            }
+            if (search_mode_ != search::NameMode::SUBSTRING && open_search_conditions()) {
+                search_input_error(*search_, "glob 또는 정규식 이름을 입력하세요");
+            }
+            return;
+        }
+        search_timer_ = Glib::signal_timeout().connect(
+            [this] {
+                start_search();
+                return false;
+            },
+            300);
     }
 
     bool leave_results(bool focus = false) {
         if (center_->get_visible_child_name() == "folders") {
             return false;
         }
+        search_timer_.disconnect();
         if (search_id_ != 0) {
             searcher_->cancel(std::exchange(search_id_, 0));
             if (focus) {
                 show_toast("검색을 취소했습니다");
             }
         }
-        search_->set_text("");
         center_->set_visible_child("folders");
+        search_->set_text("");
+        search_model_->clear();
+        place_search_conditions(*folder_page_, 0);
+        if (focus || !search_->has_focus()) {
+            reveal_search_conditions(false);
+        }
         if (location_->get_visible_child_name() == "trash") {
             location_->set_visible_child("crumbs");
         }
@@ -1228,6 +1655,7 @@ class MainWindow::Impl : public sigc::trackable {
     }
 
     void start_search() {
+        search_timer_.disconnect();
         const auto query = search_->get_text();
         auto *tab = current_tab();
         if (shutdown_ || !tab) {
@@ -1242,16 +1670,18 @@ class MainWindow::Impl : public sigc::trackable {
         if (tab->pending_history) {
             return;
         }
-        if (query == search_query_ && tab->history.current() == search_root_ &&
-            center_->get_visible_child_name() == "search") {
-            return;
-        }
         if (search_id_ != 0) {
             searcher_->cancel(std::exchange(search_id_, 0));
         }
         close_address();
         location_->set_visible_child("crumbs");
+        auto *focused = window_.get_focus();
+        const bool in_conditions = focused && focused->is_ancestor(*search_conditions_);
+        place_search_conditions(*search_page_, 2);
         center_->set_visible_child("search");
+        if (in_conditions) {
+            focused->grab_focus();
+        }
         panel_->set_target({});
         search_root_ = tab->history.current();
         search_query_ = query;
@@ -1268,20 +1698,81 @@ class MainWindow::Impl : public sigc::trackable {
         search_status_->set_tooltip_text("");
         search_summary_.reset();
         search_state_->set_visible_child("list");
-        const auto started =
-            searcher_->start({search_root_, query, {}, true, tab->show_hidden, 10000});
-        if (!started.ok()) {
-            search_status_->set_text("검색할 수 없습니다 · " + started.error().message);
-            search_back_->set_label("폴더로 돌아가기 (Esc)");
-            search_spinner_->stop();
-            search_spinner_->hide();
+        search_bar_->get_style_context()->add_class("quiet");
+        search_retry_->hide();
+        search_details_->hide();
+        reset_search_input(*search_, "edit-clear-symbolic");
+        search::Query options{search_root_, query, {}, true, tab->show_hidden, 10000};
+        options.name_mode = search_mode_;
+        options.content = search_content_->get_text();
+        const auto invalid = [this](Gtk::Entry &entry, const Glib::ustring &message) {
+            search_input_error(entry, message);
+            show_search_error("조건을 확인하세요: " + message, false);
+        };
+        if (!parse_size(*search_sizes_[0], *search_units_[0], options.min_size)) {
+            invalid(*search_sizes_[0], "최소 크기는 범위 안의 정수여야 합니다");
             return;
         }
+        if (!parse_size(*search_sizes_[1], *search_units_[1], options.max_size)) {
+            invalid(*search_sizes_[1], "최대 크기는 범위 안의 정수여야 합니다");
+            return;
+        }
+        if (!parse_date(search_dates_[0]->get_text(), false, 1'000'000'000,
+                        options.modified_after_ns)) {
+            invalid(*search_dates_[0], "시작 날짜를 YYYY-MM-DD 형식으로 입력하세요");
+            return;
+        }
+        if (!parse_date(search_dates_[1]->get_text(), true, 1'000'000'000,
+                        options.modified_before_ns)) {
+            invalid(*search_dates_[1], "끝 날짜를 YYYY-MM-DD 형식으로 입력하세요");
+            return;
+        }
+        if (options.modified_after_ns && options.modified_before_ns &&
+            search_dates_[0]->get_text() == search_dates_[1]->get_text()) {
+            const auto message = "시작 날짜는 끝 날짜보다 빨라야 합니다";
+            search_input_error(*search_dates_[0], message);
+            invalid(*search_dates_[1], message);
+            return;
+        }
+        const auto started = searcher_->start(options);
+        if (!started.ok()) {
+            const auto &message = started.error().message;
+            if (options.min_size && options.max_size && options.min_size > options.max_size) {
+                search_input_error(*search_sizes_[0], message);
+                invalid(*search_sizes_[1], message);
+            } else if (options.modified_after_ns && options.modified_before_ns &&
+                       options.modified_after_ns >= options.modified_before_ns) {
+                search_input_error(*search_dates_[0], message);
+                invalid(*search_dates_[1], message);
+            } else if (options.name_mode == search::NameMode::REGEX) {
+                invalid(*search_, message);
+            } else {
+                show_search_error("검색할 수 없습니다 · " + message, true);
+            }
+            return;
+        }
+        search_active_options_ = std::move(options);
         search_id_ = started.value();
         search_spinner_->show();
         search_spinner_->start();
         search_back_->set_label("취소 (Esc)");
-        search_status_->set_text("찾는 중… · 0개 찾음");
+        set_search_status("찾는 중… · 0개 찾음");
+    }
+
+    void set_search_status(const Glib::ustring &text) {
+        search_status_->set_text(text);
+        set_accessible(*search_status_, text);
+    }
+
+    void show_search_error(const Glib::ustring &message, bool retry) {
+        search_model_->clear();
+        search_state_->set_visible_child("invalid");
+        search_bar_->get_style_context()->remove_class("quiet");
+        set_search_status("⚠ " + message);
+        search_spinner_->stop();
+        search_spinner_->hide();
+        search_retry_->set_visible(retry);
+        search_back_->set_label("폴더로 돌아가기 (Esc)");
     }
 
     void filter_search() {
@@ -1339,10 +1830,13 @@ class MainWindow::Impl : public sigc::trackable {
             chip.first->set_label(extension + " " + std::to_string(chip.second));
         }
         search_count_ += hits.size();
-        search_status_->set_text("찾는 중… · " + std::to_string(search_count_) + "개 찾음");
+        set_search_status("찾는 중… · " + std::to_string(search_count_) + "개 찾음");
     }
 
     Glib::ustring matched_name(const Glib::ustring &name) const {
+        if (search_active_options_.name_mode != search::NameMode::SUBSTRING) {
+            return Glib::Markup::escape_text(name);
+        }
         const auto folded = search_query_.casefold();
         const auto match = name.casefold().find(folded);
         if (match == Glib::ustring::npos) {
@@ -1373,9 +1867,11 @@ class MainWindow::Impl : public sigc::trackable {
         search_spinner_->hide();
         search_back_->set_label("폴더로 돌아가기 (Esc)");
         if (!result.ok()) {
-            search_status_->set_text(result.error().code == core::ErrorCode::CANCELLED
-                                         ? "검색을 취소했습니다"
-                                         : "검색할 수 없습니다 · " + result.error().message);
+            if (result.error().code == core::ErrorCode::CANCELLED) {
+                set_search_status("검색을 취소했습니다");
+            } else {
+                show_search_error("검색할 수 없습니다 · " + result.error().message, true);
+            }
             return;
         }
         search_model_->set_sort_column(result_columns_.name, Gtk::SORT_ASCENDING);
@@ -1386,16 +1882,49 @@ class MainWindow::Impl : public sigc::trackable {
     void show_search_summary(const search::Summary &summary) {
         const auto count = search_filter_->children().size();
         const auto denied = summary.denied_more ? "100+" : std::to_string(summary.denied.size());
-        search_status_->set_text(std::to_string(count) + "개 찾음 · 폴더 " +
-                                 std::to_string(summary.dirs_scanned) + "개 · 접근 불가 " + denied +
-                                 "개" + (summary.truncated ? " · 결과 한도 도달" : ""));
+        const bool content = !search_active_options_.content.empty();
+        const auto skipped_content =
+            content ? " · 내용 건너뜀 " + std::to_string(summary.content_skipped) : "";
+        set_search_status(std::to_string(count) + "개 찾음 · 폴더 " +
+                          std::to_string(summary.dirs_scanned) + "개 · 접근 불가 " + denied + "개" +
+                          (summary.truncated ? " · 결과 한도 도달" : "") + skipped_content);
+        search_details_->set_visible(content && summary.content_skipped > 0);
         std::string skipped;
         for (const auto &path : summary.denied) {
             skipped += display_path(path) + "\n";
         }
         search_status_->set_tooltip_text(skipped);
-        search_empty_->set_text("검색 결과가 없습니다\n파일 이름만 찾습니다 · 건너뛴 폴더 " +
-                                denied + "개");
+        const auto &options = search_active_options_;
+        const bool filtered = options.name_mode != search::NameMode::SUBSTRING || content ||
+                              options.min_size || options.max_size || options.modified_after_ns ||
+                              options.modified_before_ns;
+        search_empty_->set_text(
+            filtered ? "조건에 맞는 파일이 없습니다"
+                     : "검색 결과가 없습니다\n파일 이름만 찾습니다 · 건너뛴 폴더 " + denied + "개");
+        Glib::ustring conditions;
+        if (filtered) {
+            if (options.name_mode == search::NameMode::GLOB) {
+                conditions = "glob ";
+            } else if (options.name_mode == search::NameMode::REGEX) {
+                conditions = "정규식 ";
+            }
+            conditions += options.text;
+            if (options.min_size) {
+                conditions += " · ≥ " + format_bytes(*options.min_size);
+            }
+            if (options.max_size) {
+                conditions += " · ≤ " + format_bytes(*options.max_size);
+            }
+            if (options.modified_after_ns || options.modified_before_ns) {
+                conditions +=
+                    " · " + search_dates_[0]->get_text() + " ~ " + search_dates_[1]->get_text();
+            }
+            if (content) {
+                conditions += " · 내용 \"" + options.content + "\"";
+            }
+        }
+        search_empty_summary_->set_text(conditions);
+        search_empty_clear_->set_visible(filtered);
         search_state_->set_visible_child(count == 0 ? "empty" : "list");
     }
 
@@ -1416,39 +1945,145 @@ class MainWindow::Impl : public sigc::trackable {
 
     bool in_trash() const { return center_->get_visible_child_name() == "trash"; }
 
+    void build_trash_filters(Gtk::Box &bar) {
+        trash_text_filter_ = Gtk::make_managed<Gtk::SearchEntry>();
+        trash_text_filter_->set_placeholder_text("이름·원래 위치 거르기");
+        trash_text_filter_->set_size_request(200, 26);
+        set_accessible(*trash_text_filter_, "휴지통 거르기");
+        trash_text_filter_->signal_changed().connect(sigc::mem_fun(*this, &Impl::filter_trash));
+        trash_text_filter_->signal_stop_search().connect(
+            [this] { trash_text_filter_->set_text(""); });
+        bar.pack_start(*trash_text_filter_, false, false);
+
+        trash_dates_button_ = Gtk::make_managed<Gtk::MenuButton>();
+        trash_dates_button_->set_label("삭제 날짜 ▾");
+        trash_dates_button_->set_size_request(-1, 26);
+        set_accessible(*trash_dates_button_, "삭제 날짜 범위");
+        auto *popover = Gtk::make_managed<Gtk::Popover>(*trash_dates_button_);
+        auto *options = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        options->set_border_width(6);
+        auto *presets = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+        add_class(*presets, "linked");
+        Gtk::RadioButton::Group group;
+        const std::array<const char *, 5> names{"전체", "오늘", "7일", "30일", "직접 지정"};
+        auto *range = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+        auto *label = Gtk::make_managed<Gtk::Label>("삭제 날짜");
+        range->pack_start(*label, false, false);
+        trash_dates_[0] = condition_entry(*range, "삭제 날짜 시작", 96, "YYYY-MM-DD");
+        condition_label(*label, *trash_dates_.front());
+        range->pack_start(*Gtk::make_managed<Gtk::Label>("~"), false, false);
+        trash_dates_[1] = condition_entry(*range, "삭제 날짜 끝", 96, "YYYY-MM-DD");
+        for (auto *date : trash_dates_) {
+            add_class(*date, "fs-data");
+            date->signal_changed().connect(sigc::mem_fun(*this, &Impl::filter_trash));
+        }
+        range->set_no_show_all(true);
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            auto *button = Gtk::make_managed<Gtk::RadioButton>(group, names[i]);
+            button->set_mode(false);
+            presets->pack_start(*button, false, false);
+            trash_date_presets_[i] = button;
+            button->signal_toggled().connect([this, button, range, i] {
+                if (button->get_active()) {
+                    trash_date_range_ = i;
+                    if (i == 4) {
+                        range->set_no_show_all(false);
+                        range->show_all();
+                        trash_dates_.front()->grab_focus();
+                    } else {
+                        range->hide();
+                        range->set_no_show_all(true);
+                    }
+                    filter_trash();
+                }
+            });
+        }
+        options->pack_start(*presets, false, false);
+        options->pack_start(*range, false, false);
+        popover->add(*options);
+        options->show_all();
+        trash_dates_button_->set_popover(*popover);
+        bar.pack_start(*trash_dates_button_, false, false);
+    }
+
     void build_trash() {
         auto *page = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
         auto *bar = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        add_class(*bar, "fs-trash-tools");
+        auto *filters = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        auto *actions = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        actions->set_halign(Gtk::ALIGN_END);
         auto *title = Gtk::make_managed<Gtk::Label>("휴지통");
         add_class(*title, "fs-empty-title");
-        bar->pack_start(*title, false, false);
+        filters->pack_start(*title, false, false);
+        build_trash_filters(*filters);
         trash_status_ = Gtk::make_managed<Gtk::Label>();
         trash_status_->set_xalign(0);
         trash_status_->set_line_wrap(true);
-        bar->pack_start(*trash_status_, true, true);
-        trash_restore_ = Gtk::make_managed<Gtk::Button>("복원");
+        filters->pack_start(*trash_status_, true, true);
+        auto *restore_buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+        add_class(*restore_buttons, "linked");
+        trash_restore_ = Gtk::make_managed<Gtk::Button>("원래 위치로 복원");
+        trash_restore_->signal_clicked().connect(
+            [this] { restore_trash(trash_selection(), false); });
+        restore_buttons->pack_start(*trash_restore_, false, false);
+        trash_restore_menu_ = Gtk::make_managed<Gtk::MenuButton>();
+        trash_restore_menu_->set_label("▾");
+        set_accessible(*trash_restore_menu_, "복원 방법");
+        auto *menu = Gtk::make_managed<Gtk::Menu>();
+        auto *elsewhere = Gtk::make_managed<Gtk::MenuItem>("다른 위치로 복원…");
+        elsewhere->signal_activate().connect([this] { restore_trash(trash_selection(), true); });
+        menu->append(*elsewhere);
+        menu->show_all();
+        trash_restore_menu_->set_popup(*menu);
+        restore_buttons->pack_start(*trash_restore_menu_, false, false);
+        actions->pack_start(*restore_buttons, false, false);
         trash_delete_ = Gtk::make_managed<Gtk::Button>("영구 삭제…");
         trash_empty_ = Gtk::make_managed<Gtk::Button>("휴지통 비우기…");
-        trash_restore_->signal_clicked().connect([this] { restore_trash(trash_selection()); });
         trash_delete_->signal_clicked().connect([this] { confirm_trash_delete(false); });
         trash_empty_->signal_clicked().connect([this] { confirm_trash_delete(true); });
-        for (auto *button : {trash_restore_, trash_delete_, trash_empty_}) {
-            bar->pack_start(*button, false, false);
+        for (auto *button : {trash_delete_, trash_empty_}) {
+            actions->pack_start(*button, false, false);
             button->set_sensitive(false);
         }
-        page->pack_start(*bar, false, false);
-        trash_conflict_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
-        add_class(*trash_conflict_, "fs-band");
-        trash_conflict_->set_no_show_all(true);
-        auto *conflict = Gtk::make_managed<Gtk::Label>("⚠ 원래 위치에 같은 이름의 항목이 있습니다");
-        auto *open = Gtk::make_managed<Gtk::Button>("원래 폴더 열기");
-        open->signal_clicked().connect([this] {
-            const auto directory = Glib::path_get_dirname(trash_conflict_path_);
-            navigate(directory, true);
+        auto *toolbar = Gtk::make_managed<Gtk::ScrolledWindow>();
+        toolbar->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+        bar->pack_start(*filters, true, true);
+        bar->pack_end(*actions, false, false);
+        toolbar->add(*bar);
+        toolbar->signal_size_allocate().connect([bar, filters, actions](Gtk::Allocation &size) {
+            int filters_min = 0, actions_min = 0, natural = 0;
+            filters->get_preferred_width(filters_min, natural);
+            actions->get_preferred_width(actions_min, natural);
+            const auto orientation = size.get_width() >= filters_min + actions_min + 30
+                                         ? Gtk::ORIENTATION_HORIZONTAL
+                                         : Gtk::ORIENTATION_VERTICAL;
+            if (bar->get_orientation() != orientation) {
+                bar->set_orientation(orientation);
+            }
         });
-        trash_conflict_->pack_start(*conflict, true, true);
-        trash_conflict_->pack_end(*open, false, false);
-        page->pack_start(*trash_conflict_, false, false);
+        page->pack_start(*toolbar, false, false);
+        trash_error_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        add_class(*trash_error_, "fs-band");
+        trash_error_->set_no_show_all(true);
+        trash_error_message_ = Gtk::make_managed<Gtk::Label>();
+        trash_error_message_->set_line_wrap(true);
+        trash_error_->pack_start(*trash_error_message_, true, true);
+        auto *details = Gtk::make_managed<Gtk::MenuButton>();
+        details->set_label("자세히");
+        auto *failure_details = Gtk::make_managed<Gtk::Popover>(*details);
+        auto *failure_scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+        failure_scroll->set_min_content_height(160);
+        failure_scroll->set_min_content_width(320);
+        trash_error_details_ = Gtk::make_managed<Gtk::Label>();
+        trash_error_details_->set_line_wrap(true);
+        trash_error_details_->set_selectable(true);
+        failure_scroll->add(*trash_error_details_);
+        failure_details->add(*failure_scroll);
+        failure_scroll->show_all();
+        details->set_popover(*failure_details);
+        trash_error_->pack_end(*details, false, false);
+        page->pack_start(*trash_error_, false, false);
 
         trash_model_ = Gtk::ListStore::create(result_columns_);
         trash_tree_ = Gtk::make_managed<Gtk::TreeView>(trash_model_);
@@ -1480,7 +2115,36 @@ class MainWindow::Impl : public sigc::trackable {
         append_location_column(*trash_tree_, "원래 위치");
         trash_tree_->append_column("삭제 시각", result_columns_.date);
         trash_tree_->append_column("크기", result_columns_.size);
+        trash_tree_->get_column(1)->set_sort_column(result_columns_.name);
+        trash_tree_->get_column(2)->set_sort_column(result_columns_.location);
+        trash_tree_->get_column(3)->set_sort_column(result_columns_.timestamp);
+        trash_tree_->get_column(4)->set_sort_column(result_columns_.raw_size);
+        for (int i : {3, 4}) {
+            auto *renderer =
+                static_cast<Gtk::CellRendererText *>(trash_tree_->get_column(i)->get_first_cell());
+            renderer->property_family() = "monospace";
+            renderer->property_xalign() = i == 4 ? 1.0F : 0.0F;
+        }
+        trash_model_->set_sort_func(
+            result_columns_.timestamp,
+            [this](const Gtk::TreeModel::iterator &a, const Gtk::TreeModel::iterator &b) {
+                const bool missing_a = Glib::ustring((*a)[result_columns_.date]) == "—";
+                const bool missing_b = Glib::ustring((*b)[result_columns_.date]) == "—";
+                if (missing_a != missing_b) {
+                    int column_id = 0;
+                    Gtk::SortType direction = Gtk::SORT_ASCENDING;
+                    trash_model_->get_sort_column_id(column_id, direction);
+                    return missing_a == (direction == Gtk::SORT_ASCENDING) ? 1 : -1;
+                }
+                const std::int64_t first = (*a)[result_columns_.timestamp];
+                const std::int64_t second = (*b)[result_columns_.timestamp];
+                return first == second ? 0 : first < second ? -1 : 1;
+            });
         trash_model_->set_sort_column(result_columns_.timestamp, Gtk::SORT_DESCENDING);
+        trash_tree_->signal_row_activated().connect(
+            [this](const Gtk::TreeModel::Path &, Gtk::TreeViewColumn *) {
+                restore_trash(trash_selection(), false);
+            });
         trash_selection_changed_ = selection->signal_changed().connect(
             sigc::mem_fun(*this, &Impl::update_trash_selection));
         auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
@@ -1490,8 +2154,38 @@ class MainWindow::Impl : public sigc::trackable {
         add_class(*trash_message_, "fs-empty-title");
         trash_state_ = Gtk::make_managed<Gtk::Stack>();
         trash_state_->add(*trash_message_, "message");
+        auto *loading = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        set_accessible(*loading, "휴지통을 불러오는 중…");
+        for (int i = 0; i < 6; ++i) {
+            auto *line = Gtk::make_managed<Gtk::Box>();
+            add_class(*line, "fs-skeleton");
+            line->set_size_request(-1, 20);
+            loading->pack_start(*line, false, false);
+        }
+        trash_state_->add(*loading, "loading");
         trash_state_->add(*scroll, "list");
+        auto *filtered_empty = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 8);
+        filtered_empty->set_halign(Gtk::ALIGN_CENTER);
+        filtered_empty->set_valign(Gtk::ALIGN_CENTER);
+        auto *empty = Gtk::make_managed<Gtk::Label>("거르기에 맞는 항목이 없습니다");
+        add_class(*empty, "fs-empty-title");
+        filtered_empty->pack_start(*empty, false, false);
+        auto *reset = Gtk::make_managed<Gtk::Button>("거르기 해제");
+        reset->signal_clicked().connect([this] {
+            trash_text_filter_->set_text("");
+            trash_dates_[0]->set_text("");
+            trash_dates_[1]->set_text("");
+            trash_date_presets_.front()->set_active(true);
+        });
+        filtered_empty->pack_start(*reset, false, false);
+        trash_state_->add(*filtered_empty, "filtered-empty");
+        auto *retry = Gtk::make_managed<Gtk::Button>("다시 시도");
+        retry->set_halign(Gtk::ALIGN_CENTER);
+        retry->set_no_show_all(true);
+        retry->signal_clicked().connect(sigc::mem_fun(*this, &Impl::refresh_trash));
+        trash_retry_ = retry;
         page->pack_start(*trash_state_, true, true);
+        page->pack_start(*retry, false, false);
         center_->add(*page, "trash");
     }
 
@@ -1500,17 +2194,20 @@ class MainWindow::Impl : public sigc::trackable {
         close_address();
         center_->set_visible_child("trash");
         location_->set_visible_child("trash");
-        trash_conflict_->hide();
-        trash_state_->set_visible_child("message");
-        trash_message_->set_text("휴지통을 불러오는 중…");
+        trash_error_->hide();
         refresh_trash();
-        update_trash_selection();
     }
 
     void refresh_trash() {
         if (trash_cancel_) {
             trash_cancel_->cancel();
         }
+        trash_loaded_ = false;
+        trash_retry_->hide();
+        if (trash_state_->get_visible_child_name() != "list") {
+            trash_state_->set_visible_child("loading");
+        }
+        update_trash_selection();
         trash_cancel_ = Gio::Cancellable::create();
         trash::list_async(trash_cancel_,
                           sigc::bind(sigc::mem_fun(*this, &Impl::finish_trash), trash_cancel_));
@@ -1522,20 +2219,90 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         if (!result.ok()) {
-            trash_state_->set_visible_child("message");
             trash_model_->clear();
             trash_items_.clear();
+            trash_hidden_selection_.clear();
             trash_button_->set_label("휴지통");
-            trash_message_->set_text("휴지통을 열 수 없습니다 · " + result.error().message);
+            const auto message = "⚠ 휴지통을 열 수 없습니다 · " + result.error().message;
+            trash_message_->set_text(message);
+            set_accessible(*trash_message_, message);
             trash_state_->set_visible_child("message");
+            trash_retry_->show();
             update_trash_selection();
             return;
         }
-        const auto selected = trash_selection();
-        trash_selection_changed_.block();
-        trash_model_->clear();
         trash_items_.clear();
         for (auto &item : result.value()) {
+            const auto id = item.id;
+            trash_items_.emplace(id, std::move(item));
+        }
+        trash_loaded_ = true;
+        trash_button_->set_label("휴지통 " + std::to_string(trash_items_.size()));
+        filter_trash();
+    }
+
+    bool trash_date_filter(trash::ItemFilter &filter) {
+        reset_search_input(*trash_dates_[0]);
+        reset_search_input(*trash_dates_[1]);
+        Glib::ustring first, last;
+        if (trash_date_range_ == 4) {
+            first = trash_dates_[0]->get_text();
+            last = trash_dates_[1]->get_text();
+        } else if (trash_date_range_ != 0) {
+            const std::array<int, 4> days{0, 1, 7, 30};
+            const auto now = Glib::DateTime::create_now_local();
+            first = now.add_days(1 - days.at(trash_date_range_)).format("%Y-%m-%d");
+            last = now.format("%Y-%m-%d");
+        }
+        trash_dates_button_->set_label("삭제 날짜 ▾");
+        trash_dates_button_->get_style_context()->remove_class("fs-data");
+        const bool valid_first = parse_date(first, false, 1'000'000, filter.deleted_after_us);
+        const bool valid_last = parse_date(last, true, 1'000'000, filter.deleted_before_us);
+        if (!valid_first || !valid_last) {
+            if (!valid_first) {
+                search_input_error(*trash_dates_[0], "시작 날짜를 YYYY-MM-DD 형식으로 입력하세요");
+            }
+            if (!valid_last) {
+                search_input_error(*trash_dates_[1], "끝 날짜를 YYYY-MM-DD 형식으로 입력하세요");
+            }
+            return false;
+        }
+        if (filter.deleted_after_us && filter.deleted_before_us &&
+            filter.deleted_after_us >= filter.deleted_before_us) {
+            search_input_error(*trash_dates_[1], "끝 날짜가 시작 날짜보다 빠릅니다");
+            return false;
+        }
+        if (!first.empty() || !last.empty()) {
+            trash_dates_button_->set_label((first.empty() ? "—" : first.substr(5)) + " ~ " +
+                                           (last.empty() ? "—" : last.substr(5)));
+            add_class(*trash_dates_button_, "fs-data");
+        }
+        return true;
+    }
+
+    void filter_trash() {
+        if (!trash_loaded_) {
+            return;
+        }
+        trash::ItemFilter filter;
+        filter.text = trash_text_filter_->get_text();
+        const bool valid = trash_date_filter(filter);
+        trash_filter_active_ =
+            !filter.text.empty() || filter.deleted_after_us || filter.deleted_before_us || !valid;
+        std::vector<trash::Item> items;
+        items.reserve(trash_items_.size());
+        for (const auto &[id, item] : trash_items_) {
+            items.push_back(item);
+        }
+        const auto visible =
+            valid ? trash::filter_items(items, filter) : std::vector<trash::Item>{};
+        auto selected = std::move(trash_hidden_selection_);
+        const auto visible_selection = trash_selection();
+        selected.insert(visible_selection.begin(), visible_selection.end());
+        trash_selection_changed_.block();
+        trash_model_->clear();
+        trash_visible_bytes_ = 0;
+        for (const auto &item : visible) {
             const auto iter = trash_model_->append();
             const auto &row = *iter;
             row[result_columns_.key] = item.id;
@@ -1544,20 +2311,28 @@ class MainWindow::Impl : public sigc::trackable {
             row[result_columns_.location] =
                 item.info_missing ? "—" : display_path(Glib::path_get_dirname(item.original_path));
             row[result_columns_.date] =
-                item.deleted_at_us ? format_time(*item.deleted_at_us, true) : "—";
+                item.deleted_at_us ? format_time(*item.deleted_at_us, false) : "—";
             row[result_columns_.timestamp] = item.deleted_at_us.value_or(0);
             row[result_columns_.size] =
                 item.type == core::FileType::DIRECTORY ? "—" : format_bytes(item.size);
-            const auto id = item.id;
-            trash_items_.emplace(id, std::move(item));
-            if (std::find(selected.begin(), selected.end(), id) != selected.end()) {
+            row[result_columns_.raw_size] = item.size;
+            trash_visible_bytes_ += item.size;
+            if (selected.erase(item.id) != 0U) {
                 trash_tree_->get_selection()->select(iter);
             }
         }
+        trash_hidden_selection_.clear();
+        for (const auto &id : selected) {
+            if (trash_items_.count(id) != 0U) {
+                trash_hidden_selection_.insert(id);
+            }
+        }
         trash_selection_changed_.unblock();
-        trash_button_->set_label("휴지통 " + std::to_string(trash_items_.size()));
         trash_message_->set_text("휴지통이 비어 있습니다");
-        trash_state_->set_visible_child(trash_items_.empty() ? "message" : "list");
+        set_accessible(*trash_message_, trash_message_->get_text());
+        trash_state_->set_visible_child(trash_items_.empty() ? "message"
+                                        : visible.empty()    ? "filtered-empty"
+                                                             : "list");
         update_trash_selection();
     }
 
@@ -1573,50 +2348,161 @@ class MainWindow::Impl : public sigc::trackable {
 
     void update_trash_selection() {
         const auto ids = trash_selection();
-        const bool ready = trash_state_->get_visible_child_name() == "list" && trash_jobs_.empty();
-        trash_restore_->set_sensitive(ready && !ids.empty());
+        const bool idle = trash_loaded_ && trash_jobs_.empty() && !trash_restore_check_;
+        const bool ready = idle && trash_state_->get_visible_child_name() == "list";
+        const bool original =
+            ready && !ids.empty() && std::all_of(ids.cbegin(), ids.cend(), [this](const auto &id) {
+                return !trash_items_.at(id).info_missing;
+            });
+        trash_restore_->set_sensitive(original);
+        trash_restore_menu_->set_sensitive(ready && !ids.empty());
         trash_delete_->set_sensitive(ready && !ids.empty());
-        trash_empty_->set_sensitive(ready && !trash_items_.empty());
+        trash_empty_->set_sensitive(idle && !trash_items_.empty());
         if (!in_trash()) {
             return;
         }
-        std::uint64_t bytes = 0;
-        for (const auto &[id, item] : trash_items_) {
-            bytes += item.size;
+        auto text = std::to_string(trash_items_.size()) + "개";
+        if (trash_filter_active_) {
+            text += " 중 " + std::to_string(trash_model_->children().size()) + "개";
         }
-        auto text = std::to_string(trash_items_.size()) + "개 · " + format_bytes(bytes);
+        text += " · " + format_bytes(trash_visible_bytes_);
         if (!ids.empty()) {
             text += " · " + std::to_string(ids.size()) + "개 선택";
         }
         trash_status_->set_text(text);
-        if (ready && ids.size() == 1) {
+        if (trash_loaded_ && ids.size() == 1) {
             const auto found = trash_items_.find(ids.front());
-            if (found != trash_items_.end() && !found->second.info_missing) {
+            if (found != trash_items_.end()) {
                 const auto &item = found->second;
-                panel_->set_trash_target(item.original_path,
-                                         [this, id = item.id] { restore_trash({id}); });
+                sigc::slot<void> restore;
+                sigc::slot<void> elsewhere;
+                if (original) {
+                    restore = [this, id = item.id] { restore_trash({id}, false); };
+                }
+                if (ready) {
+                    elsewhere = [this, id = item.id] { restore_trash({id}, true); };
+                }
+                panel_->set_trash_target(item.info_missing ? item.id : item.original_path,
+                                         item.info_missing, restore, elsewhere);
                 return;
             }
         }
-        panel_->set_trash_target({}, {});
+        panel_->set_trash_target({}, false, {}, {});
     }
 
-    void restore_trash(const std::vector<std::string> &ids) {
-        if (!ids.empty() && trash_jobs_.empty()) {
-            trash_conflict_->hide();
-            submit_trash(trash::restore(queue_, ids), "복원");
+    void restore_trash(const std::vector<std::string> &ids, bool elsewhere) {
+        if (ids.empty() || !trash_loaded_ || !trash_jobs_.empty() || trash_restore_check_ ||
+            (!elsewhere && std::any_of(ids.cbegin(), ids.cend(), [this](const auto &id) {
+                return trash_items_.at(id).info_missing;
+            }))) {
+            return;
+        }
+        std::optional<std::string> directory;
+        if (elsewhere) {
+            Gtk::FileChooserDialog dialog(window_, "복원할 폴더 선택",
+                                          Gtk::FILE_CHOOSER_ACTION_SELECT_FOLDER);
+            dialog.set_modal(true);
+            dialog.add_button("취소", Gtk::RESPONSE_CANCEL);
+            dialog.add_button("여기에 복원", Gtk::RESPONSE_OK);
+            dialog.set_default_response(Gtk::RESPONSE_OK);
+            if (const auto *tab = current_tab()) {
+                dialog.set_current_folder(tab->history.current());
+            }
+            if (dialog.run() != Gtk::RESPONSE_OK) {
+                return;
+            }
+            directory = dialog.get_filename();
+            if (directory->empty()) {
+                return;
+            }
+        }
+        trash_error_->hide();
+        trash_restore_check_ = Gio::Cancellable::create();
+        std::vector<trash::RestoreRequest> requests;
+        requests.reserve(ids.size());
+        for (const auto &id : ids) {
+            requests.push_back({id, directory});
+        }
+        auto check = std::make_unique<TrashRestoreCheck>();
+        check->requests = std::move(requests);
+        check->finish = sigc::mem_fun(*this, &Impl::finish_trash_check);
+        const std::unique_ptr<GTask, decltype(&g_object_unref)> task(
+            g_task_new(nullptr, trash_restore_check_->gobj(), trash_check_ready, nullptr),
+            g_object_unref);
+        g_task_set_task_data(task.get(), check.release(), [](gpointer data) {
+            const std::unique_ptr<TrashRestoreCheck> owned(static_cast<TrashRestoreCheck *>(data));
+        });
+        g_task_run_in_thread(task.get(), [](GTask *task, gpointer, gpointer data, GCancellable *) {
+            auto &check = *static_cast<TrashRestoreCheck *>(data);
+            try {
+                check.result = trash::find_conflicts(check.requests);
+            } catch (const std::exception &error) {
+                check.result = core::make_error(core::ErrorCode::FAILED, error.what());
+            }
+            g_task_return_boolean(task, TRUE);
+        });
+        update_trash_selection();
+    }
+
+    using TrashConflicts = core::Result<std::vector<std::string>>;
+    struct TrashRestoreCheck {
+        std::vector<trash::RestoreRequest> requests;
+        std::optional<TrashConflicts> result;
+        sigc::slot<void(TrashRestoreCheck &)> finish;
+    };
+
+    static void trash_check_ready(GObject *, GAsyncResult *result, gpointer) {
+        auto *task = G_TASK(result);
+        auto &check = *static_cast<TrashRestoreCheck *>(g_task_get_task_data(task));
+        if (g_task_propagate_boolean(task, nullptr) && check.finish) {
+            check.finish(check);
         }
     }
 
+    void finish_trash_check(TrashRestoreCheck &check) {
+        if (shutdown_ || !check.result) {
+            return;
+        }
+        const auto &requests = check.requests;
+        const auto &conflicts = *check.result;
+        const auto reset = [this] {
+            trash_restore_check_.reset();
+            update_trash_selection();
+        };
+        if (!conflicts.ok()) {
+            show_band("⚠ 복원을 준비할 수 없습니다 · " + conflicts.error().message, false);
+            reset();
+            return;
+        }
+        auto policy = fs::ConflictPolicy::FAIL;
+        if (!conflicts.value().empty()) {
+            const auto chosen = choose_conflict_policy(conflicts.value().size(), true);
+            if (!chosen || shutdown_) {
+                reset();
+                return;
+            }
+            policy = *chosen;
+        }
+        const auto confirmation = policy == fs::ConflictPolicy::OVERWRITE
+                                      ? fs::Confirmation::CONFIRMED
+                                      : fs::Confirmation::NONE;
+        const auto submitted = trash::restore_to(queue_, requests, policy, confirmation);
+        if (submitted.ok()) {
+            trash_restore_jobs_.emplace(submitted.value(), requests.front().target_dir);
+        }
+        submit_trash(submitted, "복원");
+        reset();
+    }
+
     void confirm_trash_delete(bool all) {
-        if (!trash_jobs_.empty()) {
+        if (!trash_loaded_ || !trash_jobs_.empty() || trash_restore_check_) {
             return;
         }
         auto ids = trash_selection();
         if (all) {
             ids.clear();
-            for (const auto &row : trash_model_->children()) {
-                ids.push_back(row[result_columns_.key]);
+            for (const auto &[id, item] : trash_items_) {
+                ids.push_back(id);
             }
         }
         if (ids.empty()) {
@@ -1661,11 +2547,23 @@ class MainWindow::Impl : public sigc::trackable {
         handle_job_submit(result, title);
     }
 
-    void show_trash_conflict() {
-        for (auto *child : trash_conflict_->get_children()) {
+    void show_trash_errors(const std::vector<job::ItemResult> &results) {
+        std::string details;
+        std::size_t count = 0;
+        for (const auto &item : results) {
+            if (item.error) {
+                ++count;
+                details += display_path(item.path) + " · " + item.error->message + "\n";
+            }
+        }
+        const auto message = "⚠ " + std::to_string(count) + "개를 복원하지 못했습니다";
+        trash_error_message_->set_text(message);
+        set_accessible(*trash_error_message_, message);
+        trash_error_details_->set_text(details);
+        for (auto *child : trash_error_->get_children()) {
             child->show();
         }
-        trash_conflict_->show();
+        trash_error_->show();
     }
 
     void open_history() {
@@ -2044,6 +2942,36 @@ class MainWindow::Impl : public sigc::trackable {
         append_menu_action(menu, "새 폴더", [this] { create_entry(true); }, "<Control><Shift>n");
     }
 
+    std::optional<std::string> watched_root(const std::string &path) const {
+        if (watcher_) {
+            const auto id = watcher_->find_root(path);
+            for (const auto &root : watcher_->list_roots()) {
+                if (root.id == id) {
+                    return root.path;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::string> selected_folder(Tab &tab) const {
+        const auto selection = tab.tree->get_selection()->get_selected_rows();
+        if (selection.size() == 1) {
+            if (const auto row = tab.model->get_iter(selection.front());
+                row && (*row)[file_columns_.is_dir]) {
+                return std::string((*row)[file_columns_.path]);
+            }
+        }
+        return std::nullopt;
+    }
+
+    void create_checkpoint(const std::string &folder) {
+        if (!panel_toggle_->get_active()) {
+            panel_toggle_->set_active(true);
+        }
+        panel_->create_checkpoint(folder);
+    }
+
     void popup_file_menu(Tab &tab, bool on_row, const GdkEvent *event = nullptr) {
         tab.row_paste->set_sensitive(!clipboard_.empty());
         tab.blank_paste->set_sensitive(!clipboard_.empty());
@@ -2052,6 +2980,10 @@ class MainWindow::Impl : public sigc::trackable {
                                         ? "이 폴더 감시 중지"
                                         : "이 폴더 감시 시작");
         auto &menu = on_row ? *tab.menu : *tab.blank_menu;
+        const auto folder = selected_folder(tab);
+        tab.checkpoint_action->set_visible(folder.has_value());
+        tab.checkpoint_action->set_sensitive(folder && watched_root(*folder).has_value());
+        tab.blank_checkpoint_action->set_sensitive(watched_root(tab.history.current()).has_value());
         if (event != nullptr) {
             menu.popup_at_pointer(event);
         } else {
@@ -2087,6 +3019,12 @@ class MainWindow::Impl : public sigc::trackable {
         append_menu_action(menu, "휴지통으로 이동", [this] { remove_selected(false); }, "Delete");
         menu.append(*Gtk::make_managed<Gtk::SeparatorMenuItem>());
         append_create_actions(menu);
+        tab.checkpoint_action = &append_menu_action(menu, "체크포인트 만들기…", [this, &tab] {
+            if (const auto folder = selected_folder(tab)) {
+                create_checkpoint(*folder);
+            }
+        });
+        tab.checkpoint_action->set_tooltip_text("감시 중인 폴더에서만 만들 수 있습니다");
         menu.attach_to_widget(*tab.tree);
         menu.show_all();
 
@@ -2097,6 +3035,10 @@ class MainWindow::Impl : public sigc::trackable {
         tab.blank_paste = &append_menu_action(blank, "붙여넣기", paste, "<Control>v");
         tab.watch_action = &append_menu_action(blank, "이 폴더 감시 시작",
                                                sigc::mem_fun(*this, &Impl::toggle_folder_watch));
+        tab.blank_checkpoint_action =
+            &append_menu_action(blank, "체크포인트 만들기…",
+                                [this, &tab] { create_checkpoint(tab.history.current()); });
+        tab.blank_checkpoint_action->set_tooltip_text("감시 중인 폴더에서만 만들 수 있습니다");
         blank.attach_to_widget(*tab.state);
         blank.show_all();
 
@@ -2592,6 +3534,16 @@ class MainWindow::Impl : public sigc::trackable {
             return true;
         }
         if (event->keyval == GDK_KEY_Escape) {
+            const auto *focused = window_.get_focus();
+            if (in_trash() && focused == trash_text_filter_) {
+                trash_text_filter_->set_text("");
+                return true;
+            }
+            if (open_search_conditions() && focused && focused->is_ancestor(*search_conditions_)) {
+                reveal_search_conditions(false);
+                search_->grab_focus();
+                return true;
+            }
             if (location_->get_visible_child_name() == "address") {
                 close_address();
                 return true;
@@ -2611,7 +3563,18 @@ class MainWindow::Impl : public sigc::trackable {
             edit_address();
             return true;
         }
-        if (control && event->keyval == GDK_KEY_f) {
+        if (control && gdk_keyval_to_lower(event->keyval) == GDK_KEY_f) {
+            if (in_trash() && !shift) {
+                trash_text_filter_->grab_focus();
+                trash_text_filter_->select_region(0, -1);
+                return true;
+            }
+            if (shift) {
+                if (!open_search_conditions()) {
+                    toggle_search_conditions();
+                }
+                return true;
+            }
             search_->grab_focus();
             search_->select_region(0, -1);
             return true;
@@ -2637,6 +3600,42 @@ class MainWindow::Impl : public sigc::trackable {
             return true;
         }
         auto *focus = window_.get_focus();
+        if (event->keyval == GDK_KEY_Tab && !shift) {
+            if (focus == search_) {
+                search_conditions_button_->grab_focus();
+                return true;
+            }
+            if (focus == search_conditions_button_ && open_search_conditions()) {
+                search_modes_.at(static_cast<std::size_t>(search_mode_))->grab_focus();
+                return true;
+            }
+        }
+        if ((event->keyval == GDK_KEY_ISO_Left_Tab || (event->keyval == GDK_KEY_Tab && shift)) &&
+            std::find(search_modes_.cbegin(), search_modes_.cend(), focus) !=
+                search_modes_.cend()) {
+            search_conditions_button_->grab_focus();
+            return true;
+        }
+        if (in_trash() && focus == trash_tree_) {
+            if (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter) {
+                restore_trash(trash_selection(), shift);
+                return true;
+            }
+            if (event->keyval == GDK_KEY_space) {
+                Gtk::TreeModel::Path path;
+                Gtk::TreeViewColumn *column = nullptr;
+                trash_tree_->get_cursor(path, column);
+                if (!path.empty()) {
+                    const auto selection = trash_tree_->get_selection();
+                    if (selection->is_selected(path)) {
+                        selection->unselect(path);
+                    } else {
+                        selection->select(path);
+                    }
+                }
+                return true;
+            }
+        }
         if (focus != nullptr && focus->is_ancestor(*panel_)) {
             return false;
         }
@@ -2824,6 +3823,64 @@ class MainWindow::Impl : public sigc::trackable {
         return dialog.run() == Gtk::RESPONSE_OK;
     }
 
+    std::optional<fs::ConflictPolicy> choose_conflict_policy(std::size_t count, bool restoring) {
+        Gtk::Dialog dialog(restoring ? "복원할 위치에 같은 이름이 있습니다" : "같은 이름의 항목",
+                           window_, true);
+        auto *cancel = dialog.add_button("취소", Gtk::RESPONSE_CANCEL);
+        auto *skip = dialog.add_button("건너뛰기", 1);
+        auto *keep = dialog.add_button("둘 다 유지", 2);
+        auto *overwrite = dialog.add_button(restoring ? "덮어쓰기…" : "덮어쓰기", 3);
+        dialog.set_default_response(Gtk::RESPONSE_CANCEL);
+        auto text = std::to_string(count) + "개 이름이 겹칩니다";
+        if (restoring) {
+            text += "\n둘 다 유지하면 이름 (1).확장자 형식으로 복원합니다.";
+        }
+        auto *label = Gtk::make_managed<Gtk::Label>(text);
+        dialog.get_content_area()->pack_start(*label, false, false, 12);
+        auto *confirmation = Gtk::make_managed<Gtk::Label>(
+            "기존 항목은 영구 삭제하지 않고 휴지통으로 옮긴 뒤 복원합니다");
+        confirmation->set_line_wrap(true);
+        confirmation->set_no_show_all(true);
+        dialog.get_content_area()->pack_start(*confirmation, false, false, 12);
+        dialog.show_all();
+        for (;;) {
+            cancel->grab_focus();
+            const int response = dialog.run();
+            if (response == 1) {
+                return fs::ConflictPolicy::SKIP;
+            }
+            if (response == 2) {
+                return fs::ConflictPolicy::KEEP_BOTH;
+            }
+            if (response != 3) {
+                return std::nullopt;
+            }
+            if (!restoring) {
+                return fs::ConflictPolicy::OVERWRITE;
+            }
+            confirmation->show();
+            skip->hide();
+            keep->hide();
+            cancel->set_label("돌아가기");
+            overwrite->set_label("덮어쓰기");
+            add_class(*overwrite, "fs-danger-confirm");
+            cancel->grab_focus();
+            const int confirmed = dialog.run();
+            if (confirmed == 3) {
+                return fs::ConflictPolicy::OVERWRITE;
+            }
+            if (confirmed != Gtk::RESPONSE_CANCEL) {
+                return std::nullopt;
+            }
+            confirmation->hide();
+            skip->show();
+            keep->show();
+            cancel->set_label("취소");
+            overwrite->set_label("덮어쓰기…");
+            overwrite->get_style_context()->remove_class("fs-danger-confirm");
+        }
+    }
+
     void paste_clipboard() {
         Tab *tab = current_tab();
         if (!can_modify(tab) || clipboard_.empty() ||
@@ -2837,26 +3894,11 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         if (!conflicts.value().empty()) {
-            // design-pending: U-6
-            Gtk::Dialog dialog("같은 이름의 항목", window_, true);
-            auto *cancel = dialog.add_button("취소", Gtk::RESPONSE_CANCEL);
-            dialog.add_button("건너뛰기", 1);
-            dialog.add_button("둘 다 유지", 2);
-            dialog.add_button("덮어쓰기", 3);
-            dialog.set_default_response(Gtk::RESPONSE_CANCEL);
-            auto *label = Gtk::make_managed<Gtk::Label>(std::to_string(conflicts.value().size()) +
-                                                        "개 이름이 겹칩니다");
-            dialog.get_content_area()->pack_start(*label, false, false, 12);
-            dialog.show_all();
-            cancel->grab_focus();
-            const int response = dialog.run();
-            dialog.hide();
-            if (response < 1 || response > 3) {
+            const auto chosen = choose_conflict_policy(conflicts.value().size(), false);
+            if (!chosen) {
                 return;
             }
-            policy = response == 1   ? fs::ConflictPolicy::SKIP
-                     : response == 2 ? fs::ConflictPolicy::KEEP_BOTH
-                                     : fs::ConflictPolicy::OVERWRITE;
+            policy = *chosen;
         }
         if (policy == fs::ConflictPolicy::OVERWRITE &&
             !confirm_overwrite(conflicts.value().size())) {
@@ -3005,21 +4047,14 @@ class MainWindow::Impl : public sigc::trackable {
         }
         const auto results = queue_.results(id);
         const bool trash_job = trash_jobs_.erase(id) != 0U;
+        const auto restored = trash_restore_jobs_.extract(id);
         if (trash_job) {
             refresh_trash();
         }
         if (state == job::JobState::FAILED) {
-            if (in_trash() && trash_job) {
-                const auto conflict =
-                    std::find_if(results.begin(), results.end(), [](const auto &item) {
-                        return item.error && item.error->code == core::ErrorCode::EXISTS;
-                    });
-                if (conflict != results.end()) {
-                    trash_conflict_path_ = conflict->path;
-                    show_trash_conflict();
-                }
-            }
-            if (file_job->second.to_trash) {
+            if (in_trash() && !restored.empty()) {
+                show_trash_errors(results);
+            } else if (file_job->second.to_trash) {
                 show_trash_failure(results);
             } else {
                 show_band("⚠ 일부 항목을 처리하지 못했습니다 (" + std::to_string(results.size()) +
@@ -3035,7 +4070,19 @@ class MainWindow::Impl : public sigc::trackable {
                                         std::to_string(complete) + "개");
             job_result_->set_reveal_child(true);
         } else {
-            show_toast("파일 작업을 완료했습니다");
+            const auto complete =
+                std::count_if(results.begin(), results.end(), [](const job::ItemResult &item) {
+                    return !item.error && !item.skipped;
+                });
+            if (!restored.empty() && restored.mapped() && complete > 0) {
+                const auto &folder = *restored.mapped();
+                show_toast(std::to_string(complete) + "개를 " + display_path(folder) +
+                           "에 복원했습니다");
+                toast_folder_ = folder;
+                toast_action_->show();
+            } else {
+                show_toast("파일 작업을 완료했습니다");
+            }
         }
         queue_.forget(id);
         file_jobs_.erase(file_job);
@@ -3050,6 +4097,8 @@ class MainWindow::Impl : public sigc::trackable {
 
     void show_toast(const std::string &message) {
         toast_label_->set_text(message);
+        toast_folder_.clear();
+        toast_action_->hide();
         toast_->set_reveal_child(true);
         toast_timer_.disconnect();
         toast_timer_ = Glib::signal_timeout().connect_seconds(
@@ -3805,6 +4854,28 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::Box *breadcrumb_ = nullptr;
     Glib::RefPtr<Gtk::Adjustment> breadcrumb_scroll_;
     Gtk::SearchEntry *search_ = nullptr;
+    Gtk::ToggleButton *search_conditions_button_ = nullptr;
+    Gtk::Label *search_condition_count_ = nullptr;
+    Gtk::Box *folder_page_ = nullptr;
+    Gtk::Box *search_page_ = nullptr;
+    Gtk::Box *search_bar_ = nullptr;
+    Gtk::Revealer *search_conditions_ = nullptr;
+    Gtk::Box *search_condition_ranges_ = nullptr;
+    Gtk::Entry *search_content_ = nullptr;
+    std::array<Gtk::RadioButton *, 3> search_modes_{};
+    std::array<Gtk::Entry *, 2> search_sizes_{};
+    std::array<Gtk::ComboBoxText *, 2> search_units_{};
+    std::array<Gtk::Entry *, 2> search_dates_{};
+    Gtk::Label *search_name_hint_ = nullptr;
+    Gtk::Button *search_conditions_clear_ = nullptr;
+    Gtk::Button *search_retry_ = nullptr;
+    Gtk::MenuButton *search_details_ = nullptr;
+    Gtk::Label *search_empty_summary_ = nullptr;
+    Gtk::Button *search_empty_clear_ = nullptr;
+    search::NameMode search_mode_ = search::NameMode::SUBSTRING;
+    search::Query search_active_options_;
+    sigc::connection search_timer_;
+    sigc::connection search_condition_click_;
     Gtk::Stack *location_ = nullptr;
     Gtk::Entry *address_ = nullptr;
     Gtk::Stack *center_ = nullptr;
@@ -3836,27 +4907,43 @@ class MainWindow::Impl : public sigc::trackable {
             add(date);
             add(extension);
             add(timestamp);
+            add(raw_size);
         }
         Gtk::TreeModelColumn<std::string> key;
         Gtk::TreeModelColumn<Glib::ustring> name, markup, location, size, date, extension;
         Gtk::TreeModelColumn<std::int64_t> timestamp;
+        Gtk::TreeModelColumn<std::uint64_t> raw_size;
     } result_columns_;
 
     Gtk::Button *trash_button_ = nullptr;
     Gtk::Button *trash_restore_ = nullptr;
+    Gtk::MenuButton *trash_restore_menu_ = nullptr;
     Gtk::Button *trash_delete_ = nullptr;
     Gtk::Button *trash_empty_ = nullptr;
+    Gtk::SearchEntry *trash_text_filter_ = nullptr;
+    Gtk::MenuButton *trash_dates_button_ = nullptr;
+    std::array<Gtk::Entry *, 2> trash_dates_{};
+    std::array<Gtk::RadioButton *, 5> trash_date_presets_{};
+    std::size_t trash_date_range_ = 0;
+    bool trash_loaded_ = false;
+    bool trash_filter_active_ = false;
+    std::uint64_t trash_visible_bytes_ = 0;
     Gtk::Label *trash_status_ = nullptr;
     Gtk::Label *trash_message_ = nullptr;
+    Gtk::Button *trash_retry_ = nullptr;
     Gtk::TreeView *trash_tree_ = nullptr;
-    Gtk::Box *trash_conflict_ = nullptr;
+    Gtk::Box *trash_error_ = nullptr;
+    Gtk::Label *trash_error_message_ = nullptr;
+    Gtk::Label *trash_error_details_ = nullptr;
     Gtk::Stack *trash_state_ = nullptr;
     Glib::RefPtr<Gtk::ListStore> trash_model_;
     sigc::connection trash_selection_changed_;
     Glib::RefPtr<Gio::Cancellable> trash_cancel_;
+    Glib::RefPtr<Gio::Cancellable> trash_restore_check_;
     std::unordered_set<job::JobId> trash_jobs_;
+    std::unordered_map<job::JobId, std::optional<std::string>> trash_restore_jobs_;
     std::unordered_map<std::string, trash::Item> trash_items_;
-    std::string trash_conflict_path_;
+    std::unordered_set<std::string> trash_hidden_selection_;
     struct CompletionColumns : Gtk::TreeModel::ColumnRecord {
         CompletionColumns() {
             add(path);
@@ -3909,6 +4996,8 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::Label *overflow_label_ = nullptr;
     Gtk::Revealer *toast_ = nullptr;
     Gtk::Label *toast_label_ = nullptr;
+    Gtk::Button *toast_action_ = nullptr;
+    std::string toast_folder_;
     Gtk::Box *job_box_ = nullptr;
     Gtk::Label *job_label_ = nullptr;
     Gtk::ProgressBar *job_progress_ = nullptr;

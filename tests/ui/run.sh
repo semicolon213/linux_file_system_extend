@@ -22,11 +22,17 @@ case "${2:-}" in
     history) run_suite history_interaction "$1" ;;
     r2) run_suite r2_interaction "$1" ;;
     f04) run_suite r2_f04_interaction "$1" ;;
+    r3-search) run_suite r3_search_interaction "$1" ;;
+    r3-trash) run_suite r3_trash_interaction "$1" ;;
+    r3-history) run_suite r3_history_interaction "$1" ;;
     *)
         run_suite interaction "$1"
         run_suite history_interaction "$1"
         run_suite tray_interaction "$1"
         run_suite r2_interaction "$1"
         run_suite r2_f04_interaction "$1"
+        run_suite r3_search_interaction "$1"
+        run_suite r3_trash_interaction "$1"
+        run_suite r3_history_interaction "$1"
         ;;
 esac

@@ -3,10 +3,12 @@
 #include <gdk/gdkkeysyms.h>
 #include <giomm/appinfo.h>
 #include <sys/stat.h>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "core/path.hpp"
 #include "diff/diff.hpp"
+#include "pre/pre.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -46,6 +49,7 @@ struct Comparison {
     Pixbuf before;
     Pixbuf after;
     diff::ImageDiff image;
+    std::optional<diff::BinaryDiff> binary;
 };
 
 // The stored byte limit alone cannot bound the memory needed to decode a PNG.
@@ -190,6 +194,8 @@ Comparison compare_content(const std::optional<std::string> &old_bytes, const st
                 comparison.image = std::move(result).value();
             }
         }
+    } else if (old_bytes) {
+        comparison.binary = diff::compare_binary(before, after);
     }
     return comparison;
 }
@@ -314,9 +320,11 @@ struct Rows : Gtk::TreeModel::ColumnRecord {
         add(time);
         add(size);
         add(delta);
+        add(detail);
+        add(color);
         add(index);
     }
-    Gtk::TreeModelColumn<Glib::ustring> name, time, size, delta;
+    Gtk::TreeModelColumn<Glib::ustring> name, time, size, delta, detail, color;
     Gtk::TreeModelColumn<std::size_t> index;
 };
 
@@ -326,6 +334,63 @@ std::string version_name(const his::Version &version) {
 
 std::string capture_time(std::int64_t time) {
     return Glib::DateTime::create_now_local(time / G_USEC_PER_SEC).format("%Y-%m-%d %H:%M:%S");
+}
+
+std::string hex_offset(std::uint64_t offset) {
+    std::ostringstream text;
+    text << "0x" << std::hex << std::setfill('0') << std::setw(8) << offset;
+    return text.str();
+}
+
+void show_hex_window(Gtk::TextView &view, std::string_view bytes, std::string_view other,
+                     std::size_t offset, bool after) {
+    const auto buffer = view.get_buffer();
+    const auto mark_end = [&view, &buffer] {
+        auto tag = buffer->get_tag_table()->lookup("파일 끝");
+        if (!tag) {
+            tag = buffer->create_tag("파일 끝");
+            Gdk::RGBA dim;
+            if (view.get_style_context()->lookup_color("fs_dim", dim)) {
+                tag->property_foreground_rgba() = dim;
+            }
+        }
+        buffer->insert_with_tag(buffer->end(), "(파일 끝)", tag);
+    };
+    if (offset >= bytes.size()) {
+        buffer->set_text("");
+        mark_end();
+        return;
+    }
+    const auto window = bytes.substr(offset, 256);
+    const auto formatted = pre::format_hex(window, offset, {8, 2});
+    if (!formatted.ok()) {
+        buffer->set_text(formatted.error().message);
+        return;
+    }
+    buffer->set_text(formatted.value());
+    auto tag = buffer->get_tag_table()->lookup("바뀐 바이트");
+    if (!tag) {
+        tag = buffer->create_tag("바뀐 바이트");
+        tag->property_underline() = Pango::UNDERLINE_SINGLE;
+        tag->property_background_rgba() =
+            Gdk::RGBA(after ? "rgba(63,185,80,0.14)" : "rgba(248,81,73,0.14)");
+    }
+    std::size_t line = 0;
+    for (std::size_t i = 0; i < window.size(); i += 8) {
+        const auto start = formatted.value().find(':', line) + 2;
+        for (std::size_t j = 0; j < std::min<std::size_t>(8, window.size() - i); ++j) {
+            const auto position = offset + i + j;
+            if (position >= other.size() || bytes[position] != other[position]) {
+                const auto digit = static_cast<int>(start + 2 * j + j / 2);
+                buffer->apply_tag(tag, buffer->get_iter_at_offset(digit),
+                                  buffer->get_iter_at_offset(digit + 2));
+            }
+        }
+        line = formatted.value().find('\n', line) + 1;
+    }
+    if (window.size() < 256 && other.size() > offset + window.size()) {
+        mark_end();
+    }
 }
 
 std::string deletion_error(const core::Error &error) {
@@ -339,9 +404,10 @@ std::string deletion_error(const core::Error &error) {
 
 class ChangePanel::Impl : public sigc::trackable {
   public:
-    Impl(Gtk::Box &owner, job::JobQueue &queue, Notify notify, FolderEvents folder_events)
+    Impl(Gtk::Box &owner, job::JobQueue &queue, Notify notify, FolderEvents folder_events,
+         WatchRoot watch_root)
         : owner_(owner), queue_(queue), notify_(std::move(notify)),
-          folder_events_(std::move(folder_events)) {
+          folder_events_(std::move(folder_events)), watch_root_(std::move(watch_root)) {
         owner_.get_accessible()->set_name("변경 내용");
         owner_.get_style_context()->add_class("fs-change-panel");
 
@@ -383,7 +449,11 @@ class ChangePanel::Impl : public sigc::trackable {
         }
         target_ = std::move(target);
         selected_ = 0;
-        show_versions_ = false;
+        compare_at_.reset();
+        checkpoint_.reset();
+        checkpoint_folder_.reset();
+        history_page_ = HistoryPage::CHANGES;
+        versions_only_ = false;
         refresh();
     }
 
@@ -398,7 +468,8 @@ class ChangePanel::Impl : public sigc::trackable {
             return;
         }
         if (target_.directory) {
-            if (!show_versions_ && std::any_of(events.begin(), events.end(), [this](const auto &e) {
+            if (history_page_ == HistoryPage::CHANGES &&
+                std::any_of(events.begin(), events.end(), [this](const auto &e) {
                     return core::is_ancestor(target_.path, e->path) ||
                            (!e->old_path.empty() && core::is_ancestor(target_.path, e->old_path));
                 })) {
@@ -429,7 +500,8 @@ class ChangePanel::Impl : public sigc::trackable {
     }
 
     void version_added(const his::Version &version) {
-        if (enabled_ && !target_.directory && version.path == target_.path) {
+        if (enabled_ && history_page_ == HistoryPage::CHANGES && !target_.directory &&
+            version.path == target_.path) {
             refresh();
         }
     }
@@ -442,8 +514,24 @@ class ChangePanel::Impl : public sigc::trackable {
         confirmation_ = nullptr;
         if (restore_) {
             restore_->grab_focus();
+        } else if (checkpoint_create_) {
+            checkpoint_create_->grab_focus();
         }
         return true;
+    }
+
+    void create_checkpoint(const std::string &folder) {
+        if (!can_checkpoint(folder)) {
+            return;
+        }
+        if (showing_text()) {
+            close_text();
+        }
+        set_target({folder, true, false, {}, 0});
+        if (history_page_ != HistoryPage::TIMELINE && history_page_ != HistoryPage::CHECKPOINTS) {
+            switch_history(HistoryPage::TIMELINE);
+        }
+        draw_checkpoint_confirmation();
     }
 
     void open_text(const std::string &path, bool edit) {
@@ -506,14 +594,20 @@ class ChangePanel::Impl : public sigc::trackable {
         return true;
     }
 
-    void set_trash_target(const std::string &path, const sigc::slot<void> &restore) {
-        if (trash_mode_ && trash_path_ == path) {
-            trash_restore_ = restore;
+    void set_trash_target(const std::string &path, bool info_missing,
+                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere) {
+        const bool same = trash_mode_ && trash_path_ == path &&
+                          trash_info_missing_ == info_missing &&
+                          trash_restore_.empty() == restore.empty() &&
+                          trash_elsewhere_.empty() == elsewhere.empty();
+        trash_restore_ = restore;
+        trash_elsewhere_ = elsewhere;
+        if (same) {
             return;
         }
         trash_path_ = path;
         trash_mode_ = true;
-        trash_restore_ = restore;
+        trash_info_missing_ = info_missing;
         if (showing_text() && !text_editing_) {
             close_text();
         }
@@ -919,6 +1013,7 @@ class ChangePanel::Impl : public sigc::trackable {
         cancel();
         confirmation_ = nullptr;
         restore_ = nullptr;
+        checkpoint_create_ = nullptr;
         clear(*head_);
         clear(*body_);
         if (!trash_mode_ && !target_.path.empty()) {
@@ -960,7 +1055,15 @@ class ChangePanel::Impl : public sigc::trackable {
             return;
         }
         if (target_.directory) {
-            draw_folder();
+            if (history_page_ == HistoryPage::CHANGES) {
+                append_button(*head_, "폴더 이력",
+                              [this] { switch_history(HistoryPage::TIMELINE); });
+                draw_folder();
+            } else if (history_page_ == HistoryPage::TIMELINE) {
+                draw_timeline();
+            } else {
+                draw_checkpoints();
+            }
             return;
         }
         append_label(*body_, "불러오는 중…");
@@ -974,8 +1077,19 @@ class ChangePanel::Impl : public sigc::trackable {
             return;
         }
         append_label(*head_, display_path(Glib::path_get_basename(trash_path_)), "fs-empty-title");
-        append_label(*head_, display_path(trash_path_), "fs-change-path");
-        append_button(*head_, "원래 위치로 복원", [this] { trash_restore_(); });
+        if (!trash_info_missing_) {
+            append_label(*head_, display_path(trash_path_), "fs-change-path");
+        }
+        auto &restore = append_button(*head_, "원래 위치로 복원", [this] { trash_restore_(); });
+        restore.get_style_context()->add_class("suggested-action");
+        restore.set_sensitive(!trash_restore_.empty());
+        auto &elsewhere =
+            append_button(*head_, "다른 위치로 복원…", [this] { trash_elsewhere_(); });
+        elsewhere.set_sensitive(!trash_elsewhere_.empty());
+        if (trash_info_missing_) {
+            append_label(*body_, "원래 위치 정보가 없어 다른 위치로만 복원할 수 있습니다");
+            return;
+        }
         auto &versions = append_label(*body_, history_ ? "보관 버전을 불러오는 중…" : "이력 꺼짐");
         if (history_) {
             history_->load_history_async(
@@ -1005,11 +1119,36 @@ class ChangePanel::Impl : public sigc::trackable {
         }
         file_ = std::move(result).value();
         const bool deleted = target_.deleted || file_.deleted_at_us.has_value();
+        if (history_page_ == HistoryPage::TIMELINE) {
+            // Keep recovery available while browsing a deleted file's timeline.
+            if (deleted && !file_.versions.empty()) {
+                const auto &latest = file_.versions.front();
+                append_button(*head_, version_name(latest) + " 복원",
+                              sigc::bind(sigc::mem_fun(*this, &Impl::perform), latest.id, true));
+            }
+            draw_timeline();
+            return;
+        }
+        if (checkpoint_folder_) {
+            append_button(*head_, "← 체크포인트 이후 바뀐 파일", [this] {
+                target_ = *checkpoint_folder_;
+                selected_ = 0;
+                compare_at_.reset();
+                switch_history(HistoryPage::CHECKPOINT_CHANGES);
+            });
+        }
         if (deleted) {
             const auto time = file_.deleted_at_us.value_or(target_.observed_at_us);
             append_label(*head_, "✕ 삭제" + (time > 0 ? " · " + capture_time(time) : ""));
         }
+        if (checkpoint_ && compare_at_ && (file_.versions.empty() || !previous_version())) {
+            append_label(*body_, "체크포인트 시점 버전 없음", "fs-empty-title");
+            append_label(*body_, "보관 한도 정리로 지워졌거나 그 뒤에 생긴 파일입니다",
+                         "fs-empty-copy");
+            return;
+        }
         if (file_.versions.empty()) {
+            append_button(*head_, "전체 이력", [this] { switch_history(HistoryPage::TIMELINE); });
             append_label(*body_, deleted ? "복구할 버전이 없습니다" : "보관된 버전 없음",
                          "fs-empty-title");
             append_label(*body_, "이 파일에서 보관한 내용이 없습니다");
@@ -1018,7 +1157,7 @@ class ChangePanel::Impl : public sigc::trackable {
         }
         const auto &latest = file_.versions.front();
         const auto *before = previous_version();
-        const bool deleted_facts = deleted && selected_ == 0;
+        const bool deleted_facts = deleted && selected_ == 0 && !compare_at_;
         std::string meta;
         if (!deleted) {
             meta = (target_.event.empty() ? "◦ 기록" : target_.event) + " · ";
@@ -1029,6 +1168,9 @@ class ChangePanel::Impl : public sigc::trackable {
         } else {
             meta += version_name(latest);
         }
+        if (checkpoint_ && compare_at_ && before) {
+            meta = "체크포인트 시점 " + version_name(*before) + " ↔ 현재 " + version_name(latest);
+        }
         append_label(*head_, meta, "fs-change-meta");
         auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
         head_->pack_start(*buttons, false, false);
@@ -1036,20 +1178,13 @@ class ChangePanel::Impl : public sigc::trackable {
         if (deleted) {
             append_button(*buttons, version_name(latest) + " 복원",
                           sigc::bind(sigc::mem_fun(*this, &Impl::perform), latest.id, true));
-        } else if (before && before->id != latest.id && !show_versions_) {
+        } else if (before && before->id != latest.id) {
             restore_ = &append_button(*buttons, version_name(*before) + "으로 되돌리기",
                                       sigc::bind(sigc::mem_fun(*this, &Impl::confirm), *before));
         }
-        if (!show_versions_) {
-            append_button(*buttons, "전체 이력", [this] {
-                show_versions_ = true;
-                refresh();
-            });
-        }
+        append_button(*buttons, "전체 이력", [this] { switch_history(HistoryPage::TIMELINE); });
         show_gap();
-        if (show_versions_) {
-            draw_versions();
-        } else if (deleted_facts) {
+        if (deleted_facts) {
             append_label(*body_, "보관된 파일", "fs-empty-title");
             draw_facts(latest, nullptr, true);
         } else {
@@ -1143,7 +1278,8 @@ class ChangePanel::Impl : public sigc::trackable {
         try {
             if (owner.generation_ == request.generation) {
                 if (success && request.comparison) {
-                    owner.render_comparison(std::move(*request.comparison));
+                    owner.render_comparison(std::move(*request.comparison),
+                                            std::move(request.input));
                 } else {
                     owner.progress_->set_text("버전을 비교할 수 없습니다");
                 }
@@ -1159,6 +1295,12 @@ class ChangePanel::Impl : public sigc::trackable {
     }
 
     const his::Version *previous_version() const {
+        if (compare_at_) {
+            const auto before = std::find_if(
+                file_.versions.begin(), file_.versions.end(),
+                [this](const auto &version) { return version.captured_at_us <= *compare_at_; });
+            return before == file_.versions.end() ? nullptr : &*before;
+        }
         const auto selected = std::find_if(file_.versions.begin(), file_.versions.end(),
                                            [this](const auto &v) { return v.id == selected_; });
         if (selected != file_.versions.end()) {
@@ -1167,7 +1309,7 @@ class ChangePanel::Impl : public sigc::trackable {
         return file_.versions.size() > 1 ? &file_.versions[1] : nullptr;
     }
 
-    void render_comparison(Comparison comparison) {
+    void render_comparison(Comparison comparison, Input input) {
         const auto &latest = file_.versions.front();
         const auto *before = previous_version();
         const std::string first = before ? "" : "새 파일 · 이전 버전 없음 · ";
@@ -1192,9 +1334,99 @@ class ChangePanel::Impl : public sigc::trackable {
             break;
         case diff::ContentKind::BINARY:
             progress_->set_text(first + "바이너리 변경");
-            draw_facts(latest, before, false);
+            if (comparison.binary && before) {
+                draw_binary(*before, latest, std::move(*comparison.binary), std::move(input));
+            } else {
+                draw_facts(latest, before, false);
+            }
             break;
         }
+    }
+
+    void draw_binary(const his::Version &before, const his::Version &latest, diff::BinaryDiff diff,
+                     Input input) {
+        const auto first = diff.first_difference;
+        if (!first) {
+            append_label(*body_, "내용이 같습니다");
+            draw_facts(latest, &before, false);
+            return;
+        }
+        const auto delta =
+            static_cast<std::int64_t>(diff.new_size) - static_cast<std::int64_t>(diff.old_size);
+        append_label(*body_,
+                     "크기 " + format_signed_delta(delta) + "(" + format_bytes(diff.old_size) +
+                         " → " + format_bytes(diff.new_size) + ") · 바뀐 바이트 " +
+                         std::to_string(diff.changed_bytes) + " · 구간 " +
+                         std::to_string(diff.range_count) + " · 첫 차이 " + hex_offset(*first),
+                     "fs-data");
+        append_label(*body_,
+                     "같은 위치의 바이트끼리 비교합니다. 앞에 바이트가 끼어들면 그 뒤가 "
+                     "모두 바뀐 것으로 보입니다.",
+                     "fs-dim");
+        draw_facts(latest, &before, false);
+        const auto model = Gtk::ListStore::create(rows_);
+        auto &table = append_table("바뀐 구간 목록", model);
+        static_cast<Gtk::ScrolledWindow *>(table.get_parent())->set_min_content_height(80);
+        table.append_column("#", rows_.name);
+        table.append_column("오프셋", rows_.time);
+        table.append_column("길이", rows_.size);
+        for (std::size_t i = 0; i < diff.ranges.size(); ++i) {
+            const auto row = *model->append();
+            row[rows_.index] = i;
+            row[rows_.name] = std::to_string(i + 1);
+            row[rows_.time] = hex_offset(diff.ranges[i].offset);
+            row[rows_.size] = std::to_string(diff.ranges[i].length);
+        }
+        for (auto *column : table.get_columns()) {
+            static_cast<Gtk::CellRendererText *>(column->get_first_cell())->property_family() =
+                "monospace";
+        }
+        table.get_parent()->show_all();
+        table.get_parent()->set_visible(!diff.ranges.empty());
+        if (diff.ranges.size() < diff.range_count) {
+            append_label(*body_,
+                         "전체 " + std::to_string(diff.range_count) + "개 중 " +
+                             std::to_string(diff.ranges.size()) + "개",
+                         "fs-data");
+        }
+        auto &old_hex = append_hex_box("− 이전 " + version_name(before), "이전 버전 HEX");
+        auto &new_hex = append_hex_box("+ 현재 " + version_name(latest), "현재 버전 HEX");
+        auto show_pair = [old_hex = &old_hex, new_hex = &new_hex,
+                          input = std::move(input)](std::uint64_t start) {
+            const auto offset = static_cast<std::size_t>(start > 16 ? start - 16 : 0);
+            show_hex_window(*old_hex, *input.before, input.after, offset, false);
+            show_hex_window(*new_hex, input.after, *input.before, offset, true);
+        };
+        if (diff.ranges.empty()) {
+            show_pair(*first);
+            return;
+        }
+        const auto selection = table.get_selection();
+        selection->signal_changed().connect([this, selection = selection.get(),
+                                             ranges = std::move(diff.ranges),
+                                             show_pair = std::move(show_pair)] {
+            const auto selected = selection->get_selected();
+            if (selected) {
+                show_pair(ranges[(*selected)[rows_.index]].offset);
+            }
+        });
+        table.set_cursor(Gtk::TreeModel::Path("0"));
+    }
+
+    Gtk::TextView &append_hex_box(const std::string &title, const char *accessible) {
+        append_label(*body_, title, "fs-data");
+        auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+        scroll->get_style_context()->add_class("fs-change-diff");
+        scroll->set_min_content_height(92);
+        auto *view = Gtk::make_managed<Gtk::TextView>();
+        view->set_editable(false);
+        view->set_cursor_visible(false);
+        view->set_monospace(true);
+        view->get_accessible()->set_name(accessible);
+        scroll->add(*view);
+        body_->pack_start(*scroll, true, true);
+        scroll->show_all();
+        return *view;
     }
 
     void draw_text(std::vector<TextRun> runs) {
@@ -1335,56 +1567,653 @@ class ChangePanel::Impl : public sigc::trackable {
         return *view;
     }
 
-    void draw_versions() {
+    enum class HistoryPage : std::uint8_t { CHANGES, TIMELINE, CHECKPOINTS, CHECKPOINT_CHANGES };
+
+    void switch_history(HistoryPage page) {
+        history_page_ = page;
+        refresh();
+    }
+
+    static std::string timeline_time(std::int64_t time, const char *format = "%m-%d %H:%M:%S") {
+        return Glib::DateTime::create_now_local(time / G_USEC_PER_SEC).format(format);
+    }
+
+    static std::string relative_path(const std::string &root, const std::string &path) {
+        if (root == path) {
+            return ".";
+        }
+        if (core::is_ancestor(root, path)) {
+            return display_path(path.substr(root == "/" ? 1 : root.size() + 1));
+        }
+        return display_path(path);
+    }
+
+    bool can_checkpoint(const std::string &path) const {
+        return !path.empty() && history_ && history_->state() != his::State::DISABLED &&
+               watch_root_(path).has_value();
+    }
+
+    void folder_history_actions() {
+        auto *modes = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+        modes->get_style_context()->add_class("linked");
+        append_button(*modes, "타임라인", [this] {
+            switch_history(HistoryPage::TIMELINE);
+        }).set_sensitive(history_page_ != HistoryPage::TIMELINE);
+        append_button(*modes, "체크포인트", [this] {
+            switch_history(HistoryPage::CHECKPOINTS);
+        }).set_sensitive(history_page_ != HistoryPage::CHECKPOINTS);
+        body_->pack_start(*modes, false, false);
+        modes->show();
+        checkpoint_create_ =
+            &append_button(*body_, "체크포인트 만들기", [this] { draw_checkpoint_confirmation(); });
+        const bool watched = can_checkpoint(target_.path);
+        checkpoint_create_->set_sensitive(watched);
+        if (!watched) {
+            checkpoint_create_->set_tooltip_text("감시 중인 폴더에서만 만들 수 있습니다");
+        }
+    }
+
+    Gtk::Box &history_skeleton() {
+        auto *skeleton = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        skeleton->get_accessible()->set_name("불러오는 중…");
+        for (int i = 0; i < 6; ++i) {
+            auto *line = Gtk::make_managed<Gtk::Box>();
+            line->get_style_context()->add_class("fs-skeleton");
+            line->get_style_context()->add_class("animated");
+            line->set_size_request(-1, 20);
+            skeleton->pack_start(*line, false, false);
+        }
+        body_->pack_start(*skeleton, false, false);
+        skeleton->show_all();
+        return *skeleton;
+    }
+
+    void history_error(Gtk::Box &parent, const core::Error &error, const sigc::slot<void> &retry) {
+        parent.get_style_context()->add_class("fs-band");
+        auto &message = append_label(parent, "⚠ 이력을 불러올 수 없습니다 · " + error.message);
+        message.get_accessible()->set_name(message.get_text());
+        append_button(parent, "다시 시도", retry);
+    }
+
+    void draw_timeline() {
         append_button(*body_, "← 변경 내용으로", [this] {
-            show_versions_ = false;
-            refresh();
+            selected_ = 0;
+            if (!checkpoint_folder_) {
+                compare_at_.reset();
+            }
+            switch_history(HistoryPage::CHANGES);
         });
-        const auto bytes =
-            std::accumulate(file_.versions.begin(), file_.versions.end(), std::uint64_t{0},
-                            [](auto size, const auto &version) { return size + version.size; });
-        append_label(*body_,
-                     "전체 이력 · 보관 " + std::to_string(file_.versions.size()) + "개 · " +
-                         format_bytes(bytes),
-                     "fs-empty-title");
-        const auto model = Gtk::ListStore::create(rows_);
-        auto &view = append_table("전체 이력 버전 목록", model);
-        view.append_column("버전", rows_.name);
-        view.append_column("시각", rows_.time);
-        view.append_column("크기", rows_.size);
-        view.append_column("변동", rows_.delta);
-        for (const int index : {2, 3}) {
+        if (target_.directory) {
+            append_label(*body_,
+                         "폴더 이력 · " + display_path(Glib::path_get_basename(target_.path)),
+                         "fs-empty-title");
+            folder_history_actions();
+        } else {
+            const auto bytes =
+                std::accumulate(file_.versions.begin(), file_.versions.end(), std::uint64_t{0},
+                                [](auto size, const auto &version) { return size + version.size; });
+            append_label(*body_,
+                         "전체 이력 · 보관 " + std::to_string(file_.versions.size()) + "개 · " +
+                             format_bytes(bytes),
+                         "fs-empty-title");
+            if (!file_.previous_paths.empty()) {
+                std::string old_names = "이전 이름: ";
+                for (const auto &path : file_.previous_paths) {
+                    if (path != file_.previous_paths.front()) {
+                        old_names += " ← ";
+                    }
+                    old_names += display_path(Glib::path_get_basename(path));
+                }
+                append_label(*body_, old_names, "fs-change-meta");
+            }
+            auto *modes = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
+            modes->get_accessible()->set_name("타임라인 보기");
+            modes->get_style_context()->add_class("linked");
+            Gtk::RadioButton::Group group;
+            auto *all = Gtk::make_managed<Gtk::RadioButton>(group, "모두");
+            auto *versions = Gtk::make_managed<Gtk::RadioButton>(group, "버전만");
+            for (auto *mode : {all, versions}) {
+                mode->set_mode(false);
+                modes->pack_start(*mode, false, false);
+            }
+            versions->set_active(versions_only_);
+            versions->signal_toggled().connect([this, versions] {
+                versions_only_ = versions->get_active();
+                rebuild_timeline();
+            });
+            body_->pack_start(*modes, false, false);
+            modes->show_all();
+        }
+        timeline_entries_.clear();
+        timeline_root_ = watch_root_(target_.path).value_or(target_.path);
+        timeline_model_ = Gtk::ListStore::create(rows_);
+        auto &table = append_table(target_.directory ? "폴더 이력 타임라인" : "전체 이력 버전 목록",
+                                   timeline_model_);
+        timeline_table_ = &table;
+        table.set_enable_search(false);
+        table.get_style_context()->add_class("fs-history-table");
+        table.append_column("시각", rows_.time);
+        table.append_column("종류", rows_.size);
+        table.append_column("내용", rows_.name);
+        table.append_column("값", rows_.delta);
+        table.set_tooltip_column(rows_.detail.index());
+        table.get_column(2)->set_expand(true);
+        table.get_column(0)->set_min_width(118);
+        for (const auto index : {0, 2, 3}) {
             auto *cell =
-                static_cast<Gtk::CellRendererText *>(view.get_column(index)->get_first_cell());
-            cell->property_xalign() = 1.0F;
+                static_cast<Gtk::CellRendererText *>(table.get_column(index)->get_first_cell());
+            cell->property_family() = "monospace";
+            if (index == 2) {
+                cell->property_ellipsize() = Pango::ELLIPSIZE_MIDDLE;
+            }
+            if (index == 3) {
+                cell->property_xalign() = 1.0F;
+            }
         }
-        for (std::size_t i = 0; i < file_.versions.size(); ++i) {
-            const auto &version = file_.versions[i];
-            const auto row = *model->append();
-            row[rows_.name] = version_name(version) + (i == 0 ? " 현재" : "");
-            const char *origin = version.origin == his::Origin::BASELINE      ? "◦"
-                                 : version.origin == his::Origin::PRE_RESTORE ? "↶"
-                                                                              : "▲";
-            row[rows_.time] = std::string(origin) + " " + capture_time(version.captured_at_us);
-            row[rows_.size] = format_bytes(version.size);
-            row[rows_.delta] =
-                i + 1 < file_.versions.size()
-                    ? format_signed_delta(static_cast<std::int64_t>(version.size) -
-                                          static_cast<std::int64_t>(file_.versions[i + 1].size))
-                    : "—";
-            row[rows_.index] = i;
-        }
-        view.signal_row_activated().connect([this, model](const auto &path, auto *) {
-            const auto row = model->get_iter(path);
-            if (row) {
-                selected_ = file_.versions[(*row)[rows_.index]].id;
-                show_versions_ = false;
-                refresh();
+        auto *kind_column = table.get_column(1);
+        auto *kind_cell = static_cast<Gtk::CellRendererText *>(kind_column->get_first_cell());
+        kind_column->set_cell_data_func(*kind_cell, [this](Gtk::CellRenderer *renderer,
+                                                           const Gtk::TreeModel::iterator &iter) {
+            auto &text = *static_cast<Gtk::CellRendererText *>(renderer);
+            const Glib::ustring color = (*iter)[rows_.color];
+            Gdk::RGBA rgba;
+            const bool colored =
+                !color.empty() && timeline_table_->get_style_context()->lookup_color(color, rgba);
+            if (colored) {
+                text.property_foreground_rgba() = rgba;
+            }
+            text.property_foreground_set() = colored;
+        });
+        table.signal_row_activated().connect([this](const auto &path, auto *) {
+            if (const auto row = timeline_model_->get_iter(path)) {
+                activate_timeline(timeline_entries_[(*row)[rows_.index]]);
             }
         });
-        view.get_parent()->show_all();
-        append_label(*body_, "보관 한도에 도달하면 오래된 버전부터 정리합니다", "fs-change-meta");
-        view.grab_focus();
+        timeline_empty_ = &append_label(*body_, "", "fs-empty-copy");
+        timeline_feedback_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        body_->pack_start(*timeline_feedback_, false, false);
+        timeline_feedback_->show();
+        timeline_more_ = &append_button(*body_, "더 보기", [this] { load_timeline_page(true); });
+        timeline_more_->get_accessible()->set_name("이전 기록 더 보기");
+        timeline_more_->hide();
+        timeline_table_->get_parent()->hide();
+        if (!target_.directory) {
+            append_label(*body_, "보관 한도에 도달하면 오래된 버전부터 정리합니다",
+                         "fs-change-meta");
+        }
+        timeline_skeleton_ = &history_skeleton();
+        load_timeline_page(false);
+    }
+
+    void load_timeline_page(bool more) {
+        clear(*timeline_feedback_);
+        timeline_feedback_->get_style_context()->remove_class("fs-band");
+        timeline_more_->hide();
+        if (more) {
+            auto *loading = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+            auto *spinner = Gtk::make_managed<Gtk::Spinner>();
+            spinner->start();
+            loading->pack_start(*spinner, false, false);
+            append_label(*loading, "불러오는 중…");
+            timeline_feedback_->pack_start(*loading, false, false);
+            loading->show_all();
+        } else {
+            timeline_skeleton_->show();
+        }
+        his::TimelineQuery query;
+        query.path = target_.path;
+        query.subtree = target_.directory;
+        if (more) {
+            query.until_us = timeline_entries_.back().at_us;
+            query.until_id = timeline_entries_.back().id;
+        }
+        history_->load_timeline_async(
+            std::move(query),
+            sigc::bind(sigc::mem_fun(*this, &Impl::timeline_loaded), generation_, more));
+    }
+
+    void timeline_loaded(core::Result<his::Timeline> result, std::uint64_t generation, bool more) {
+        if (!life_ || generation != generation_) {
+            return;
+        }
+        timeline_skeleton_->hide();
+        clear(*timeline_feedback_);
+        if (!result.ok()) {
+            history_error(*timeline_feedback_, result.error(),
+                          [this, more] { load_timeline_page(more); });
+            return;
+        }
+        const auto first_new = timeline_entries_.size();
+        for (auto &entry : result.value().entries) {
+            timeline_entries_.push_back(std::move(entry));
+        }
+        for (std::size_t i = first_new; i < timeline_entries_.size(); ++i) {
+            append_timeline_entry(i);
+        }
+        update_timeline_empty();
+        timeline_more_->set_visible(result.value().truncated && !timeline_entries_.empty());
+        if (!more && !confirmation_ && timeline_table_->get_mapped()) {
+            timeline_table_->grab_focus();
+        }
+    }
+
+    void rebuild_timeline() {
+        timeline_model_->clear();
+        for (std::size_t i = 0; i < timeline_entries_.size(); ++i) {
+            append_timeline_entry(i);
+        }
+        update_timeline_empty();
+    }
+
+    void update_timeline_empty() {
+        const bool empty = timeline_model_->children().empty();
+        if (!empty) {
+            timeline_table_->get_parent()->show_all();
+        } else {
+            timeline_table_->get_parent()->hide();
+        }
+        timeline_empty_->set_text(timeline_entries_.empty()
+                                      ? "아직 기록이 없습니다\n감시 시작 뒤부터 기록이 쌓입니다"
+                                      : "아직 보관한 버전이 없습니다");
+        timeline_empty_->set_visible(empty);
+    }
+
+    void append_timeline_entry(std::size_t index) {
+        const auto &entry = timeline_entries_[index];
+        if (versions_only_ && !target_.directory && !entry.version) {
+            return;
+        }
+        const auto row = *timeline_model_->append();
+        row[rows_.index] = index;
+        row[rows_.time] = timeline_time(entry.at_us);
+        auto desc = [this](const std::string &path) {
+            return target_.directory ? relative_path(timeline_root_, path)
+                                     : display_path(Glib::path_get_basename(path));
+        };
+        if (entry.version) {
+            const auto &version = *entry.version;
+            const bool current = !target_.directory && !file_.versions.empty() &&
+                                 version.id == file_.versions.front().id;
+            std::string name = target_.directory ? desc(entry.path) : format_bytes(version.size);
+            if (target_.directory) {
+                name += " · " + format_bytes(version.size);
+            } else if (entry.path != target_.path) {
+                name += " (" + desc(entry.path) + ")";
+            }
+            row[rows_.size] = version_name(version) + (current ? " 현재" : "");
+            row[rows_.name] = name;
+            if (!target_.directory) {
+                const auto found =
+                    std::find_if(file_.versions.begin(), file_.versions.end(),
+                                 [&version](const auto &old) { return old.id == version.id; });
+                if (found != file_.versions.end() && std::next(found) != file_.versions.end()) {
+                    row[rows_.delta] =
+                        format_signed_delta(static_cast<std::int64_t>(version.size) -
+                                            static_cast<std::int64_t>(std::next(found)->size));
+                }
+            }
+        } else if (entry.checkpoint) {
+            row[rows_.size] = "⚑ 체크포인트";
+            row[rows_.name] = entry.checkpoint->label;
+        } else if (entry.kind == his::TimelineKind::GAP) {
+            row[rows_.size] = "┄ 감시 공백";
+            row[rows_.name] =
+                timeline_time(entry.at_us, "%H:%M") + " ~ " +
+                (entry.gap_ended_at_us ? timeline_time(*entry.gap_ended_at_us, "%H:%M") : "지금");
+            row[rows_.detail] = "이 사이 변경은 기록되지 않았습니다";
+            row[rows_.color] = "fs_dim";
+        } else if (entry.event_kind) {
+            const bool rename = !entry.old_path.empty();
+            const auto kind = *entry.event_kind;
+            row[rows_.size] = rename ? "→ 이름 변경" : event_label(kind);
+            row[rows_.name] =
+                rename ? desc(entry.old_path) + " → " + desc(entry.path) : desc(entry.path);
+            if (entry.size_delta) {
+                row[rows_.delta] = format_signed_delta(*entry.size_delta);
+            }
+            if (!rename) {
+                if (kind == core::EventKind::DELETE || kind == core::EventKind::MOVED_OUT) {
+                    row[rows_.color] = "fs_down";
+                } else if (kind == core::EventKind::MODIFY || kind == core::EventKind::CREATE) {
+                    row[rows_.color] = "fs_up";
+                }
+            }
+        }
+    }
+
+    void activate_timeline(const his::TimelineEntry &entry) {
+        if (entry.checkpoint) {
+            open_checkpoint(*entry.checkpoint);
+        } else if (target_.directory && !entry.is_dir && (entry.version || entry.event_kind) &&
+                   entry.path != target_.path) {
+            std::string path = entry.path;
+            for (auto it = timeline_entries_.rbegin(); it != timeline_entries_.rend(); ++it) {
+                if (it->at_us >= entry.at_us && it->old_path == path && !it->path.empty()) {
+                    path = it->path;
+                }
+            }
+            target_ = {std::move(path), false, false, {}, 0};
+            selected_ = entry.version ? entry.version->id : 0;
+            compare_at_ = entry.version ? std::nullopt : std::optional<std::int64_t>(entry.at_us);
+            switch_history(HistoryPage::CHANGES);
+        } else if (entry.version) {
+            selected_ = entry.version->id;
+            compare_at_.reset();
+            switch_history(HistoryPage::CHANGES);
+        }
+    }
+
+    struct ChangedFile {
+        std::int64_t latest = 0;
+        std::optional<core::EventKind> event;
+        std::size_t versions = 0;
+    };
+    using ChangedFiles = std::map<std::string, ChangedFile>;
+
+    struct CheckpointChanges {
+        his::TimelineQuery query;
+        ChangedFiles files;
+        std::unordered_map<std::string, std::string> aliases;
+        sigc::slot<void(core::Result<ChangedFiles>)> done;
+    };
+
+    void collect_checkpoint_changes(const his::Checkpoint &checkpoint,
+                                    const sigc::slot<void(core::Result<ChangedFiles>)> &done) {
+        auto changes = std::make_shared<CheckpointChanges>();
+        changes->query.path = checkpoint.root;
+        changes->query.subtree = true;
+        changes->query.since_us = checkpoint.created_at_us;
+        changes->query.limit = 5000;
+        changes->done = done;
+        load_checkpoint_changes(changes);
+    }
+
+    void load_checkpoint_changes(const std::shared_ptr<CheckpointChanges> &changes) {
+        history_->load_timeline_async(
+            changes->query,
+            sigc::bind(sigc::mem_fun(*this, &Impl::checkpoint_changes_page), changes, generation_));
+    }
+
+    void checkpoint_changes_page(core::Result<his::Timeline> result,
+                                 const std::shared_ptr<CheckpointChanges> &changes,
+                                 std::uint64_t generation) {
+        if (!life_ || generation != generation_) {
+            return;
+        }
+        if (!result.ok()) {
+            changes->done(result.error());
+            return;
+        }
+        const auto &timeline = result.value();
+        for (const auto &entry : timeline.entries) {
+            if (entry.is_dir || (!entry.event_kind && !entry.version) || entry.path.empty()) {
+                continue;
+            }
+            const auto alias = changes->aliases.find(entry.path);
+            const auto path = alias == changes->aliases.end() ? entry.path : alias->second;
+            if (!entry.old_path.empty()) {
+                changes->aliases.insert_or_assign(entry.old_path, path);
+            }
+            auto &file = changes->files[path];
+            file.latest = std::max(file.latest, entry.at_us);
+            if (!file.event && entry.event_kind) {
+                file.event = entry.event_kind;
+            }
+            if (entry.version) {
+                ++file.versions;
+            }
+        }
+        if (timeline.truncated && !timeline.entries.empty()) {
+            changes->query.until_us = timeline.entries.back().at_us;
+            changes->query.until_id = timeline.entries.back().id;
+            load_checkpoint_changes(changes);
+        } else {
+            changes->done(std::move(changes->files));
+        }
+    }
+
+    void draw_checkpoints() {
+        if (history_page_ == HistoryPage::CHECKPOINT_CHANGES && checkpoint_) {
+            append_button(*body_, "← 체크포인트 목록", [this] {
+                checkpoint_.reset();
+                checkpoint_folder_.reset();
+                switch_history(HistoryPage::CHECKPOINTS);
+            });
+            auto &loading = history_skeleton();
+            collect_checkpoint_changes(
+                *checkpoint_,
+                sigc::bind(sigc::mem_fun(*this, &Impl::draw_changed_files), &loading));
+            return;
+        }
+        append_button(*body_, "← 변경 내용으로", [this] { switch_history(HistoryPage::CHANGES); });
+        append_label(*body_, "폴더 이력 · " + display_path(Glib::path_get_basename(target_.path)),
+                     "fs-empty-title");
+        folder_history_actions();
+        const auto root = watch_root_(target_.path);
+        if (!root) {
+            append_label(*body_, "체크포인트가 없습니다", "fs-empty-title");
+            append_label(*body_, "감시 중인 폴더에서만 만들 수 있습니다", "fs-empty-copy");
+            return;
+        }
+        auto &loading = history_skeleton();
+        history_->list_checkpoints_async(
+            *root,
+            sigc::bind(sigc::mem_fun(*this, &Impl::checkpoints_loaded), generation_, &loading));
+    }
+
+    void checkpoints_loaded(core::Result<std::vector<his::Checkpoint>> result,
+                            std::uint64_t generation, Gtk::Box *loading) {
+        if (!life_ || generation != generation_) {
+            return;
+        }
+        clear(*loading);
+        if (!result.ok()) {
+            history_error(*loading, result.error(), [this] { refresh(); });
+            return;
+        }
+        auto checkpoints = std::move(result).value();
+        if (checkpoints.empty()) {
+            append_label(*loading, "체크포인트가 없습니다", "fs-empty-title");
+            append_button(*loading, "체크포인트 만들기",
+                          [this] { draw_checkpoint_confirmation(); });
+            return;
+        }
+        auto *list = Gtk::make_managed<Gtk::ListBox>();
+        list->get_accessible()->set_name("체크포인트 목록");
+        body_->pack_start(*list, false, false);
+        std::vector<Gtk::Label *> counts;
+        for (const auto &checkpoint : checkpoints) {
+            auto *row = Gtk::make_managed<Gtk::ListBoxRow>();
+            row->get_accessible()->set_name(checkpoint.label);
+            row->set_size_request(-1, 44);
+            auto *line = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+            auto *title = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+            append_label(*title, "⚑ " + checkpoint.label);
+            append_label(*title, timeline_time(checkpoint.created_at_us), "fs-change-meta");
+            line->pack_start(*title, true, true);
+            counts.push_back(&append_label(*line, "…", "fs-data"));
+            auto &remove =
+                append_button(*line, "×", [this, id = checkpoint.id] { delete_checkpoint(id); });
+            remove.set_size_request(22, 22);
+            remove.get_accessible()->set_name("체크포인트 삭제: " + checkpoint.label);
+            row->add(*line);
+            list->append(*row);
+        }
+        list->signal_row_activated().connect([this, checkpoints](Gtk::ListBoxRow *row) {
+            open_checkpoint(checkpoints.at(static_cast<std::size_t>(row->get_index())));
+        });
+        list->signal_key_press_event().connect(
+            [this, list, checkpoints](GdkEventKey *event) {
+                if (event->keyval != GDK_KEY_Delete) {
+                    return false;
+                }
+                if (const auto *row = list->get_selected_row()) {
+                    delete_checkpoint(
+                        checkpoints.at(static_cast<std::size_t>(row->get_index())).id);
+                }
+                return true;
+            },
+            false);
+        list->show_all();
+        append_label(*body_, "감시 루트마다 체크포인트를 최대 100개 보관합니다", "fs-dim");
+        collect_checkpoint_changes(checkpoints.back(), [this, loading, checkpoints, counts](
+                                                           core::Result<ChangedFiles> changed) {
+            if (!changed.ok()) {
+                history_error(*loading, changed.error(), [this] { refresh(); });
+                return;
+            }
+            std::vector<std::int64_t> dates;
+            dates.reserve(changed.value().size());
+            for (const auto &[path, file] : changed.value()) {
+                dates.push_back(file.latest);
+            }
+            std::sort(dates.begin(), dates.end());
+            for (std::size_t i = 0; i < checkpoints.size(); ++i) {
+                const auto first =
+                    std::upper_bound(dates.begin(), dates.end(), checkpoints[i].created_at_us);
+                counts[i]->set_text("이후 변경 " + std::to_string(dates.end() - first) + "개");
+            }
+        });
+    }
+
+    void draw_checkpoint_confirmation() {
+        const auto watched = watch_root_(target_.path);
+        if (confirmation_ || !watched || !can_checkpoint(target_.path)) {
+            return;
+        }
+        confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
+        confirmation_->get_style_context()->add_class("fs-change-confirm");
+        body_->pack_start(*confirmation_, false, false);
+        body_->reorder_child(*confirmation_, 0);
+        append_label(*confirmation_, "체크포인트 만들기", "fs-empty-title");
+        auto &label = append_label(*confirmation_, "메모");
+        auto *memo = Gtk::make_managed<Gtk::Entry>();
+        memo->set_placeholder_text("예: 발표 리허설 전");
+        memo->get_accessible()->set_name("체크포인트 메모");
+        label.set_mnemonic_widget(*memo);
+        confirmation_->pack_start(*memo, false, false);
+        auto &bytes = append_label(*confirmation_, "0 / 200 바이트", "fs-change-meta");
+        bytes.set_xalign(1.0F);
+        append_label(*confirmation_,
+                     "지금 시각을 표시합니다. 버전을 따로 고정하지 않아 "
+                     "보관 한도에 따라 이전 버전이 정리될 수 있습니다",
+                     "fs-empty-copy");
+        auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        confirmation_->pack_start(*buttons, false, false);
+        auto &cancel = append_button(*buttons, "취소", [this] { cancel_confirmation(); });
+        auto &create = append_button(*buttons, "만들기", [this, root = *watched, memo] {
+            const auto text = memo->get_text();
+            if (text.empty() || text.bytes() > 200 || !can_checkpoint(target_.path) ||
+                watch_root_(target_.path) != root) {
+                return;
+            }
+            cancel_confirmation();
+            history_->create_checkpoint_async(
+                root, text,
+                sigc::bind(sigc::mem_fun(*this, &Impl::checkpoint_created), generation_));
+        });
+        create.get_style_context()->add_class("suggested-action");
+        create.set_sensitive(false);
+        memo->signal_changed().connect([memo, &bytes, &create] {
+            const auto size = memo->get_text().bytes();
+            const auto message = (size > 200 ? "⚠ " : "") + std::to_string(size) + " / 200 바이트";
+            bytes.set_text(message);
+            bytes.get_accessible()->set_name(message);
+            create.set_sensitive(size > 0 && size <= 200);
+        });
+        confirmation_->show_all();
+        cancel.grab_focus();
+    }
+
+    void checkpoint_created(core::Result<his::Checkpoint> result, std::uint64_t generation) {
+        if (!life_) {
+            return;
+        }
+        if (result.ok()) {
+            notify_("체크포인트를 만들었습니다: " + result.value().label, true);
+            if (generation == generation_) {
+                switch_history(HistoryPage::CHECKPOINTS);
+            }
+        } else {
+            notify_("⚠ 체크포인트를 만들 수 없습니다 · " + result.error().message, false);
+        }
+    }
+
+    void delete_checkpoint(his::CheckpointId id) {
+        history_->delete_checkpoint_async(
+            id, sigc::bind(sigc::mem_fun(*this, &Impl::checkpoint_deleted), generation_));
+    }
+
+    void checkpoint_deleted(const core::Result<void> &result, std::uint64_t generation) {
+        if (!life_) {
+            return;
+        }
+        if (result.ok()) {
+            notify_("체크포인트를 지웠습니다(버전은 그대로입니다)", true);
+            if (generation == generation_) {
+                refresh();
+            }
+        } else {
+            notify_("⚠ 체크포인트를 지울 수 없습니다 · " + result.error().message, false);
+        }
+    }
+
+    void open_checkpoint(his::Checkpoint checkpoint) {
+        if (!target_.directory) {
+            target_ = {checkpoint.root, true, false, {}, 0};
+        }
+        checkpoint_folder_ = target_;
+        checkpoint_ = std::move(checkpoint);
+        switch_history(HistoryPage::CHECKPOINT_CHANGES);
+    }
+
+    void draw_changed_files(core::Result<ChangedFiles> result, Gtk::Box *loading) {
+        clear(*loading);
+        const auto checkpoint = checkpoint_;
+        if (!checkpoint) {
+            return;
+        }
+        if (!result.ok()) {
+            history_error(*loading, result.error(), [this] { refresh(); });
+            return;
+        }
+        auto files = std::move(result).value();
+        append_label(*body_,
+                     "⚑ " + checkpoint->label + " 이후 바뀐 파일 · " +
+                         std::to_string(files.size()) + "개",
+                     "fs-empty-title");
+        if (files.empty()) {
+            append_label(*body_, "체크포인트 이후 바뀐 파일이 없습니다", "fs-empty-copy");
+            return;
+        }
+        const auto model = Gtk::ListStore::create(rows_);
+        auto &table = append_table("체크포인트 이후 바뀐 파일", model);
+        table.append_column("경로", rows_.name);
+        table.append_column("마지막 이벤트", rows_.size);
+        table.append_column("이후 버전", rows_.delta);
+        table.get_column(0)->set_expand(true);
+        std::vector<std::string> paths;
+        paths.reserve(files.size());
+        for (const auto &[path, file] : files) {
+            const auto row = *model->append();
+            row[rows_.index] = paths.size();
+            row[rows_.name] = relative_path(checkpoint->root, path);
+            row[rows_.size] = file.event ? event_label(*file.event) : "◦ 기록";
+            row[rows_.delta] = std::to_string(file.versions);
+            paths.push_back(path);
+        }
+        table.signal_row_activated().connect(
+            [this, model, paths = std::move(paths),
+             at = checkpoint->created_at_us](const auto &path, auto *) {
+                if (const auto row = model->get_iter(path)) {
+                    target_ = {paths[(*row)[rows_.index]], false, false, {}, 0};
+                    selected_ = 0;
+                    compare_at_ = at;
+                    switch_history(HistoryPage::CHANGES);
+                }
+            });
+        table.get_parent()->show_all();
+        table.grab_focus();
     }
 
     void draw_folder() {
@@ -1432,7 +2261,14 @@ class ChangePanel::Impl : public sigc::trackable {
         confirmation_->get_style_context()->add_class("fs-change-confirm");
         body_->pack_start(*confirmation_, false, false);
         body_->reorder_child(*confirmation_, 0);
-        append_label(*confirmation_, version_name(version) + "으로 되돌릴까요?");
+        if (version.path == target_.path) {
+            append_label(*confirmation_, version_name(version) + "으로 되돌릴까요?");
+        } else {
+            append_label(*confirmation_, display_path(Glib::path_get_basename(version.path)) +
+                                             " 시절 " + version_name(version) + " 내용으로 지금 " +
+                                             display_path(Glib::path_get_basename(target_.path)) +
+                                             "를 되돌립니다");
+        }
         append_label(*confirmation_, "지금 버전도 이력에 남습니다");
         auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
         confirmation_->pack_start(*buttons, false, false);
@@ -1453,7 +2289,7 @@ class ChangePanel::Impl : public sigc::trackable {
         if (recover) {
             history_->recover_async(id, done);
         } else {
-            history_->restore_async(id, fs::Confirmation::CONFIRMED, done);
+            history_->restore_to_async(id, target_.path, fs::Confirmation::CONFIRMED, done);
         }
     }
 
@@ -1474,8 +2310,8 @@ class ChangePanel::Impl : public sigc::trackable {
             target_.deleted = false;
             target_.event = "↶ 복원";
             selected_ = 0;
-            show_versions_ = false;
-            refresh();
+            compare_at_.reset();
+            switch_history(HistoryPage::CHANGES);
         }
     }
 
@@ -1498,12 +2334,14 @@ class ChangePanel::Impl : public sigc::trackable {
     std::shared_ptr<std::optional<fs::TextFile>> text_file_result_;
     std::shared_ptr<TextSave> text_save_result_;
     std::string text_path_, trash_path_;
-    sigc::slot<void> trash_restore_;
+    bool trash_info_missing_ = false;
+    sigc::slot<void> trash_restore_, trash_elsewhere_;
     bool text_editing_ = false, edit_after_read_ = false, writing_text_ = false;
     bool text_conflict_ = false, text_overwrite_confirmation_ = false, trash_mode_ = false;
 
     Notify notify_;
     FolderEvents folder_events_;
+    WatchRoot watch_root_;
     his::History *history_ = nullptr;
     Target target_;
     his::FileHistory file_;
@@ -1512,6 +2350,7 @@ class ChangePanel::Impl : public sigc::trackable {
     Gtk::Box *body_ = nullptr;
     Gtk::Box *confirmation_ = nullptr;
     Gtk::Button *restore_ = nullptr;
+    Gtk::Button *checkpoint_create_ = nullptr;
     Gtk::Label *progress_ = nullptr;
     Glib::RefPtr<Gio::Cancellable> cancellable_;
     std::optional<Input> queued_;
@@ -1524,15 +2363,29 @@ class ChangePanel::Impl : public sigc::trackable {
     std::size_t next_text_ = 0;
     Rows rows_;
     his::VersionId selected_ = 0;
-    bool show_versions_ = false;
+    std::optional<std::int64_t> compare_at_;
+    HistoryPage history_page_ = HistoryPage::CHANGES;
+    bool versions_only_ = false;
+    std::vector<his::TimelineEntry> timeline_entries_;
+    std::string timeline_root_;
+    Glib::RefPtr<Gtk::ListStore> timeline_model_;
+    Gtk::TreeView *timeline_table_ = nullptr;
+    Gtk::Box *timeline_feedback_ = nullptr;
+    Gtk::Box *timeline_skeleton_ = nullptr;
+    Gtk::Button *timeline_more_ = nullptr;
+    Gtk::Label *timeline_empty_ = nullptr;
+    std::optional<his::Checkpoint> checkpoint_;
+    std::optional<Target> checkpoint_folder_;
     bool enabled_ = true;
     bool comparing_ = false;
     bool pending_write_ = false;
 };
 
-ChangePanel::ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events)
+ChangePanel::ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
+                         WatchRoot watch_root)
     : Gtk::Box(Gtk::ORIENTATION_VERTICAL),
-      impl_(std::make_unique<Impl>(*this, queue, std::move(notify), std::move(folder_events))) {
+      impl_(std::make_unique<Impl>(*this, queue, std::move(notify), std::move(folder_events),
+                                   std::move(watch_root))) {
     set_no_show_all(true);
     for (auto *child : get_children()) {
         child->show_all();
@@ -1557,6 +2410,8 @@ void ChangePanel::version_added(const his::Version &version) { impl_->version_ad
 
 bool ChangePanel::cancel_confirmation() { return impl_->cancel_confirmation(); }
 
+void ChangePanel::create_checkpoint(const std::string &folder) { impl_->create_checkpoint(folder); }
+
 void ChangePanel::open_text(const std::string &path, bool edit) { impl_->open_text(path, edit); }
 
 bool ChangePanel::text_key(GdkEventKey *event) { return impl_->text_key(event); }
@@ -1565,8 +2420,10 @@ bool ChangePanel::finish_text_job(job::JobId id, const std::optional<core::Error
     return impl_->finish_text_job(id, error);
 }
 
-void ChangePanel::set_trash_target(const std::string &path, const sigc::slot<void> &restore) {
-    impl_->set_trash_target(path, restore);
+void ChangePanel::set_trash_target(const std::string &path, bool info_missing,
+                                   const sigc::slot<void> &restore,
+                                   const sigc::slot<void> &elsewhere) {
+    impl_->set_trash_target(path, info_missing, restore, elsewhere);
 }
 
 void ChangePanel::shutdown() { impl_->shutdown(); }
