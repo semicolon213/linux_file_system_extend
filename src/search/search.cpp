@@ -1,6 +1,8 @@
 #include "search/search.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -15,6 +17,7 @@
 #include <optional>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 
@@ -23,6 +26,7 @@
 #include <glibmm/convert.h>
 #include <glibmm/dispatcher.h>
 #include <glibmm/exceptionhandler.h>
+#include <glibmm/regex.h>
 
 #include "core/fd.hpp"
 #include "core/path.hpp"
@@ -34,6 +38,17 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kHitInterval = std::chrono::milliseconds(100);
 constexpr std::size_t kBatchSize = 500;
 constexpr std::size_t kDeniedLimit = 100;
+constexpr std::uint64_t kContentLimit = std::uint64_t{4} * 1024 * 1024;
+std::atomic<std::size_t> content_reads{0};
+
+using NameGlob = std::unique_ptr<GPatternSpec, decltype(&g_pattern_spec_free)>;
+
+Glib::RefPtr<Glib::Regex> compile_regex(const Glib::ustring &text) {
+    constexpr auto mask =
+        static_cast<unsigned>(Glib::REGEX_CASELESS) | static_cast<unsigned>(Glib::REGEX_OPTIMIZE);
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- GLib flags can be combined.
+    return Glib::Regex::create(text, static_cast<Glib::RegexCompileFlags>(mask));
+}
 
 struct DirectoryCloser {
     void operator()(DIR *directory) const noexcept { closedir(directory); }
@@ -110,12 +125,30 @@ core::Entry make_entry(std::string name, const struct stat &status, dev_t root_d
     return entry;
 }
 
-bool matches(const Query &query, const std::string &name) {
+bool matches_name(const Query &query, const Glib::RefPtr<Glib::Regex> &regex, const NameGlob &glob,
+                  const std::string &name) {
     if (query.text.empty() && query.extensions.empty()) {
         return true;
     }
-    const auto folded = Glib::filename_display_name(name).casefold();
-    if (!query.text.empty() && folded.raw().find(query.text.raw()) == std::string::npos) {
+    const auto display_name = Glib::filename_display_name(name);
+    if (regex) {
+        try {
+            if (!regex->match(display_name, 0, Glib::RegexMatchFlags{})) {
+                return false;
+            }
+        } catch (const Glib::RegexError &) {
+            return false;
+        }
+        if (query.extensions.empty()) {
+            return true;
+        }
+    }
+    const auto folded = display_name.casefold();
+    if (glob && !g_pattern_spec_match(glob.get(), folded.bytes(), folded.c_str(), nullptr)) {
+        return false;
+    }
+    if (query.name_mode == NameMode::SUBSTRING &&
+        folded.raw().find(query.text.raw()) == std::string::npos) {
         return false;
     }
     if (query.extensions.empty()) {
@@ -128,6 +161,62 @@ bool matches(const Query &query, const std::string &name) {
     return std::any_of(query.extensions.begin(), query.extensions.end(), [&](const auto &ext) {
         return folded.raw().compare(dot + 1, std::string::npos, ext.raw()) == 0;
     });
+}
+
+bool matches_metadata(const Query &query, const struct stat &status) {
+    if ((query.min_size || query.max_size || !query.content.empty()) && !S_ISREG(status.st_mode)) {
+        return false;
+    }
+    const auto size = static_cast<std::uint64_t>(status.st_size);
+    if ((query.min_size && size < *query.min_size) || (query.max_size && size > *query.max_size)) {
+        return false;
+    }
+    if (!query.modified_after_ns && !query.modified_before_ns) {
+        return true;
+    }
+    const auto modified = mtime_ns(status.st_mtim);
+    return (!query.modified_after_ns || modified >= *query.modified_after_ns) &&
+           (!query.modified_before_ns || modified < *query.modified_before_ns);
+}
+
+std::optional<bool> matches_content(int parent, const char *name, const Query &query,
+                                    GCancellable *cancellable) {
+    const auto limit = std::min(query.content_max_file_bytes, kContentLimit);
+    int opened = -1;
+    do {
+        opened = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    } while (opened == -1 && errno == EINTR);
+    const core::UniqueFd fd(opened);
+    struct stat status {};
+    if (!fd || fstat(fd.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+        static_cast<std::uint64_t>(status.st_size) > limit) {
+        return std::nullopt;
+    }
+
+    std::string content;
+    content.reserve(static_cast<std::size_t>(status.st_size));
+    std::array<char, std::size_t{16} * 1024> buffer;
+    content_reads.fetch_add(1, std::memory_order_relaxed);
+    while (!g_cancellable_is_cancelled(cancellable)) {
+        // Check for growth beyond the limit even if fstat reported a smaller size.
+        const auto count = std::min<std::uint64_t>(buffer.size(), limit - content.size() + 1);
+        const auto size = read(fd.get(), buffer.data(), count);
+        if (size < 0 && errno == EINTR) {
+            continue;
+        }
+        if (size < 0 || static_cast<std::uint64_t>(size) > limit - content.size()) {
+            return std::nullopt;
+        }
+        if (size == 0) {
+            if (!g_utf8_validate_len(content.data(), content.size(), nullptr)) {
+                return std::nullopt;
+            }
+            return Glib::ustring(std::move(content)).casefold().raw().find(query.content.raw()) !=
+                   std::string::npos;
+        }
+        content.append(buffer.data(), static_cast<std::size_t>(size));
+    }
+    return false;
 }
 
 core::Error cancelled_error() {
@@ -151,6 +240,12 @@ struct Directory {
 };
 
 } // namespace
+
+namespace testing {
+
+std::size_t content_files_read() noexcept { return content_reads.load(std::memory_order_relaxed); }
+
+} // namespace testing
 
 class Searcher::Impl {
   public:
@@ -188,6 +283,24 @@ class Searcher::Impl {
         if (!S_ISDIR(status.st_mode)) {
             return core::make_error(core::ErrorCode::NOT_DIRECTORY,
                                     "search root is not a directory");
+        }
+        if (query.name_mode != NameMode::SUBSTRING && query.text.empty()) {
+            return core::make_error(core::ErrorCode::FAILED, "glob or regex pattern is empty");
+        }
+        if (query.min_size && query.max_size && *query.min_size > *query.max_size) {
+            return core::make_error(core::ErrorCode::FAILED, "minimum size exceeds maximum size");
+        }
+        if (query.modified_after_ns && query.modified_before_ns &&
+            *query.modified_after_ns >= *query.modified_before_ns) {
+            return core::make_error(core::ErrorCode::FAILED,
+                                    "modification range start must precede its end");
+        }
+        if (query.name_mode == NameMode::REGEX) {
+            try {
+                compile_regex(query.text);
+            } catch (const Glib::RegexError &error) {
+                return core::make_error(core::ErrorCode::FAILED, error.what());
+            }
         }
 
         cancel(active_);
@@ -255,7 +368,17 @@ class Searcher::Impl {
             return cancelled_error();
         }
         auto &query = request.query;
-        query.text = query.text.casefold();
+        Glib::RefPtr<Glib::Regex> regex;
+        NameGlob glob(nullptr, &g_pattern_spec_free);
+        if (query.name_mode == NameMode::REGEX) {
+            regex = compile_regex(query.text);
+        } else {
+            query.text = query.text.casefold();
+            if (query.name_mode == NameMode::GLOB) {
+                glob.reset(g_pattern_spec_new(query.text.c_str()));
+            }
+        }
+        query.content = query.content.casefold();
         for (auto &extension : query.extensions) {
             extension = extension.casefold();
         }
@@ -308,6 +431,10 @@ class Searcher::Impl {
             if (name == "." || name == ".." || (!query.show_hidden && name.front() == '.')) {
                 continue;
             }
+            bool matched = matches_name(query, regex, glob, name);
+            if (!matched && !query.recursive) {
+                continue;
+            }
 
             const auto parent = dirfd(directory.stream.get());
             const auto path = core::path_join(directory.path, name);
@@ -323,7 +450,16 @@ class Searcher::Impl {
                 continue;
             }
 
-            if (matches(query, name)) {
+            matched = matched && matches_metadata(query, status);
+            if (matched && !query.content.empty()) {
+                const auto content =
+                    matches_content(parent, name.c_str(), query, request.cancellable);
+                if (!content) {
+                    ++summary.content_skipped;
+                }
+                matched = content.value_or(false);
+            }
+            if (matched) {
                 batch.push_back({path, make_entry(name, status, root_status.st_dev)});
                 if (++summary.hits == query.max_results) {
                     summary.truncated = true;
