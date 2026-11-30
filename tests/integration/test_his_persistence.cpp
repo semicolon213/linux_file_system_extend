@@ -162,6 +162,10 @@ void test_shutdown_and_backlog() {
     for (unsigned i = 0; i < 1000; ++i) {
         history->record_events({make_event(file, i)});
         history->load_history_async(file, [&](auto) { ++deliveries; });
+        his::TimelineQuery query;
+        query.path = file;
+        history->load_timeline_async(query, [&](auto) { ++deliveries; });
+        history->create_checkpoint_async(environment.root(), "mark", [&](auto) { ++deliveries; });
     }
     g_assert_cmpuint(his::testing::pending_events(*history), ==, limits.max_pending_events);
     release.set_value();
@@ -267,7 +271,13 @@ int crash_child(const std::string &data, const std::string &work, const std::str
     for (unsigned i = 0;; ++i) {
         const auto version = base + "/" + std::to_string(i);
         write_file(file, version + std::string(65536, 'a'));
-        history->record_events({make_event(file, i)});
+        core::Event rename;
+        rename.kind = i % 2 == 0 ? core::EventKind::RENAME : core::EventKind::MOVE;
+        rename.path = file;
+        rename.old_path = work + "/previous";
+        rename.seq = i;
+        rename.observed_at_us = g_get_real_time();
+        history->record_events({core::make_event(std::move(rename)), make_event(file, i)});
         his::testing::capture(*history, file);
         flush(*history);
         if (i == 0) {
@@ -345,6 +355,9 @@ void test_crash_recovery() {
         auto history = open_history(data);
         flush(*history);
         assert_invariants(data);
+        g_assert_true(sql(data, "PRAGMA user_version") == Rows{{"2"}});
+        g_assert_true(sql(data, "SELECT count(*) FROM renames") ==
+                      sql(data, "SELECT count(*) FROM events WHERE kind IN (7,8)"));
         const auto recovered =
             sql(data, "SELECT ended_at_us FROM sessions WHERE id=" + required(previous[0][0]));
         g_assert_true(recovered == end);

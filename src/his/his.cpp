@@ -128,7 +128,8 @@ class History::Impl {
     };
     using Command = std::variant<Batch, Work, Read>;
     using Delivery = std::function<void(Impl &)>;
-    using Slot = std::variant<HistorySlot, DeletedSlot, ContentSlot, RestoreSlot>;
+    using Slot = std::variant<HistorySlot, DeletedSlot, ContentSlot, RestoreSlot, TimelineSlot,
+                              CheckpointSlot, CheckpointListSlot, DoneSlot>;
     struct CaptureJob {
         std::string path;
         bool retry;
@@ -195,21 +196,22 @@ class History::Impl {
     }
 
     template <typename T, typename F>
-    void request(sigc::slot<void(core::Result<T>)> done, F action) {
+    void request(sigc::slot<void(core::Result<T>)> done, F action,
+                 bool writes = std::is_same_v<T, fs::FileStamp>) {
         if (stopping_) {
             return;
         }
         const auto id = ++request_id_;
         slots_.emplace(id, std::move(done));
-        Work work = [this, id, action = std::move(action)](Store &store) {
-            auto result = run_request<T>(store, action);
+        Work work = [this, id, writes, action = std::move(action)](Store &store) {
+            auto result = run_request<T>(store, action, writes);
             post([id, result = std::move(result)](Impl &main) mutable {
                 auto found = main.slots_.extract(id);
                 auto &done = std::get<sigc::slot<void(core::Result<T>)>>(found.mapped());
                 deliver(done, std::move(result));
             });
         };
-        if constexpr (std::is_same_v<T, fs::FileStamp>) {
+        if (writes) {
             enqueue(std::move(work));
         } else {
             enqueue(Read{std::move(work)});
@@ -252,18 +254,49 @@ class History::Impl {
         });
     }
 
-    void restore(VersionId id, fs::Confirmation confirmation, RestoreSlot done) {
-        request(std::move(done), [this, id, confirmation](Store &store) {
-            auto result = store.restore(
-                id, confirmation, [this](Version version) { emit_version(std::move(version)); });
-            if (result) {
-                write_succeeded();
-            } else if (result.error().code == ErrorCode::NO_SPACE ||
-                       result.error().code == ErrorCode::IO) {
-                write_failed(result.error(), std::nullopt);
-            }
-            return result;
-        });
+    void restore(VersionId id, fs::Confirmation confirmation, RestoreSlot done,
+                 std::optional<std::string> target = std::nullopt) {
+        request(std::move(done),
+                [this, id, confirmation, target = std::move(target)](Store &store) {
+                    auto result = store.restore(
+                        id, confirmation,
+                        [this](Version version) { emit_version(std::move(version)); }, target);
+                    if (result) {
+                        write_succeeded();
+                    } else if (result.error().code == ErrorCode::NO_SPACE ||
+                               result.error().code == ErrorCode::IO) {
+                        write_failed(result.error(), std::nullopt);
+                    }
+                    return result;
+                });
+    }
+
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): matches the public checkpoint API.
+    void create_checkpoint(const std::string &root, const Glib::ustring &label,
+                           CheckpointSlot done) {
+        request(
+            std::move(done),
+            [this, root, label = label.raw()](Store &store) -> core::Result<Checkpoint> {
+                if (const auto valid = core::validate_absolute(root); !valid) {
+                    return valid.error();
+                }
+                if (label.empty() || label.size() > 200 ||
+                    !g_utf8_validate(label.data(), static_cast<gssize>(label.size()), nullptr)) {
+                    return core::make_error(ErrorCode::FAILED, "Invalid checkpoint label");
+                }
+                const auto path = core::canonicalize(root);
+                for (auto it = deadlines_.begin(); it != deadlines_.end();) {
+                    const auto capture = it++;
+                    if (core::is_ancestor(path, capture->second.path)) {
+                        const auto status = run_capture(capture, true);
+                        if (!status) {
+                            return status.error();
+                        }
+                    }
+                }
+                return store.create_checkpoint(path, label);
+            },
+            true);
     }
 
     void capture(const std::string &path, Origin origin, std::function<void()> after_copy) {
@@ -293,7 +326,7 @@ class History::Impl {
         auto done = finished->get_future();
         if (enqueue([this, finished](Store &) {
                 while (!deadlines_.empty()) {
-                    run_capture();
+                    static_cast<void>(run_capture(deadlines_.begin()));
                 }
                 finished->set_value();
             })) {
@@ -311,19 +344,20 @@ class History::Impl {
     sigc::signal<void(State, const std::optional<core::Error> &)> state_signal_;
 
   private:
-    template <typename T, typename F> core::Result<T> run_request(Store &store, const F &action) {
+    template <typename T, typename F>
+    core::Result<T> run_request(Store &store, const F &action, bool writes) {
         if (disabled_) {
             return *disabled_;
         }
-        if constexpr (std::is_same_v<T, fs::FileStamp>) {
+        if (writes) {
             const auto recovered = ensure_recovery();
             if (!recovered) {
                 return recovered.error();
             }
         }
         auto result = action(store);
-        if (!result && store.corrupt()) {
-            mark_disabled(result.error());
+        if (store.corrupt()) {
+            mark_disabled(core::make_error(ErrorCode::IO, "History database is corrupt"));
         }
         return result;
     }
@@ -426,7 +460,7 @@ class History::Impl {
                 deadlines_.clear();
                 captures_.clear();
             } else if (!deadlines_.empty() && deadlines_.begin()->first <= Clock::now()) {
-                run_capture();
+                static_cast<void>(run_capture(deadlines_.begin()));
             } else if (!scans_.empty()) {
                 scan_step();
             }
@@ -485,15 +519,17 @@ class History::Impl {
         }
     }
 
-    void run_capture() {
-        const auto entry = deadlines_.extract(deadlines_.begin());
+    core::Status run_capture(Deadlines::iterator position, bool immediate = false) {
+        const auto entry = deadlines_.extract(position);
         const auto &job = entry.mapped();
         captures_.erase(job.path);
-        auto result = store_.capture(job.path, Origin::AUTO, {}, true);
-        if (result && result.value().changed && !job.retry) {
+        auto result = store_.capture(job.path, Origin::AUTO, {}, !immediate || job.retry);
+        if (!immediate && result && result.value().changed && !job.retry) {
             schedule_capture(job.path, true);
         }
+        const auto status = result ? core::Status{} : core::Status(result.error());
         finish_capture(std::move(result));
+        return status;
     }
 
     int open_scan_directory(Scan &scan, int parent, const char *name, const std::string &path) {
@@ -863,6 +899,26 @@ void History::restore_async(VersionId id, fs::Confirmation confirmation, Restore
 }
 void History::recover_async(VersionId id, RestoreSlot done) {
     impl_->request(std::move(done), [id](Store &store) { return store.recover_file(id); });
+}
+
+void History::load_timeline_async(TimelineQuery query, TimelineSlot done) {
+    impl_->request(std::move(done),
+                   [query = std::move(query)](Store &store) { return store.timeline(query); });
+}
+void History::create_checkpoint_async(const std::string &root, const Glib::ustring &label,
+                                      CheckpointSlot done) {
+    impl_->create_checkpoint(root, label, std::move(done));
+}
+void History::list_checkpoints_async(const std::string &root, CheckpointListSlot done) {
+    impl_->request(std::move(done), [root](Store &store) { return store.checkpoints(root); });
+}
+void History::delete_checkpoint_async(CheckpointId id, DoneSlot done) {
+    impl_->request(
+        std::move(done), [id](Store &store) { return store.delete_checkpoint(id); }, true);
+}
+void History::restore_to_async(VersionId id, const std::string &target,
+                               fs::Confirmation confirmation, RestoreSlot done) {
+    impl_->restore(id, confirmation, std::move(done), target);
 }
 
 sigc::signal<void(const Version &)> &History::signal_version_added() {

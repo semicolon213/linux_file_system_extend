@@ -7,6 +7,7 @@
 #include <glibmm/init.h>
 #include <glibmm/miscutils.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "his/his_testing.hpp"
@@ -114,10 +115,12 @@ void test_open_migration_permissions() {
     for (const auto *suffix : {"", "-wal", "-shm"}) {
         g_assert_cmpuint(permissions(fixture.database + suffix), ==, 0600);
     }
-    const Rows version{{"1"}};
-    const Rows required{{"blobs"},    {"events"},        {"events_path"},  {"events_time"},
-                        {"files"},    {"files_deleted"}, {"gaps"},         {"sessions"},
-                        {"versions"}, {"versions_age"},  {"versions_path"}};
+    const Rows version{{"2"}};
+    const Rows required{
+        {"blobs"},        {"checkpoints"}, {"checkpoints_root"}, {"events"},   {"events_path"},
+        {"events_time"},  {"files"},       {"files_deleted"},    {"gaps"},     {"renames"},
+        {"renames_from"}, {"renames_to"},  {"sessions"},         {"versions"}, {"versions_age"},
+        {"versions_path"}};
     g_assert_true(fixture.sql("PRAGMA user_version") == version);
     g_assert_true(fixture.sql("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' "
                               "ORDER BY name") == required);
@@ -132,17 +135,91 @@ void test_existing_v0_and_newer() {
     const Rows zero{{"0"}};
     g_assert_true(fixture.sql("PRAGMA user_version") == zero);
     fixture.open();
-    const Rows one{{"1"}};
-    g_assert_true(fixture.sql("PRAGMA user_version") == one);
+    const Rows two{{"2"}};
+    g_assert_true(fixture.sql("PRAGMA user_version") == two);
     g_assert_cmpuint(permissions(fixture.data), ==, 0700);
     fixture.history.reset();
 
-    g_assert_true(fixture.sql("PRAGMA user_version=99").empty());
+    g_assert_true(fixture.sql("PRAGMA user_version=3").empty());
     const auto before = read_file(fixture.database);
     const auto result = his::History::open({fixture.data, {}});
     g_assert_false(result.ok());
     g_assert_true(result.error().code == core::ErrorCode::NOT_SUPPORTED);
     g_assert_true(before == read_file(fixture.database));
+}
+
+void test_v1_migration_rollback() {
+    Fixture fixture;
+    const std::string hash(64, '0');
+    disk::create_directories(fixture.data + "/blobs/00");
+    write_file(fixture.data + "/blobs/00/" + hash, "x");
+    fixture.sql(R"sql(
+        PRAGMA user_version=1;
+        CREATE TABLE sessions(id INTEGER PRIMARY KEY, started_at_us INTEGER NOT NULL, ended_at_us INTEGER);
+        CREATE TABLE events(
+          id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id),
+          seq INTEGER NOT NULL, observed_at_us INTEGER NOT NULL, kind INTEGER NOT NULL,
+          path BLOB NOT NULL, old_path BLOB, is_dir INTEGER NOT NULL, raw_mask INTEGER NOT NULL,
+          merged_count INTEGER NOT NULL, gap_id INTEGER NOT NULL DEFAULT 0, size_delta INTEGER
+        );
+        CREATE INDEX events_time ON events(observed_at_us);
+        CREATE INDEX events_path ON events(path, observed_at_us);
+        CREATE TABLE blobs(
+          sha256 BLOB PRIMARY KEY, size INTEGER NOT NULL, ref_count INTEGER NOT NULL CHECK(ref_count >= 0),
+          created_at_us INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE files(
+          path BLOB PRIMARY KEY, last_number INTEGER NOT NULL, deleted_at_us INTEGER
+        ) WITHOUT ROWID;
+        CREATE INDEX files_deleted ON files(deleted_at_us) WHERE deleted_at_us IS NOT NULL;
+        CREATE TABLE versions(
+          id INTEGER PRIMARY KEY, path BLOB NOT NULL REFERENCES files(path), number INTEGER NOT NULL,
+          captured_at_us INTEGER NOT NULL, origin INTEGER NOT NULL, size INTEGER NOT NULL,
+          mtime_ns INTEGER NOT NULL, mode INTEGER NOT NULL, sha256 BLOB NOT NULL REFERENCES blobs(sha256),
+          UNIQUE(path, number)
+        );
+        CREATE INDEX versions_path ON versions(path, number DESC);
+        CREATE INDEX versions_age ON versions(captured_at_us);
+        CREATE TABLE gaps(
+          id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, started_at_us INTEGER NOT NULL, ended_at_us INTEGER,
+          root BLOB
+        );
+        INSERT INTO sessions VALUES(1,10,20);
+        INSERT INTO blobs VALUES(zeroblob(32),1,1,11);
+        INSERT INTO files VALUES(CAST('/watch/a' AS BLOB),1,15);
+        INSERT INTO versions VALUES(1,CAST('/watch/a' AS BLOB),1,11,0,1,0,384,zeroblob(32));
+        INSERT INTO events VALUES
+          (1,1,1,15,7,CAST('/watch/b' AS BLOB),CAST('/watch/a' AS BLOB),0,0,1,0,NULL),
+          (2,1,2,16,8,CAST('/other/d' AS BLOB),CAST('/watch/d' AS BLOB),1,0,1,0,NULL),
+          (3,1,3,17,7,CAST('/watch/b' AS BLOB),CAST('/watch/.goutputstream-x' AS BLOB),0,0,1,0,NULL),
+          (4,1,4,18,8,CAST('/watch/b' AS BLOB),CAST('/watch/.ssh/a' AS BLOB),0,0,1,0,NULL),
+          (5,1,5,19,8,CAST('/watch/c' AS BLOB),NULL,0,0,1,0,NULL);
+    )sql");
+    const auto versions = fixture.sql("SELECT * FROM versions");
+    const auto blobs = fixture.sql("SELECT * FROM blobs");
+    const auto child = fork();
+    g_assert_cmpint(child, >=, 0);
+    if (child == 0) {
+        using his::testing::FaultPoint;
+        static_cast<void>(his::testing::open_with_fault({fixture.data, {}},
+                                                        FaultPoint::AFTER_MIGRATION_BACKFILL));
+        _exit(1);
+    }
+    int status = 0;
+    g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+    g_assert_true(WIFEXITED(status));
+    g_assert_cmpint(WEXITSTATUS(status), ==, 77);
+    g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"1"}});
+    g_assert_true(fixture.sql("SELECT name FROM sqlite_master WHERE name='renames'").empty());
+    fixture.open();
+    g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"2"}});
+    const Rows renames{{"15", "/watch/a", "/watch/b", "0"}, {"16", "/watch/d", "/other/d", "1"}};
+    g_assert_true(fixture.sql("SELECT at_us,from_path,to_path,is_dir FROM renames ORDER BY id") ==
+                  renames);
+    g_assert_true(fixture.sql("SELECT moved_to FROM files") == Rows{{std::nullopt}});
+    g_assert_true(fixture.sql("SELECT * FROM versions") == versions);
+    g_assert_true(fixture.sql("SELECT * FROM blobs") == blobs);
+    g_assert_true(fixture.sql("PRAGMA integrity_check") == Rows{{"ok"}});
 }
 
 void test_corrupt_reset() {
@@ -382,6 +459,121 @@ void test_deleted_and_gaps() {
     g_assert_true(load(*fixture.history, nested).deleted_at_us.has_value());
 }
 
+his::Timeline timeline(his::History &history, const his::TimelineQuery &query) {
+    auto result = await<his::Timeline>(
+        [&](auto done) { history.load_timeline_async(query, std::move(done)); });
+    g_assert_true(result.ok());
+    return std::move(result).value();
+}
+
+void test_timeline_paging() {
+    Fixture fixture;
+    fixture.open();
+    const auto path = fixture.path("document");
+    fixture.capture(path, "a");
+    fixture.capture(path, "b");
+    fixture.sql(R"sql(
+        UPDATE versions SET captured_at_us=100;
+        INSERT INTO events(session_id,seq,observed_at_us,kind,path,is_dir,raw_mask,merged_count,size_delta)
+          SELECT (SELECT max(id) FROM sessions),1,100,2,path,0,0,1,24 FROM files
+          UNION ALL SELECT (SELECT max(id) FROM sessions),2,100,4,path,0,0,1,NULL FROM files;
+        INSERT INTO checkpoints(created_at_us,root,label) SELECT 100,path,X'6d61726b' FROM files;
+        INSERT INTO gaps(kind,started_at_us,ended_at_us) VALUES(1,100,110),(1,99,NULL);
+    )sql");
+    his::TimelineQuery query;
+    query.path = path;
+    query.limit = 3;
+    query.since_us = 100;
+    using his::TimelineKind;
+    const auto first = timeline(*fixture.history, query);
+    g_assert_cmpuint(first.entries.size(), ==, 3);
+    g_assert_true(first.truncated);
+    g_assert_true(first.entries[0].kind == TimelineKind::VERSION);
+    g_assert_true(first.entries[1].kind == TimelineKind::VERSION);
+    const auto &version = first.entries[0].version;
+    g_assert_true(version && version->number == 2);
+    g_assert_true(first.entries[2].event_kind == core::EventKind::ATTRIB);
+    g_assert_false(first.entries[2].size_delta.has_value());
+    query.until_us = first.entries.back().at_us;
+    g_assert_true(timeline(*fixture.history, query).entries.empty());
+    query.until_id = first.entries.back().id;
+    const auto second = timeline(*fixture.history, query);
+    g_assert_cmpuint(second.entries.size(), ==, 3);
+    g_assert_false(second.truncated);
+    g_assert_true(second.entries[0].event_kind == core::EventKind::MODIFY);
+    g_assert_true(second.entries[0].size_delta == 24);
+    g_assert_true(second.entries[1].kind == TimelineKind::CHECKPOINT);
+    const auto &checkpoint = second.entries[1].checkpoint;
+    g_assert_true(checkpoint && checkpoint->label == "mark");
+    g_assert_true(second.entries[2].kind == TimelineKind::GAP);
+    g_assert_true(second.entries[2].gap_ended_at_us == 110);
+
+    for (auto limit : {0U, 5001U}) {
+        query.limit = limit;
+        const auto result = await<his::Timeline>(
+            [&](auto done) { fixture.history->load_timeline_async(query, std::move(done)); });
+        g_assert_false(result.ok());
+        g_assert_true(result.error().code == core::ErrorCode::FAILED);
+    }
+}
+
+void test_timeline_subtree_gaps() {
+    Fixture fixture;
+    fixture.open();
+    fixture.sql(R"sql(
+        INSERT INTO gaps(kind,started_at_us,root) VALUES
+            (1,10,NULL),(1,11,CAST('/' AS BLOB)),(1,12,CAST('/a' AS BLOB)),
+            (1,13,CAST('/a/b' AS BLOB)),(1,14,CAST('/a/b/x' AS BLOB)),
+            (1,15,CAST('/a/bc' AS BLOB));
+    )sql");
+    his::TimelineQuery query;
+    query.path = "/a/b";
+    g_assert_cmpuint(timeline(*fixture.history, query).entries.size(), ==, 4);
+    query.subtree = true;
+    const auto tree = timeline(*fixture.history, query);
+    g_assert_cmpuint(tree.entries.size(), ==, 5);
+    g_assert_cmpint(tree.entries.front().at_us, ==, 14);
+    g_assert_true(tree.entries.front().path == "/a/b/x");
+}
+
+void test_rename_depth_cycle_and_retention() {
+    Fixture fixture;
+    fixture.open();
+    const auto path = fixture.path("file");
+    fixture.capture(path, "a");
+    const auto now = g_get_real_time();
+    std::vector<core::EventPtr> renames;
+    for (unsigned i = 0; i < 33; ++i) {
+        auto rename =
+            event(core::EventKind::RENAME, fixture.path("n" + std::to_string(i + 1)), i, now + i);
+        rename.old_path = fixture.path("n" + std::to_string(i));
+        renames.push_back(core::make_event(std::move(rename)));
+    }
+    auto out = event(core::EventKind::MOVE, fixture.path("b"), 34, now + 34);
+    out.old_path = fixture.path("a");
+    auto back = event(core::EventKind::MOVE, out.old_path, 35, now + 35);
+    back.old_path = out.path;
+    renames.push_back(core::make_event(std::move(out)));
+    renames.push_back(core::make_event(std::move(back)));
+    fixture.history->record_events(renames);
+    const auto deep = load(*fixture.history, fixture.path("n33"));
+    g_assert_cmpuint(deep.previous_paths.size(), ==, 32);
+    g_assert_true(deep.previous_paths.back() == fixture.path("n1"));
+    const auto cycle = load(*fixture.history, fixture.path("a"));
+    g_assert_true(cycle.previous_paths == std::vector<std::string>{fixture.path("b")});
+
+    fixture.history.reset();
+    const auto versions = fixture.sql("SELECT * FROM versions");
+    fixture.sql(R"sql(
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+        INSERT INTO renames(at_us,from_path,to_path,is_dir) SELECT i,X'2f61',X'2f62',0 FROM n;
+    )sql");
+    fixture.open();
+    const Rows count_and_first{{"50000", "36"}};
+    g_assert_true(fixture.sql("SELECT count(*),min(at_us) FROM renames") == count_and_first);
+    g_assert_true(fixture.sql("SELECT * FROM versions") == versions);
+}
+
 void test_excluded_paths() {
     const std::string data = "/a/history";
     const auto trash = Glib::get_user_data_dir() + "/Trash";
@@ -593,11 +785,16 @@ int main(int argc, char **argv) {
     Glib::init();
     g_test_add_func("/his/open/schema-and-modes", test_open_migration_permissions);
     g_test_add_func("/his/open/v0-and-newer", test_existing_v0_and_newer);
+    g_test_add_func("/his/open/v1-migration-rollback", test_v1_migration_rollback);
     g_test_add_func("/his/open/corrupt-reset", test_corrupt_reset);
     g_test_add_func("/his/events/fields-reopen-retention", test_events_and_retention);
     g_test_add_func("/his/capture/dedup-and-content", test_capture_and_content);
     g_test_add_func("/his/capture/limits", test_version_limits);
     g_test_add_func("/his/query/deleted-and-gaps", test_deleted_and_gaps);
+    g_test_add_func("/his/query/timeline-paging", test_timeline_paging);
+    g_test_add_func("/his/query/timeline-subtree-gaps", test_timeline_subtree_gaps);
+    g_test_add_func("/his/query/rename-depth-cycle-retention",
+                    test_rename_depth_cycle_and_retention);
     g_test_add_func("/his/excluded/rules", test_excluded_paths);
     g_test_add_func("/his/events/synthetic-create", test_synthetic_create);
     g_test_add_data_func("/his/baseline/subdirectory-removed", nullptr, test_baseline_subdirectory);

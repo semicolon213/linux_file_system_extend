@@ -200,6 +200,8 @@ void test_auto() {
     fixture.wait_versions(4);
     fixture.expect_version(file, 4, Origin::AUTO, "atomic");
     g_assert_true(fixture.load(temporary).versions.empty());
+    g_assert_true(fixture.load(file).previous_paths.empty());
+    g_assert_true(fixture.query("SELECT id FROM renames").empty());
 
     const auto outside = fixture.environment.root() + "/saved";
     const auto imported = fixture.root + "/imported";
@@ -410,6 +412,204 @@ void test_restore_prunes_selected_version() {
     expect_error(old, ErrorCode::NOT_FOUND);
 }
 
+void test_rename_restore_and_timeline() {
+    Fixture fixture;
+    const auto notes = fixture.root + "/notes.md";
+    const auto doc = fixture.root + "/doc.md";
+    const auto unrelated = fixture.root + "/unrelated";
+    write_file(notes, "a");
+    write_file(unrelated, "elsewhere");
+    fixture.start();
+    fixture.wait_versions(2);
+    write_file(notes, "b");
+    fixture.wait_versions(3);
+    disk::rename(notes, doc);
+    write_file(doc, "c");
+    fixture.wait_versions(4);
+    fixture.expect_version(doc, 1, Origin::AUTO, "c");
+    const auto history = fixture.load(doc);
+    g_assert_true(history.previous_paths == std::vector<std::string>{notes});
+    g_assert_cmpuint(history.versions.size(), ==, 3);
+    g_assert_true(history.versions[0].path == doc);
+    g_assert_true(history.versions[1].path == notes);
+    g_assert_cmpuint(history.versions[1].number, ==, 2);
+    g_assert_cmpuint(history.versions[2].number, ==, 1);
+    auto deleted = await<std::vector<his::FileHistory>>(
+        [&](auto done) { fixture.history->list_deleted_async(fixture.root, done); });
+    g_assert_true(deleted.ok());
+    g_assert_true(deleted.value().empty());
+
+    his::TimelineQuery query;
+    query.path = doc;
+    auto page =
+        await<his::Timeline>([&](auto done) { fixture.history->load_timeline_async(query, done); });
+    g_assert_true(page.ok());
+    g_assert_true(std::any_of(page.value().entries.begin(), page.value().entries.end(),
+                              [&](const auto &entry) {
+                                  return entry.path == doc && entry.old_path == notes &&
+                                         entry.event_kind == EventKind::RENAME;
+                              }));
+    g_assert_true(std::any_of(
+        page.value().entries.begin(), page.value().entries.end(), [&](const auto &entry) {
+            return entry.path == notes && entry.event_kind == EventKind::CLOSE_WRITE;
+        }));
+    query.follow_renames = false;
+    auto direct =
+        await<his::Timeline>([&](auto done) { fixture.history->load_timeline_async(query, done); });
+    g_assert_true(direct.ok());
+    for (const auto &entry : direct.value().entries) {
+        g_assert_true(entry.path != notes);
+    }
+
+    const auto restore = [&](his::VersionId id) {
+        return await<fs::FileStamp>([&](auto done) {
+            fixture.history->restore_to_async(id, doc, fs::Confirmation::CONFIRMED, done);
+        });
+    };
+    expect_error(restore(fixture.load(unrelated).versions.front().id), ErrorCode::NOT_FOUND);
+    expect_file(doc, "c");
+    g_assert_true(restore(history.versions.back().id).ok());
+    expect_file(doc, "a");
+    fixture.expect_version(doc, 1, Origin::AUTO, "c");
+    const auto restored = fixture.load(doc);
+    g_assert_cmpuint(restored.versions.size(), >=, 3);
+    // PRE_RESTORE deduplicates an already captured current version, as in restore_async.
+    write_file(doc, "unrecorded");
+    g_assert_true(restore(history.versions.back().id).ok());
+    fixture.expect_version(doc, 2, Origin::PRE_RESTORE, "unrecorded");
+}
+
+void test_directory_rename_and_overwrite() {
+    Fixture fixture;
+    const auto from = fixture.root + "/d1";
+    const auto to = fixture.root + "/d2";
+    const auto source = fixture.root + "/a.txt";
+    const auto target = fixture.root + "/b.txt";
+    g_assert_true(disk::create_directory(from));
+    write_file(from + "/x.txt", "inside");
+    write_file(source, "a");
+    write_file(target, "b");
+    fixture.start();
+    fixture.wait_versions(3);
+    disk::rename(from, to);
+    fixture.wait_event(EventKind::RENAME, to);
+    const auto moved = fixture.load(to + "/x.txt");
+    g_assert_true(moved.previous_paths == std::vector<std::string>{from + "/x.txt"});
+    g_assert_cmpuint(moved.versions.size(), ==, 1);
+    g_assert_true(moved.versions[0].path == from + "/x.txt");
+    const his::testing::Rows moved_to{{to + "/x.txt"}};
+    g_assert_true(fixture.query("SELECT moved_to FROM files WHERE CAST(path AS TEXT) "
+                                "LIKE '%/d1/x.txt'") == moved_to);
+
+    disk::rename(source, target);
+    fixture.wait_versions(4);
+    const auto history = fixture.load(target);
+    g_assert_true(history.previous_paths == std::vector<std::string>{source});
+    g_assert_cmpuint(history.versions.size(), ==, 3);
+    g_assert_true(history.versions.front().path == target);
+    g_assert_cmpuint(history.versions.front().number, ==, 2);
+    unsigned first_versions = 0;
+    for (const auto &version : history.versions) {
+        if (version.number == 1) {
+            ++first_versions;
+        }
+    }
+    g_assert_cmpuint(first_versions, ==, 2);
+}
+
+void test_checkpoint_and_subtree() {
+    Fixture fixture;
+    const auto root = fixture.root + "/b";
+    g_assert_true(disk::create_directory(root));
+    g_assert_true(disk::create_directory(root + "c"));
+    const auto file = root + "/one";
+    const auto second = root + "/two";
+    const auto sibling = root + "c/other";
+    write_file(second, "second");
+    write_file(sibling, "outside");
+    his::Limits limits;
+    limits.capture_delay_ms = 5000;
+    fixture.start(limits);
+    fixture.wait_versions(2);
+    g_assert_cmpint(chmod(second.c_str(), 0600), ==, 0);
+    fixture.wait_event(EventKind::ATTRIB, second);
+    write_file(file, "first");
+    fixture.wait_event(EventKind::CLOSE_WRITE, file);
+    g_assert_cmpuint(fixture.added.size(), ==, 2);
+
+    const auto create = [&](const Glib::ustring &label) {
+        return await<his::Checkpoint>([&](auto done) {
+            fixture.history->create_checkpoint_async(fixture.root, label, done);
+        });
+    };
+    expect_error(create(""), ErrorCode::FAILED);
+    expect_error(create(std::string(201, 'x')), ErrorCode::FAILED);
+    expect_error(create(std::string(1, '\xff')), ErrorCode::FAILED);
+    const auto mark = create("릴리스 전");
+    g_assert_true(mark.ok());
+    g_assert_cmpuint(fixture.added.size(), ==, 3);
+    g_assert_true(fixture.added.back().origin == Origin::AUTO);
+    g_assert_cmpint(fixture.added.back().captured_at_us, <, mark.value().created_at_us);
+
+    const auto list = [&] {
+        return await<std::vector<his::Checkpoint>>(
+            [&](auto done) { fixture.history->list_checkpoints_async(fixture.root, done); });
+    };
+    const auto first = list();
+    g_assert_true(first.ok());
+    g_assert_cmpuint(first.value().size(), ==, 1);
+    g_assert_true(first.value()[0].label == "릴리스 전");
+    his::TimelineQuery query;
+    query.path = fixture.root;
+    query.subtree = true;
+    query.since_us = mark.value().created_at_us;
+    const auto page = [&] {
+        return await<his::Timeline>(
+            [&](auto done) { fixture.history->load_timeline_async(query, done); });
+    };
+    const auto marked = page();
+    g_assert_true(marked.ok());
+    g_assert_cmpuint(marked.value().entries.size(), ==, 1);
+    const auto &checkpoint = marked.value().entries.front().checkpoint;
+    g_assert_true(checkpoint && checkpoint->id == mark.value().id);
+
+    query.path = root;
+    query.since_us = fixture.added.front().captured_at_us;
+    const auto subtree = page();
+    g_assert_true(subtree.ok());
+    std::vector<std::string> versions;
+    for (const auto &entry : subtree.value().entries) {
+        g_assert_true(entry.path != sibling);
+        if (entry.version) {
+            versions.push_back(entry.path);
+        }
+    }
+    const std::vector<std::string> expected{file, second};
+    g_assert_true(versions == expected);
+    g_assert_true(std::any_of(
+        subtree.value().entries.begin(), subtree.value().entries.end(), [&](const auto &entry) {
+            return entry.path == file && entry.event_kind == EventKind::CLOSE_WRITE;
+        }));
+    g_assert_true(std::any_of(
+        subtree.value().entries.begin(), subtree.value().entries.end(), [&](const auto &entry) {
+            return entry.path == second && entry.event_kind == EventKind::ATTRIB;
+        }));
+
+    for (unsigned i = 0; i < 100; ++i) {
+        g_assert_true(create("next").ok());
+    }
+    const auto retained = list();
+    g_assert_true(retained.ok());
+    g_assert_cmpuint(retained.value().size(), ==, 100);
+    g_assert_cmpint(retained.value().back().id, >, mark.value().id);
+    const auto remove = [&](his::CheckpointId id) {
+        return await<void>([&](auto done) { fixture.history->delete_checkpoint_async(id, done); });
+    };
+    expect_error(remove(mark.value().id), ErrorCode::NOT_FOUND);
+    g_assert_true(remove(retained.value().front().id).ok());
+    g_assert_cmpuint(fixture.load(file).versions.size(), ==, 1);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -420,6 +620,10 @@ int main(int argc, char **argv) {
     g_test_add_func("/his/versions/baseline-pause", test_baseline_and_pause);
     g_test_add_func("/his/versions/restore-recover", test_restore_and_recover);
     g_test_add_func("/his/versions/restore-retention", test_restore_prunes_selected_version);
+    g_test_add_func("/his/versions/rename-restore-timeline", test_rename_restore_and_timeline);
+    g_test_add_func("/his/versions/directory-rename-overwrite",
+                    test_directory_rename_and_overwrite);
+    g_test_add_func("/his/versions/checkpoint-subtree", test_checkpoint_and_subtree);
     g_test_add_func("/his/versions/shutdown", test_shutdown);
     return g_test_run();
 }
