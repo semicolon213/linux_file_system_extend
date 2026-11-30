@@ -3217,26 +3217,27 @@ class MainWindow::Impl : public sigc::trackable {
             tab->history = std::move(*tab->pending_history);
             tab->pending_history.reset();
         }
-        const auto selection = tab->tree->get_selection();
         const auto adjustment = tab->tree->get_vadjustment();
         const double scroll_offset = adjustment->get_value();
-        std::string cursor_file;
-        Gtk::TreeViewColumn *cursor_column = nullptr;
-        std::vector<std::string> selected;
         if (background) {
-            Gtk::TreeModel::Path cursor_path;
-            tab->tree->get_cursor(cursor_path, cursor_column);
-            if (!cursor_path.empty()) {
-                cursor_file = (*tab->model->get_iter(cursor_path))[file_columns_.path];
-            }
-            for (const auto &path : selection->get_selected_rows()) {
-                const auto entry = tab->model->get_iter(path);
-                selected.push_back((*entry)[file_columns_.path]);
-            }
             tab->selection_changed.block();
+            std::unordered_set<std::string> present;
+            present.reserve(result.value().size());
+            for (const auto &entry : result.value()) {
+                present.insert(core::path_join(tab->history.current(), entry.name));
+            }
+            for (auto iter = tab->rows.begin(); iter != tab->rows.end();) {
+                if (present.count(iter->first) == 0U) {
+                    tab->model->erase(iter->second);
+                    iter = tab->rows.erase(iter);
+                } else {
+                    ++iter;
+                }
+            }
+        } else {
+            tab->rows.clear();
+            tab->model->clear();
         }
-        tab->rows.clear();
-        tab->model->clear();
         auto entries = std::move(result.value());
         const auto filename_key = [](const std::string &name) {
             const auto folded = Glib::ustring(display_path(name)).casefold();
@@ -3252,28 +3253,30 @@ class MainWindow::Impl : public sigc::trackable {
                       const int order = filename_key(left.name).compare(filename_key(right.name));
                       return order == 0 ? left.name < right.name : order < 0;
                   });
+        // Keep surviving rows so GTK retains selection, cursor, and accessible cells.
+        auto next = tab->model->children().begin();
+        const auto end = tab->model->children().end();
         for (const auto &entry : entries) {
-            append_entry(*tab, entry);
-        }
-        if (const auto cursor = tab->rows.find(cursor_file); cursor != tab->rows.end()) {
-            const auto path = tab->model->get_path(cursor->second);
-            if (cursor_column) {
-                tab->tree->set_cursor(path, *cursor_column);
+            const auto path = core::path_join(tab->history.current(), entry.name);
+            if (const auto existing = tab->rows.find(path); existing != tab->rows.end()) {
+                if (existing->second == next) {
+                    ++next;
+                } else {
+                    tab->model->move(existing->second, next);
+                }
+                populate_entry(*existing->second, entry);
             } else {
-                tab->tree->set_cursor(path);
-            }
-            selection->unselect_all();
-        }
-        for (const auto &path : selected) {
-            const auto entry = tab->rows.find(path);
-            if (entry != tab->rows.end()) {
-                selection->select(entry->second);
+                const auto iter = next == end ? tab->model->append() : tab->model->insert(next);
+                (*iter)[file_columns_.name] = display_path(entry.name);
+                (*iter)[file_columns_.path] = path;
+                (*iter)[file_columns_.delta] = "—";
+                tab->rows.emplace(path, iter);
+                populate_entry(*iter, entry);
             }
         }
         if (background) {
             tab->selection_changed.unblock();
-            if (current_tab() == tab &&
-                static_cast<std::size_t>(selection->count_selected_rows()) != selected.size()) {
+            if (current_tab() == tab) {
                 update_panel_target(*tab);
             }
         }
@@ -3308,17 +3311,9 @@ class MainWindow::Impl : public sigc::trackable {
         }
     }
 
-    void append_entry(Tab &tab, const core::Entry &entry) {
-        const auto iter = tab.model->append();
-        const auto &row = *iter;
-        row[file_columns_.name] = display_path(entry.name);
-        const auto path = core::path_join(tab.history.current(), entry.name);
-        row[file_columns_.path] = path;
-        tab.rows.emplace(path, iter);
+    void populate_entry(const Gtk::TreeModel::Row &row, const core::Entry &entry) {
         row[file_columns_.size] =
             entry.type == core::FileType::DIRECTORY ? "—" : format_bytes(entry.size);
-        row[file_columns_.delta] = "—";
-        row[file_columns_.event] = "";
         row[file_columns_.modified] = format_time(entry.mtime_ns / 1000, false);
         std::ostringstream mode;
         mode << std::oct << std::setw(4) << std::setfill('0') << (entry.mode & 07777U);
