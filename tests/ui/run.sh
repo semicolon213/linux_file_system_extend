@@ -15,6 +15,7 @@ run_suite() {
         "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
     dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1050x24' \
         python3 -B "$(dirname "$0")/$script.py" "$app" "$directory"
+    rm -rf -- "$directory"
 }
 
 case "${2:-}" in
