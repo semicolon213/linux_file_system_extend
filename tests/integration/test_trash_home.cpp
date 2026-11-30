@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include <giomm/init.h>
 #include <glib.h>
@@ -25,6 +26,7 @@ namespace {
 using namespace filescope;
 using core::ErrorCode;
 using fs::Confirmation;
+using fs::ConflictPolicy;
 using job::JobState;
 using test::wait_until;
 
@@ -245,6 +247,202 @@ void test_restore() {
     g_assert_true(exists(entry("no-info")));
 }
 
+void assert_contents(const std::string &path, const char *expected) {
+    const auto read = fs::read_text(path);
+    g_assert_true(read.ok());
+    g_assert_cmpstr(read.value().contents.c_str(), ==, expected);
+}
+
+void test_restore_to() {
+    make_trash();
+    const auto destination = root + "/restore-here";
+    create_dir(destination);
+    const auto original = root + "/a.txt";
+    write_file(original, "older");
+    g_assert_true(fs::trash(original).ok());
+    write_file(original, "restore these bytes");
+    g_assert_cmpint(g_chmod(original.c_str(), 0640), ==, 0);
+    g_assert_true(fs::trash(original).ok());
+    const auto items = list();
+    g_assert_true(items.ok());
+    g_assert_cmpuint(items.value().size(), ==, 2);
+    std::string id;
+    for (const auto &item : items.value()) {
+        if (item.id != "a.txt") {
+            id = item.id;
+        }
+    }
+    g_assert_false(id.empty());
+    write_file(entry("missing-info"), "fallback");
+
+    job::JobQueue queue;
+    const auto submit = [&](const std::vector<trash::RestoreRequest> &requests) {
+        return trash::restore_to(queue, requests, ConflictPolicy::FAIL, Confirmation::NONE);
+    };
+    for (const auto &[dir, error] : {std::pair{std::string("relative"), ErrorCode::INVALID_PATH},
+                                     std::pair{destination + "/absent", ErrorCode::NOT_FOUND},
+                                     std::pair{entry(id), ErrorCode::NOT_DIRECTORY}}) {
+        const auto invalid = submit({{id, destination}, {id, dir}});
+        g_assert_false(invalid.ok());
+        g_assert_true(invalid.error().code == error);
+    }
+    assert_item_error(run_job(queue, [&] { return submit({{id, "/usr"}}); }),
+                      ErrorCode::PROTECTED_PATH);
+    const auto protected_alias = destination + "/protected-link";
+    g_assert_cmpint(symlink("/usr", protected_alias.c_str()), ==, 0);
+    assert_item_error(run_job(queue, [&] { return submit({{id, protected_alias}}); }),
+                      ErrorCode::PROTECTED_PATH);
+
+    const auto partial = run_job(queue, [&] {
+        return submit(
+            {{id, destination}, {"missing-info", std::nullopt}, {"missing-info", destination}});
+    });
+    g_assert_true(partial.state == JobState::FAILED);
+    g_assert_true(partial.error.value_or(core::Error{}).code == ErrorCode::PARTIAL);
+    g_assert_cmpuint(partial.items.size(), ==, 3);
+    g_assert_false(partial.items[0].error.has_value());
+    g_assert_true(partial.items[1].error.value_or(core::Error{}).code == ErrorCode::NOT_FOUND);
+    g_assert_false(partial.items[2].error.has_value());
+    g_assert_false(exists(original));
+    const auto restored = destination + "/a.txt";
+    assert_contents(restored, "restore these bytes");
+    assert_contents(destination + "/missing-info", "fallback");
+    struct stat status {};
+    g_assert_cmpint(lstat(restored.c_str(), &status), ==, 0);
+    g_assert_cmpuint(status.st_mode & 0777, ==, 0640);
+    g_assert_false(exists(entry(id)));
+    g_assert_false(exists(info(id)));
+    g_assert_false(exists(entry("missing-info")));
+    assert_contents(entry("a.txt"), "older");
+}
+
+void test_restore_conflicts() {
+    make_trash();
+    const auto path = root + "/conflict.txt";
+    write_file(path, "trashed contents");
+    g_assert_true(fs::trash(path).ok());
+    write_file(path, "existing contents");
+
+    const std::vector<trash::RestoreRequest> requests{{"conflict.txt", std::nullopt}};
+    const auto conflicts = trash::find_conflicts(requests);
+    g_assert_true(conflicts.ok());
+    g_assert_true(conflicts.value() == std::vector<std::string>{"conflict.txt"});
+    const auto alternate = trash::find_conflicts({{"conflict.txt", root + "/data"}});
+    g_assert_true(alternate.ok());
+    g_assert_true(alternate.value().empty());
+    const auto invalid = trash::find_conflicts({{"../invalid", std::nullopt}});
+    g_assert_false(invalid.ok());
+    g_assert_true(invalid.error().code == ErrorCode::INVALID_PATH);
+    write_file(entry("no-metadata"), "metadata unavailable");
+    write_file(root + "/no-metadata", "same name");
+    const auto missing = trash::find_conflicts({{"no-metadata", std::nullopt}});
+    g_assert_false(missing.ok());
+    g_assert_true(missing.error().code == ErrorCode::NOT_FOUND);
+    const auto fallback = trash::find_conflicts({{"no-metadata", root}});
+    g_assert_true(fallback.ok());
+    g_assert_true(fallback.value() == std::vector<std::string>{"no-metadata"});
+
+    job::JobQueue queue;
+    const auto restore = [&](ConflictPolicy policy,
+                             Confirmation confirmation = Confirmation::NONE) {
+        return run_job(queue,
+                       [&] { return trash::restore_to(queue, requests, policy, confirmation); });
+    };
+    assert_item_error(restore(ConflictPolicy::FAIL), ErrorCode::EXISTS);
+    const auto skipped = restore(ConflictPolicy::SKIP);
+    g_assert_true(skipped.state == JobState::DONE);
+    g_assert_cmpuint(skipped.items.size(), ==, 1);
+    g_assert_true(skipped.items.front().skipped);
+    g_assert_false(skipped.items.front().error.has_value());
+    const auto unconfirmed =
+        trash::restore_to(queue, requests, ConflictPolicy::OVERWRITE, Confirmation::NONE);
+    g_assert_false(unconfirmed.ok());
+    g_assert_true(unconfirmed.error().code == ErrorCode::NOT_CONFIRMED);
+    assert_contents(path, "existing contents");
+    assert_contents(entry("conflict.txt"), "trashed contents");
+    g_assert_true(exists(info("conflict.txt")));
+
+    const auto kept = restore(ConflictPolicy::KEEP_BOTH);
+    g_assert_true(kept.state == JobState::DONE);
+    g_assert_cmpuint(kept.items.size(), ==, 1);
+    const auto renamed = root + "/conflict (1).txt";
+    g_assert_true(kept.items.front().path == renamed);
+    assert_contents(renamed, "trashed contents");
+    assert_contents(path, "existing contents");
+    g_assert_false(exists(info("conflict.txt")));
+
+    g_assert_true(fs::trash(path).ok());
+    write_file(path, "displaced contents");
+    g_assert_true(restore(ConflictPolicy::OVERWRITE, Confirmation::CONFIRMED).state ==
+                  JobState::DONE);
+    assert_contents(path, "existing contents");
+    g_assert_false(exists(entry("conflict.txt")));
+    g_assert_false(exists(info("conflict.txt")));
+    const auto listed = list();
+    g_assert_true(listed.ok());
+    g_assert_cmpuint(listed.value().size(), ==, 2);
+    for (const auto &item : listed.value()) {
+        if (item.id != "no-metadata") {
+            g_assert_true(item.original_path == path);
+            assert_contents(entry(item.id), "displaced contents");
+            g_assert_true(exists(info(item.id)));
+        }
+    }
+
+    g_assert_true(fs::trash(path).ok());
+    create_dir(path);
+    assert_item_error(restore(ConflictPolicy::OVERWRITE, Confirmation::CONFIRMED),
+                      ErrorCode::IS_DIRECTORY);
+    g_assert_true(g_file_test(path.c_str(), G_FILE_TEST_IS_DIR));
+    assert_contents(entry("conflict.txt"), "existing contents");
+    g_assert_true(exists(info("conflict.txt")));
+
+    const auto directory = root + "/directory";
+    create_dir(directory);
+    write_file(directory + "/child", "in directory");
+    g_assert_true(fs::trash(directory).ok());
+    write_file(directory, "file with same name");
+    assert_item_error(run_job(queue,
+                              [&] {
+                                  return trash::restore_to(queue, {{"directory", std::nullopt}},
+                                                           ConflictPolicy::OVERWRITE,
+                                                           Confirmation::CONFIRMED);
+                              }),
+                      ErrorCode::NOT_DIRECTORY);
+    assert_contents(directory, "file with same name");
+    assert_contents(entry("directory") + "/child", "in directory");
+    g_assert_true(exists(info("directory")));
+}
+
+void test_filter() {
+    const std::vector<trash::Item> items{
+        {"a", "/tmp/report.pdf", 10},
+        {"b", "/tmp/old-report.txt", 20},
+        {"c", "/tmp/REPORTS/photo", 15},
+        {"d", "/tmp/report/" + std::string(1, static_cast<char>(0xff)), std::nullopt},
+        {"e", "/tmp/memo.txt", 15},
+        {"f", "", std::nullopt}};
+    const auto ids = [&](const trash::ItemFilter &filter) {
+        std::vector<std::string> selected;
+        for (const auto &item : trash::filter_items(items, filter)) {
+            selected.push_back(item.id);
+        }
+        return selected;
+    };
+    const std::vector<std::string> all{"a", "b", "c", "d", "e", "f"};
+    const std::vector<std::string> with_extension{"a", "b", "e"};
+    const std::vector<std::string> matches{"a", "b", "c", "d"};
+    const std::vector<std::string> ranged{"a", "c"};
+    const std::vector<std::string> after{"b", "c", "e"};
+    const std::vector<std::string> before{"a", "c", "e"};
+    g_assert_true(ids({}) == all);
+    g_assert_true(ids({".", {}, {}}) == with_extension);
+    g_assert_true(ids({"REPORT", {}, {}}) == matches);
+    g_assert_true(ids({"REPORT", 10, 20}) == ranged);
+    g_assert_true(ids({"", 15, {}}) == after);
+    g_assert_true(ids({"", {}, 20}) == before);
+}
+
 void test_delete() {
     make_trash();
     for (const auto *id : {"choose", "remain"}) {
@@ -376,6 +574,9 @@ int main(int argc, char **argv) {
     Gio::init();
     g_test_add_func("/trash/home/list", test_list);
     g_test_add_func("/trash/home/restore", test_restore);
+    g_test_add_func("/trash/home/restore-to", test_restore_to);
+    g_test_add_func("/trash/home/restore-conflicts", test_restore_conflicts);
+    g_test_add_func("/trash/home/filter", test_filter);
     g_test_add_func("/trash/home/delete", test_delete);
     g_test_add_func("/trash/home/cancel-empty", test_cancel_empty);
     return g_test_run();
