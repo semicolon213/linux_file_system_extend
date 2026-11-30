@@ -653,7 +653,7 @@ class MainWindow : public Gtk::ApplicationWindow {
 - 실시간 검색(SRC-002): 검색 칸 글자가 바뀌면 300ms 동안 입력이 없을 때 `Searcher::start`를 다시 부른다(진행 중 검색은 start가 취소한다). 빈 칸이면 검색을 취소하고 결과를 비운다. 정규식이 틀리면 start의 Error를 칸 옆에 보이고 이전 결과는 지운다.
 - 검색 조건(SRC-005~009, 012): 이름 방식(부분 일치·glob·정규식), 크기 범위, 수정 날짜 범위, 내용 문자열을 한 Query에 담는다. 조건은 모두 AND다. 내용 검색에서 건너뛴 파일 수(Summary::content_skipped)를 완료 줄에 보인다.
 - 휴지통(TRASH-004/007/008/011): 목록 열에 삭제 시각을 두고 그 열로 정렬한다(TRASH-007). 목록 위 거르기 칸은 `trash::filter_items`로 이름·원래 경로와 삭제 날짜 범위를 거른다(TRASH-008, 메모리에서만). "다른 위치로 복원"은 `Gtk::FileChooserDialog`(폴더 선택) 뒤 `restore_to`(TRASH-004). 복원 대상에 같은 이름이 있으면 R1 붙여넣기 충돌 대화상자를 다시 써서 건너뛰기·둘 다 유지·덮어쓰기를 고른다(TRASH-011). 덮어쓰기는 R2-F05와 같은 2단계 확인 뒤 CONFIRMED이고, 덮어쓴 기존 항목은 휴지통으로 간다고 확인 문구에 적는다.
-- 타임라인(HIS-002/003/015): 파일을 고르면 변경 내용 패널의 "전체 이력"이 `load_timeline_async`(subtree=false, follow_renames=true) 결과를 시간순으로 보인다. 이름이 바뀐 이전 경로의 항목은 이전 이름을 함께 표시한다. 폴더를 고르면 subtree=true로 그 폴더 아래 이벤트·버전을 보인다(HIS-003). 더 보기는 until_us를 마지막 항목 시각으로 다시 부른다.
+- 타임라인(HIS-002/003/015): 파일을 고르면 변경 내용 패널의 "전체 이력"이 `load_timeline_async`(subtree=false, follow_renames=true) 결과를 시간순으로 보인다. 이름이 바뀐 이전 경로의 항목은 이전 이름을 함께 표시한다. 폴더를 고르면 subtree=true로 그 폴더 아래 이벤트·버전을 보인다(HIS-003). 더 보기는 until_us와 until_id를 마지막 항목의 시각·TimelineId로 다시 부른다(같은 시각 항목이 페이지 경계에 걸쳐도 빠지지 않음, 2026-11-30).
 - 이전 이름의 버전 되돌리기(HIS-015): `restore_to_async(id, 현재 경로, CONFIRMED)`. 확인 상자는 R2 HIS-011과 같다.
 - 체크포인트(HIS-006): 감시 루트 안에서 "체크포인트 만들기"(이름 입력, 1~200바이트 UTF-8) → `create_checkpoint_async`. 목록에서 체크포인트를 고르면 `load_timeline_async(root, subtree=true, since_us=created_at_us)`로 그 뒤 바뀐 파일을 보이고, 파일을 고르면 체크포인트 시각 이전 최신 버전과 현재 최신 버전을 비교한다.
 - 바이너리 비교(HIS-010): BINARY 두 버전은 `diff::compare_binary` 결과(크기 증감, 바뀐 바이트 수, 바뀐 구간 수, 첫 차이 오프셋)를 보이고, 고른 구간 앞뒤를 `pre::format_hex`로 이전·이후 두 상자를 위아래로 보인다(패널 폭 때문에 줄당 8바이트, 루트 DESIGN.md R3 이력 절)(구간 시작 기준 앞 16바이트부터 최대 256바이트).
@@ -815,6 +815,7 @@ struct TimelineQuery {
     bool follow_renames = true;           // HIS-015: 이름 변경 사슬을 따라 이전 경로 항목도 포함 (subtree=false일 때만)
     std::optional<std::int64_t> since_us; // 포함
     std::optional<std::int64_t> until_us; // 제외 (더 보기 페이지)
+    std::optional<TimelineId> until_id;   // (시각, 종류, row_id) 순서의 제외 경계. TimelineId { TimelineKind kind; std::int64_t row_id; }, TimelineKind : std::uint8_t. GAP 범위: 전역, 같은·상위 루트, subtree면 하위 루트 포함
     std::uint32_t limit = 500;            // 최대 5000
 };
 
