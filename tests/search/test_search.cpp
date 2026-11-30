@@ -12,6 +12,7 @@
 namespace {
 
 using filescope::core::ErrorCode;
+using filescope::search::NameMode;
 using filescope::search::Query;
 using filescope::search::Searcher;
 
@@ -70,6 +71,40 @@ void test_empty_and_zero_cap() {
     g_assert_true(filescope::test::wait_until([&] { return done; }, 2000));
 }
 
+void test_invalid_conditions() {
+    const filescope::test::TestEnvironment environment;
+    Searcher searcher;
+    bool done = false;
+    searcher.signal_done().connect([&](auto, const auto &) { done = true; });
+    const auto check = [&](Query query) {
+        query.root = environment.root();
+        const auto result = searcher.start(query);
+        g_assert_false(result.ok());
+        g_assert_true(result.error().code == ErrorCode::FAILED);
+        g_assert_false(result.error().message.empty());
+    };
+
+    Query query;
+    query.name_mode = NameMode::GLOB;
+    check(query);
+    query.name_mode = NameMode::REGEX;
+    check(query);
+    query.text = "[";
+    check(query);
+
+    query = Query{};
+    query.min_size = 10;
+    query.max_size = 9;
+    check(query);
+    query = Query{};
+    query.modified_after_ns = 100;
+    query.modified_before_ns = 100;
+    check(query);
+    query.modified_before_ns = 99;
+    check(query);
+    g_assert_false(filescope::test::wait_until([&] { return done; }, 100));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -77,5 +112,6 @@ int main(int argc, char **argv) {
     Gio::init();
     g_test_add_func("/search/validation", test_validation);
     g_test_add_func("/search/empty-and-zero-cap", test_empty_and_zero_cap);
+    g_test_add_func("/search/invalid-conditions", test_invalid_conditions);
     return g_test_run();
 }

@@ -1,9 +1,12 @@
 #include "search/search.hpp"
+#include "search/search_testing.hpp"
 
+#include <array>
 #include <chrono>
 #include <fcntl.h>
 #include <map>
 #include <set>
+#include <string_view>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -18,6 +21,7 @@ namespace {
 
 using filescope::core::ErrorCode;
 using filescope::search::Hit;
+using filescope::search::NameMode;
 using filescope::search::Query;
 using filescope::search::Searcher;
 using filescope::search::SearchId;
@@ -34,6 +38,10 @@ void create_file(const std::string &path) {
 
 void create_directory(const std::string &path) {
     g_assert_cmpint(g_mkdir(path.c_str(), 0700), ==, 0);
+}
+
+void write_file(const std::string &path, std::string_view text) {
+    g_assert_true(g_file_set_contents(path.c_str(), text.data(), text.size(), nullptr));
 }
 
 struct Collected {
@@ -199,6 +207,144 @@ void test_truncation() {
     g_assert_true(result.summary.truncated);
 }
 
+void test_name_modes() {
+    const TestEnvironment environment;
+    const auto root = environment.root() + "/names";
+    create_directory(root);
+    for (const auto *name : {"Notes.md", "notes.txt", "other.md", "a[1].md", "aa", "data"}) {
+        create_file(root + "/" + name);
+    }
+    create_file(root + "/" + std::string(30, 'a') + "b");
+
+    Query query;
+    query.root = root;
+    query.name_mode = NameMode::GLOB;
+    query.text = "*.MD";
+    auto found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 3);
+    for (const auto *name : {"Notes.md", "other.md", "a[1].md"}) {
+        g_assert_cmpuint(found.entries.count(root + "/" + name), ==, 1);
+    }
+    query.text = "note?.txt";
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/notes.txt"), ==, 1);
+    query.text = "a[1].md";
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/a[1].md"), ==, 1);
+
+    query.name_mode = NameMode::REGEX;
+    query.text = R"(^n.*s\.(md|txt)$)";
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 2);
+    g_assert_cmpuint(found.entries.count(root + "/Notes.md"), ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/notes.txt"), ==, 1);
+    query.text = "(a+)+$";
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 2);
+    g_assert_cmpuint(found.entries.count(root + "/aa"), ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/data"), ==, 1);
+}
+
+void test_metadata_ranges() {
+    const TestEnvironment environment;
+    const auto &root = environment.root();
+    for (const auto size : {0, 10, 1000, 1024 * 1024}) {
+        write_file(root + "/" + std::to_string(size), std::string(size, ' '));
+    }
+    create_directory(root + "/directory");
+    g_assert_cmpint(symlink("10", (root + "/link").c_str()), ==, 0);
+
+    Query query;
+    query.root = root;
+    query.min_size = 10;
+    query.max_size = 1000;
+    auto found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 2);
+    g_assert_cmpuint(found.entries.count(root + "/10"), ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/1000"), ==, 1);
+    query.min_size.reset();
+    query.max_size.reset();
+    query.text = "date-";
+    const auto set_time = [&](const std::string &path, long nanos) {
+        const std::array<timespec, 2> times{{{0, UTIME_OMIT}, {10, nanos}}};
+        g_assert_cmpint(utimensat(AT_FDCWD, path.c_str(), times.data(), 0), ==, 0);
+    };
+    for (const auto nanos : {9, 10, 19, 20}) {
+        const auto path = root + "/date-" + std::to_string(nanos);
+        create_file(path);
+        set_time(path, nanos);
+    }
+    create_directory(root + "/date-directory");
+    set_time(root + "/date-directory", 17);
+    query.modified_after_ns = 10'000'000'010;
+    query.modified_before_ns = 10'000'000'020;
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 3);
+    g_assert_cmpuint(found.entries.count(root + "/date-10"), ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/date-19"), ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/date-directory"), ==, 1);
+}
+
+void test_content() {
+    const TestEnvironment environment;
+    const auto &root = environment.root();
+    write_file(root + "/match", "say hello world");
+    write_file(root + "/other", "goodbye");
+    write_file(root + "/nul", std::string_view("hello\0", 6));
+    write_file(root + "/invalid", "hello\xff");
+    constexpr std::size_t limit = std::size_t{4} * 1024 * 1024;
+    write_file(root + "/too-big", "hello" + std::string(limit - 4, ' '));
+    g_assert_cmpint(mkfifo((root + "/fifo").c_str(), 0600), ==, 0);
+    g_assert_cmpint(symlink("match", (root + "/link").c_str()), ==, 0);
+
+    Query query;
+    query.root = root;
+    query.content = "Hello";
+    auto found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/match"), ==, 1);
+    g_assert_cmpuint(found.summary.content_skipped, ==, 3);
+
+    query.content_max_file_bytes = 2 * limit;
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/match"), ==, 1);
+    g_assert_cmpuint(found.summary.content_skipped, ==, 3);
+
+    query.content_max_file_bytes = 15;
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 1);
+    query.content_max_file_bytes = 14;
+    found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 0);
+    g_assert_cmpuint(found.summary.content_skipped, ==, 4);
+}
+
+void test_combined_conditions() {
+    const TestEnvironment environment;
+    const auto &root = environment.root();
+    write_file(root + "/keep.md", "abc X");
+    write_file(root + "/short.md", "x");
+    write_file(root + "/other.txt", "abc x");
+    write_file(root + "/mismatch.md", "other");
+    write_file(root + "/.hidden.md", "abc x");
+
+    Query query;
+    query.root = root;
+    query.name_mode = NameMode::GLOB;
+    query.text = "*.md";
+    query.min_size = 5;
+    query.content = "x";
+    const auto before = filescope::search::testing::content_files_read();
+    const auto found = collect(query);
+    g_assert_cmpuint(found.summary.hits, ==, 1);
+    g_assert_cmpuint(found.entries.count(root + "/keep.md"), ==, 1);
+    g_assert_cmpuint(found.summary.content_skipped, ==, 0);
+    g_assert_cmpuint(filescope::search::testing::content_files_read() - before, ==, 2);
+}
+
 void test_delivery_and_lifetime() {
     const TestEnvironment environment;
     const auto &root = environment.root();
@@ -313,6 +459,10 @@ int main(int argc, char **argv) {
     g_test_add_func("/search/walk/filters-and-links", test_filters_and_links);
     g_test_add_func("/search/walk/denied", test_denied);
     g_test_add_func("/search/walk/truncation", test_truncation);
+    g_test_add_func("/search/walk/name-modes", test_name_modes);
+    g_test_add_func("/search/walk/metadata-ranges", test_metadata_ranges);
+    g_test_add_func("/search/walk/content", test_content);
+    g_test_add_func("/search/walk/combined-conditions", test_combined_conditions);
     g_test_add_func("/search/walk/delivery-and-lifetime", test_delivery_and_lifetime);
     return g_test_run();
 }
