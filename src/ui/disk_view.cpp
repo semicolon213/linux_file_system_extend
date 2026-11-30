@@ -477,6 +477,7 @@ class DiskView::Impl : public sigc::trackable {
     }
 
     void close() {
+        details_button_->set_active(false);
         cancel_tooltip();
         if (id_ != 0) {
             analyzer_.cancel(std::exchange(id_, 0));
@@ -739,7 +740,7 @@ class DiskView::Impl : public sigc::trackable {
         details_scroll.set_min_content_width(360);
         details_scroll.set_min_content_height(140);
         popover->add(details_scroll);
-        popover->show_all();
+        details_scroll.show_all();
         details->set_popover(*popover);
         notes->pack_end(*details, false, false);
         details_button_ = details;
