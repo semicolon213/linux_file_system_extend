@@ -2,17 +2,17 @@
 
 이 문서는 내부 기술 설계다. 루트 `DESIGN.md`는 시각 디자인(Impeccable, 사용자 소유)으로 별개 문서다.
 
-- 상태: R1 계약 제안(ARCH-001, 2026-11-24), C++17 + gtkmm-3.0 판(ADR-0007, ADR-0008, 2026-11-24). R2 계약 제안(2026-11-25, ADR-0009): 인터페이스 §3·§4·§7의 "R2 추가", §8~§11, 이벤트 §10, 스레드·상태·메모리의 R2 항목, 데이터 모델 R2, DB 스키마. R1 계약은 바꾸지 않고 더하기만 한다. 계층·모듈 배치·빌드 타깃은 docs/ARCHITECTURE.md, 결정 근거는 docs/adr/.
+- 상태: R1 계약 제안(ARCH-001, 2026-11-24), C++17 + gtkmm-3.0 판(ADR-0007, ADR-0008, 2026-11-24). R2 계약 제안(2026-11-25, ADR-0009): 인터페이스 §3·§4·§7의 "R2 추가", §8~§11, 이벤트 §10, 스레드·상태·메모리의 R2 항목, 데이터 모델 R2, DB 스키마. R3 계약(2026-11-30, ADR-0010): 인터페이스 §7~§11의 "R3 추가", §12 disk·§13 pre·§14 dev, 이벤트 §10의 R3 항목, 스레드·메모리·데이터 모델의 R3 항목, DB §9 스키마 v2. R1·R2 계약은 바꾸지 않고 더하기만 한다. 계층·모듈 배치·빌드 타깃은 docs/ARCHITECTURE.md, 결정 근거는 docs/adr/.
 - 참조 표기: `DESIGN 인터페이스 §4`는 이 문서 "인터페이스" 부분의 §4를 뜻한다. 부분은 인터페이스, 이벤트, 스레드, 상태, 메모리, 데이터 모델, DB 스키마 순서다.
 - 시그니처·수치를 바꾸려면 Coordinator 승인과 이 문서 갱신이 먼저다.
 
-## 인터페이스 (R1 공개 API, R2 추가)
+## 인터페이스 (R1 공개 API, R2·R3 추가)
 
 시그니처를 바꾸려면 Coordinator 승인과 이 부분 갱신이 먼저다. 아래 선언은 헤더에 들어갈 공개 부분이며, private 멤버와 구현 세부(pimpl 여부 등)는 구현 작업이 정한다.
 
 ### 인터페이스 §0 공통 규칙
 
-- 언어: C++17. 이름 공간 `filescope::<모듈>`(core, job, fs, mon, nav, dash, ui, R2: his, diff, search, trash). 검색 모듈(기능 ID SRC)의 디렉터리와 이름 공간은 `src/src/`와 겹치지 않게 `search`로 한다. 공개 헤더 `src/<m>/<m>.hpp`(core는 여러 개), 내부 헤더 `*_internal.hpp`, 테스트 전용 헤더 `*_testing.hpp`(ADR-0008).
+- 언어: C++17. 이름 공간 `filescope::<모듈>`(core, job, fs, mon, nav, dash, ui, R2: his, diff, search, trash, R3: disk, pre, dev). 검색 모듈(기능 ID SRC)의 디렉터리와 이름 공간은 `src/src/`와 겹치지 않게 `search`로 한다. 공개 헤더 `src/<m>/<m>.hpp`(core는 여러 개), 내부 헤더 `*_internal.hpp`, 테스트 전용 헤더 `*_testing.hpp`(ADR-0008).
 - 이름: 타입 `CamelCase`, 함수·변수 `snake_case`, `enum class` 값은 문서 용어와 같은 대문자(`ErrorCode::NOT_FOUND`, `JobState::QUEUED`, `EventKind::CREATE`). 이 덕분에 문서의 `PARTIAL`, `NOT_CONFIRMED`, `ACTIVE` 같은 표기가 코드 이름과 같다.
 - 오류: 실패할 수 있는 함수는 `core::Result<T>`(성공 값 없음은 `core::Result<void>`)를 돌려준다. 실패는 `core::Error{code, message}` 하나로 표현하고 다른 오류 타입은 밖으로 내보내지 않는다(ADR-0002 원칙, ADR-0008 표현). 공개 함수와 신호 슬롯 밖으로 예외를 내보내지 않는다. glibmm/giomm의 `Glib::Error`는 그 호출을 감싼 함수에서 잡아 `core::error_from_glib()`로 바꾼다. 실패할 수 없는 함수는 `noexcept`를 붙일 수 있다(메모리 부족은 예외 아님, 아래 메모리 §1).
 - 경로: `std::string`은 Linux 원본 바이트 경로(UTF-8 보장 없음, 내부 NUL 불허)다. 공개 API의 경로 인자는 절대 경로여야 한다(`core::validate_absolute`). 이름 인자(`name`)는 경로 구분자 없는 한 요소다. 화면 표시 문자열(`Glib::ustring`)은 ui가 `Glib::filename_display_name()`으로 만든다. 공개 API는 경로를 `Glib::ustring`으로 받거나 돌려주지 않는다. "없음"은 `std::optional`로 표현한다. 단 빈 문자열이 유효한 값이 될 수 없는 경로 필드(Event의 path·old_path, Progress::current_path)는 빈 문자열이 "없음"이다.
@@ -646,6 +646,22 @@ class MainWindow : public Gtk::ApplicationWindow {
 - 검색 화면(SRC-001/003/004): 현재 폴더를 root로 `Searcher::start`, 결과는 묶음마다 목록에 더하고 접근 불가 경로 수와 진행·완료·취소를 표시한다. 휴지통 화면(TRASH-002/003/005/006): 사이드바 "휴지통"이 `trash::list_async` 결과를 보이고 복원·선택 삭제·비우기를 제출한다. 선택 삭제와 비우기는 영구 삭제 확인(ENGINEERING 보안 §4) 뒤 CONFIRMED.
 - 텍스트 미리보기·편집(PRE-001/003): R1 FS-005 편집기를 그대로 쓰고 다음만 더한다. `fs::read_text` 결과가 UTF-8이 아니거나 NUL이 있으면 편집기를 열지 않고 "텍스트로 열 수 없음"을 표시한다(GTK에 잘못된 UTF-8을 넘기지 않는다). 미리보기는 같은 창의 읽기 전용 모드다. 저장 CONFLICT면 "다시 읽기 / 덮어쓰기 / 취소"를 묻고, 덮어쓰기는 확인 뒤 `write_text(expected=nullopt, CONFIRMED)`. 읽기·저장은 지금처럼 job 큐로 한다.
 
+#### R3 추가 (검색 조건, 휴지통, 타임라인, 디스크, 미리보기, 개발 도구 화면)
+
+공개 선언은 그대로다. 아래는 ui 안의 동작 계약이다. R3 화면 시안은 아직 없다. 루트 DESIGN.md에 R3 화면이 추가되고 사용자가 승인하기 전에는 R3-T09~T11을 시작하지 않는다(TASKS R3 공통). 시안이 생기면 이 절의 동작과 시안이 다를 때 Coordinator에 보고한다.
+- 소유: MainWindow가 R2 객체에 더해 `disk::Analyzer`를 만들고 소유한다. dev 호출은 객체 없이 함수와 `Gio::Cancellable`(화면마다 하나)로 한다.
+- 실시간 검색(SRC-002): 검색 칸 글자가 바뀌면 300ms 동안 입력이 없을 때 `Searcher::start`를 다시 부른다(진행 중 검색은 start가 취소한다). 빈 칸이면 검색을 취소하고 결과를 비운다. 정규식이 틀리면 start의 Error를 칸 옆에 보이고 이전 결과는 지운다.
+- 검색 조건(SRC-005~009, 012): 이름 방식(부분 일치·glob·정규식), 크기 범위, 수정 날짜 범위, 내용 문자열을 한 Query에 담는다. 조건은 모두 AND다. 내용 검색에서 건너뛴 파일 수(Summary::content_skipped)를 완료 줄에 보인다.
+- 휴지통(TRASH-004/007/008/011): 목록 열에 삭제 시각을 두고 그 열로 정렬한다(TRASH-007). 목록 위 거르기 칸은 `trash::filter_items`로 이름·원래 경로와 삭제 날짜 범위를 거른다(TRASH-008, 메모리에서만). "다른 위치로 복원"은 `Gtk::FileChooserDialog`(폴더 선택) 뒤 `restore_to`(TRASH-004). 복원 대상에 같은 이름이 있으면 R1 붙여넣기 충돌 대화상자를 다시 써서 건너뛰기·둘 다 유지·덮어쓰기를 고른다(TRASH-011). 덮어쓰기는 R2-F05와 같은 2단계 확인 뒤 CONFIRMED이고, 덮어쓴 기존 항목은 휴지통으로 간다고 확인 문구에 적는다.
+- 타임라인(HIS-002/003/015): 파일을 고르면 변경 내용 패널의 "전체 이력"이 `load_timeline_async`(subtree=false, follow_renames=true) 결과를 시간순으로 보인다. 이름이 바뀐 이전 경로의 항목은 이전 이름을 함께 표시한다. 폴더를 고르면 subtree=true로 그 폴더 아래 이벤트·버전을 보인다(HIS-003). 더 보기는 until_us를 마지막 항목 시각으로 다시 부른다.
+- 이전 이름의 버전 되돌리기(HIS-015): `restore_to_async(id, 현재 경로, CONFIRMED)`. 확인 상자는 R2 HIS-011과 같다.
+- 체크포인트(HIS-006): 감시 루트 안에서 "체크포인트 만들기"(이름 입력, 1~200바이트 UTF-8) → `create_checkpoint_async`. 목록에서 체크포인트를 고르면 `load_timeline_async(root, subtree=true, since_us=created_at_us)`로 그 뒤 바뀐 파일을 보이고, 파일을 고르면 체크포인트 시각 이전 최신 버전과 현재 최신 버전을 비교한다.
+- 바이너리 비교(HIS-010): BINARY 두 버전은 `diff::compare_binary` 결과(크기 증감, 바뀐 바이트 수, 바뀐 구간 수, 첫 차이 오프셋)를 보이고, 고른 구간 앞뒤를 `pre::format_hex`로 양쪽에 나란히 보인다(구간 시작 기준 앞 16바이트부터 최대 256바이트).
+- 디스크(DISK-001/003/004/006/007/008/010/011/014): 사이드바 또는 메뉴의 "디스크 사용량"이 현재 폴더의 `disk::usage`(DISK-001, 동기 호출이지만 statvfs 한 번이라 메인에서 불러도 된다)와 "분석" 버튼을 보인다. 분석은 `Analyzer::start(현재 폴더)`이고 진행(파일 수, 바이트, 현재 폴더)과 취소를 보인다. 결과는 탭으로 나눈다: 디렉터리 용량 표(DISK-003), treemap(DISK-004, `disk::layout_treemap` 결과를 `Gtk::DrawingArea` + Cairo로 그림, 칸을 누르면 그 디렉터리로 내려가고 키보드로 칸 이동, 각 칸의 이름·크기를 accessible 설명으로), 확장자(DISK-006), 큰 파일(DISK-007), 큰 폴더(DISK-008), 빈 파일(DISK-010), 빈 폴더(DISK-011), 끊어진 링크(DISK-014). 논리 크기와 할당 크기는 둘 다 보이고 정렬 기준은 Report::metric이다. 접근 불가·마운트 경계·하드 링크 1회 집계 수는 결과 머리에 문구로 보인다. 항목 행 Enter는 그 위치로 이동하고 선택한다. 삭제 같은 쓰기 동작은 R3 디스크 화면에 넣지 않는다(기존 목록에서 한다).
+- 미리보기(PRE-004/009/010/015): 고른 파일의 앞부분을 `pre::read_window`로 GIO 작업 스레드에서 읽고 보기를 고른다. `diff::classify`가 IMAGE면 이미지(PRE-004: `Gdk::Pixbuf::get_file_info`로 크기를 먼저 보고 파일 32MiB 이하·가로세로 각 8192px 이하일 때만 디코드, 창에 맞춰 축소), 확장자가 `.csv`·`.tsv`이고 TEXT면 CSV 표(PRE-009: `pre::parse_csv`, 구분자는 확장자로, 잘림·형식 오류 줄을 표 위에 문구로), 그 밖의 TEXT는 R2 텍스트 미리보기, 나머지는 HEX(PRE-010: `pre::format_hex`, 64KiB씩 페이지, 오프셋으로 이동). 계산은 선택이 바뀌면 `Gio::Cancellable`로 취소하고 결과를 버린다(R2 패널과 같은 방식).
+- Quick Look(PRE-015): 파일 목록에서 Space를 누르면 고른 파일의 미리보기를 별도 `Gtk::Window`(전이 창, 모달 아님)로 연다. 창이 열린 채 목록에서 ↑/↓로 선택을 바꾸면 내용이 바뀐다. Space·Esc로 닫고 포커스는 목록으로 돌아간다. 보기 선택은 위 미리보기와 같다.
+- 개발 도구(DEV-004/005/006/008/012/013): 폴더를 열 때 `dev::find_git_root`(GIO 작업 스레드)로 저장소면 경로 표시줄 옆에 브랜치 이름(DEV-006)과 ahead/behind를 보인다. 상태 조회(`dev::status_async`)는 저장소 루트 소유자가 현재 uid일 때만 폴더 진입과 mon 이벤트(500ms로 묶음) 때 자동으로 하고, 그 밖에는 "Git 상태 보기" 버튼으로만 한다(ADR-0010, E-16). 파일 목록에 상태 열(수정·추가·삭제·이름 변경·추적 안 함·충돌, 글자 기호로 색 외 구분)을 둔다(DEV-005). "Git 로그"는 `dev::log_async` 목록(해시 앞 8자, 작성자, 시각, 제목). 파일을 고르고 열면 그 파일 로그(DEV-008). git이 없으면 NOT_SUPPORTED 문구로 기능을 숨기지 않고 비활성 표시한다. 프로젝트 감지(DEV-013) 결과를 폴더 머리에 칩으로 보인다. "편집기로 열기"는 `dev::find_editors` 목록을 메뉴로 보이고 고르면 `dev::open_in_editor`(DEV-012, 사용자 클릭만).
+
 ### 인터페이스 §8 his (`src/his/his.hpp`, R2)
 
 HIS-001(SQLite 이력), HIS-005(자동 버전), HIS-007(버전 비교용 내용 조회), HIS-011(버전 복원), HIS-012(삭제 복구). 저장 구조·한도·복구는 DB 스키마 부분, 결정 근거는 ADR-0009. `sqlite3.h`는 `src/his/` 안에서만 include한다.
@@ -756,6 +772,88 @@ bool is_excluded(const std::string &path, const std::string &data_dir);
 ```
 `src/his/his_testing.hpp` (tests 전용): `enum class FaultPoint { AFTER_BLOB_RENAME, AFTER_COMMIT_BEFORE_UNLINK }`와 `void set_fault(History &, FaultPoint)`(그 지점에서 `_exit(77)`, 자식 프로세스 테스트용), `void flush(History &)`(대기 캡처를 지연 없이 처리하고 끝날 때까지 메인 루프를 돌리지 않고 기다림). 그 밖의 입구는 구현 작업이 정한다.
 
+#### R3 추가 (his.hpp)
+
+HIS-002(파일 타임라인), HIS-003(디렉터리 타임라인), HIS-006(체크포인트), HIS-015(이름 추적). DB 스키마 v2(DB §9). 기존 선언은 그대로 두고 더한다. `load_history_async`의 결과는 R3에서 이름 변경 사슬의 이전 경로 버전도 담는다(아래 FileHistory 설명).
+
+```cpp
+namespace filescope::his {
+
+// R3: FileHistory에 필드 추가
+struct FileHistory {
+    // ... R2 필드 그대로 (versions는 이전 경로 버전을 포함해 captured_at_us 최신 먼저)
+    std::vector<std::string> previous_paths; // 이름 변경 사슬의 이전 경로, 최신 먼저. 없으면 비어 있음
+};
+
+using CheckpointId = std::int64_t; // 0은 무효
+
+struct Checkpoint {
+    CheckpointId id = 0;
+    std::string root;            // 감시 루트 절대 경로
+    std::string label;           // UTF-8, 1~200바이트
+    std::int64_t created_at_us = 0;
+};
+
+enum class TimelineKind { EVENT, VERSION, GAP, CHECKPOINT };
+
+struct TimelineEntry {
+    TimelineKind kind = TimelineKind::EVENT;
+    std::int64_t at_us = 0;                    // EVENT observed_at, VERSION captured_at, GAP started_at, CHECKPOINT created_at
+    std::string path;                          // 그 시점의 경로 (이름 변경 전이면 이전 경로)
+    std::string old_path;                      // EVENT의 RENAME·MOVE만, 그 외 빈 문자열
+    std::optional<core::EventKind> event_kind; // EVENT만
+    bool is_dir = false;                       // EVENT만
+    std::optional<std::int64_t> size_delta;    // EVENT, 미상이면 nullopt
+    std::optional<Version> version;            // VERSION만
+    std::optional<std::int64_t> gap_ended_at_us; // GAP, 진행 중이면 nullopt
+    std::optional<Checkpoint> checkpoint;      // CHECKPOINT만
+};
+
+struct TimelineQuery {
+    std::string path;                     // 절대 경로
+    bool subtree = false;                 // false: path 하나(HIS-002), true: path 아래 전체(HIS-003)
+    bool follow_renames = true;           // HIS-015: 이름 변경 사슬을 따라 이전 경로 항목도 포함 (subtree=false일 때만)
+    std::optional<std::int64_t> since_us; // 포함
+    std::optional<std::int64_t> until_us; // 제외 (더 보기 페이지)
+    std::uint32_t limit = 500;            // 최대 5000
+};
+
+struct Timeline {
+    std::vector<TimelineEntry> entries; // at_us 최신 먼저, 같은 시각은 VERSION, EVENT, CHECKPOINT, GAP 순
+    bool truncated = false;             // limit에서 잘림
+};
+
+using TimelineSlot = sigc::slot<void(core::Result<Timeline>)>;
+using CheckpointSlot = sigc::slot<void(core::Result<Checkpoint>)>;
+using CheckpointListSlot = sigc::slot<void(core::Result<std::vector<Checkpoint>>)>;
+using DoneSlot = sigc::slot<void(core::Result<void>)>;
+
+class History {
+  public:
+    // ... R2 선언 그대로
+
+    // [main] HIS-002/003/015. limit 0이나 5000 초과 → FAILED. path는 validate_absolute
+    void load_timeline_async(TimelineQuery query, TimelineSlot done);
+    // [main] HIS-006. root는 지금 감시 중인 루트(ui가 넘김). label이 비었거나 200바이트 초과·UTF-8 아님 → FAILED.
+    // his 스레드는 root 아래 대기 캡처를 먼저 끝낸 뒤 행을 넣는다(체크포인트 시각 이전 쓰기는 그 전에 버전이 된다).
+    // 루트당 100개를 넘으면 가장 오래된 체크포인트를 지운다
+    void create_checkpoint_async(const std::string &root, const Glib::ustring &label, CheckpointSlot done);
+    // [main] root의 체크포인트, 최신 먼저
+    void list_checkpoints_async(const std::string &root, CheckpointListSlot done);
+    // [main] 없는 id → NOT_FOUND. 버전·이벤트는 지우지 않는다
+    void delete_checkpoint_async(CheckpointId id, DoneSlot done);
+    // [main] HIS-015. id 버전 내용을 target에 복원한다. id는 target의 이름 변경 사슬(target 자신 포함)에 속해야 한다
+    // (아니면 NOT_FOUND). 순서와 오류는 restore_async와 같다(PRE_RESTORE는 target 경로로 캡처)
+    void restore_to_async(VersionId id, const std::string &target, fs::Confirmation confirmation, RestoreSlot done);
+};
+
+} // namespace filescope::his
+```
+- 이름 사슬: path P의 사슬은 `renames`에서 to_path가 P(파일)이거나 P의 조상(디렉터리 이름 변경)인 가장 최근 행을 찾아 그 시각 이전의 from 경로로 옮겨 가며 만든다. 디렉터리 이름 변경은 from_path + P의 나머지 부분으로 이전 경로를 만든다. 깊이는 32단계, 같은 경로가 다시 나오면(순환) 멈춘다. 각 단계의 버전·이벤트는 그 이름 변경 시각보다 이전 것만 넣는다.
+- 체크포인트는 시간 표지다. 버전을 고정하지 않으므로 보관 한도 정리(DB §6)로 체크포인트 이전 버전이 지워질 수 있다. ui는 체크포인트 이전 버전이 없으면 "체크포인트 시점 버전 없음"을 보인다.
+- 삭제 목록: `list_deleted_async`는 files.moved_to가 있는 경로(이름 변경으로 사라진 경로)를 넣지 않는다.
+- 기준 스냅샷 순회(R3-T00, R2 QA N2): 순회 규칙은 ADR-0010 결정 4와 같다. EACCES·EPERM·ENOENT·ENOTDIR는 그 항목만 건너뛴다. 그 밖의 오류는 그 하위만 건너뛰고 계속하며, 하나라도 있었거나 root를 열지 못했으면 순회가 끝날 때 gaps에 SCAN_INCOMPLETE(kind 4, root, 시작 = 순회 시작, 끝 = 순회 끝) 행을 넣는다. 한도(`baseline_max_*`)로 멈춘 것은 gap이 아니다(R2와 같음).
+
 ### 인터페이스 §9 diff (`src/diff/diff.hpp`, R2)
 
 HIS-007/008/009의 비교 계산. GTK·파일 I/O·스레드가 없는 순수 함수다. core와 GLib(UTF-8 검사)만 쓴다. 이미지 디코드는 ui가 한다.
@@ -820,6 +918,34 @@ core::Result<ImageDiff> compare_images(const ImageView &before, const ImageView 
 } // namespace filescope::diff
 ```
 
+#### R3 추가 (diff.hpp)
+
+HIS-010(바이너리 비교). 같은 위치의 바이트끼리 비교한다(삽입·삭제 정렬 없음). 앞에 바이트가 끼어들면 그 뒤가 모두 바뀐 것으로 보인다. 이 한계는 화면 문구로 숨기지 않는다.
+
+```cpp
+namespace filescope::diff {
+
+struct ByteRange {
+    std::uint64_t offset = 0; // 두 쪽 공통 오프셋
+    std::uint64_t length = 0;
+};
+struct BinaryDiff {
+    std::uint64_t old_size = 0, new_size = 0;
+    std::uint64_t changed_bytes = 0;               // 공통 길이 min(old, new) 안에서 다른 바이트 수
+    std::vector<ByteRange> ranges;                 // 공통 길이 안의 바뀐 구간, 오프셋 순, 최대 max_ranges
+    std::uint32_t range_count = 0;                 // 잘리기 전 전체 구간 수
+    std::optional<std::uint64_t> first_difference; // 같으면 nullopt. 길이만 다르면 공통 길이 값
+};
+struct BinaryOptions {
+    std::uint32_t merge_gap = 8;    // 같은 바이트가 이 수 이하로 끼인 두 구간은 하나로 합친다
+    std::uint32_t max_ranges = 256;
+};
+// [any] 공통 길이 밖의 꼬리는 ranges에 넣지 않는다(old_size·new_size 차이로 보인다)
+BinaryDiff compare_binary(std::string_view before, std::string_view after, const BinaryOptions &options = {});
+
+} // namespace filescope::diff
+```
+
 ### 인터페이스 §10 search (`src/search/search.hpp`, R2)
 
 SRC-001(파일명), SRC-003(재귀), SRC-004(확장자). 색인 없이 디렉터리를 걷는다(SRC-013 색인·FTS는 R3). SRS 검색 공통 계약: 취소 가능, 접근 불가 경로 표시.
@@ -873,6 +999,45 @@ class Searcher {
 ```
 - 순회는 dirfd 기반(`openat(O_DIRECTORY|O_NOFOLLOW)`, `fstatat(AT_SYMLINK_NOFOLLOW)`)이고 링크를 따라가지 않으며 root와 `st_dev`가 다른 디렉터리(마운트 경계)는 들어가지 않는다. 결과 순서는 순회 순서이고 정렬은 ui가 한다.
 
+#### R3 추가 (search.hpp)
+
+SRC-002(실시간 검색: 다시 시작 규칙은 기존 start 그대로, 300ms 입력 대기는 ui §7 R3), SRC-005(내용), SRC-006(정규식), SRC-007(glob), SRC-008(크기), SRC-009(날짜), SRC-012(복합 조건). 새 패키지 없이 `Glib::Regex`와 `GPatternSpec`(`g_pattern_match`)을 쓴다. 색인(SRC-013~015)은 R4 이후다.
+
+```cpp
+namespace filescope::search {
+
+enum class NameMode {
+    SUBSTRING, // R2 동작: casefold 부분 일치
+    GLOB,      // SRC-007: g_pattern_match. 패턴과 표시 이름을 모두 casefold한 뒤 이름 전체와 맞춘다('*', '?'만, 경로 구분자 없음)
+    REGEX,     // SRC-006: Glib::Regex(CASELESS | OPTIMIZE), 표시 이름에서 부분 일치(match)
+};
+
+// R3: Query에 필드 추가. 비어 있는(nullopt·빈 문자열) 조건은 적용하지 않고, 적용하는 조건은 모두 AND(SRC-012)
+struct Query {
+    // ... R2 필드 그대로 (text의 뜻은 name_mode가 정한다)
+    NameMode name_mode = NameMode::SUBSTRING;
+    std::optional<std::uint64_t> min_size;         // SRC-008, 바이트, 포함
+    std::optional<std::uint64_t> max_size;         // 포함
+    std::optional<std::int64_t> modified_after_ns; // SRC-009, mtime, 포함
+    std::optional<std::int64_t> modified_before_ns;// 제외
+    Glib::ustring content;                         // SRC-005, 비면 내용 조건 없음. casefold 부분 일치
+    std::uint64_t content_max_file_bytes = 4u * 1024u * 1024u; // 이보다 큰 파일은 내용 검사를 건너뜀
+};
+
+// R3: Summary에 필드 추가
+struct Summary {
+    // ... R2 필드 그대로
+    std::size_t content_skipped = 0; // 내용 조건이 있을 때 크기 초과·비 UTF-8·NUL·읽기 실패로 검사하지 못한 정규 파일 수
+};
+
+} // namespace filescope::search
+```
+- start 검증 추가: REGEX 패턴 컴파일 실패, GLOB·REGEX에서 text가 빔, min_size > max_size, modified_after_ns ≥ modified_before_ns → FAILED(메시지에 이유), 검색을 시작하지 않는다. 컴파일 검사는 start(main)에서 하고 worker는 같은 패턴을 자기 스레드에서 다시 컴파일해 쓴다(스레드 사이에 Regex·PatternSpec 객체를 넘기지 않는다).
+- 크기·내용 조건이 하나라도 있으면 정규 파일만 결과가 된다(디렉터리·링크 제외). 날짜·이름 조건은 모든 종류에 적용한다.
+- 검사 순서는 싼 것부터: 숨김 → 이름 → 크기·날짜(lstat 값) → 내용. 내용은 앞 조건을 모두 통과한 파일만 읽는다.
+- 내용 검사(SRC-005): `openat(O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` 후 fstat이 정규 파일이고 크기가 content_max_file_bytes 이하일 때만 전체를 읽는다. NUL이 있거나 UTF-8이 아니면 건너뛴다(content_skipped). 맞춤은 `Glib::ustring::casefold` 뒤 부분 문자열 찾기다. 줄 위치·미리보기 문맥은 R3에 없다. 내용 검사 중에도 취소 확인은 파일마다 한다.
+- 정규식 시간: PCRE2 기본 match limit에 걸려 맞춤이 실패하면(예외든 false든) 그 이름을 맞지 않음으로 보고 계속한다(검색 전체를 멈추지 않는다). 정규식은 이름에만 쓰고 내용에는 쓰지 않는다.
+
 ### 인터페이스 §11 trash (`src/trash/trash.hpp`, R2)
 
 TRASH-001(시스템 휴지통), 002(목록), 003(원위치 복원), 005(비우기), 006(선택 삭제). freedesktop 휴지통 규격의 홈 휴지통 `$XDG_DATA_HOME/Trash`(files/, info/*.trashinfo)를 직접 읽는다. 넣기는 R1 `fs::trash`(`Gio::File::trash`)가 같은 곳에 넣는다. `trash:///`(gvfsd-trash)를 쓰지 않는 이유는 데스크톱 세션 밖(Xvfb·테스트)에서 재현할 수 없기 때문이다. 다른 마운트의 `$topdir/.Trash-$uid`는 R2 목록에 없다(미결 E-13).
@@ -909,6 +1074,314 @@ core::Result<job::JobId> empty(job::JobQueue &queue, fs::Confirmation confirmati
 - id는 `/`가 없는 이름이어야 한다(`core::validate_name`). 실패는 제출 전 INVALID_PATH.
 - 순서: 복원은 파일을 먼저 옮기고 info를 지우며, 삭제는 파일을 먼저 지우고 info를 지운다. 중간에 끊기면 files/ 없는 info만 남고 목록에서 빠진다(SRS 휴지통 공통 계약: 지원 불가 시 영구 삭제로 자동 전환 금지는 R1 fs::trash가 지킨다).
 - 휴지통 디렉터리의 변경도 감시 루트 안이면 mon 이벤트로 보인다. trash는 mon을 모른다.
+
+#### R3 추가 (trash.hpp, fs.hpp)
+
+TRASH-004(지정 위치 복원), TRASH-007(삭제 시간: Item::deleted_at_us로 정렬·거르기), TRASH-008(검색), TRASH-011(복원 충돌). 기존 `restore`는 `restore_to(..., ConflictPolicy::FAIL, NONE)`에 원래 위치 요청을 넘긴 것과 같다(동작 불변). 다른 마운트 휴지통(E-13)과 TRASH-009/010/012는 R4 이후다.
+
+```cpp
+namespace filescope::fs {
+// [any] R3 공개로 옮김: dir 안에 name이 없으면 name, 있으면 KEEP_BOTH 규칙("이름 (1).확장자"부터)으로 비어 있는 이름.
+// 기존 내부 함수(copy·move KEEP_BOTH가 쓰는 것)를 그대로 공개한다. 고른 뒤 실제 생성은 호출자가 NOREPLACE로 하고 EEXIST면 다시 부른다
+core::Result<std::string> keep_both_name(const std::string &dir, const std::string &name);
+} // namespace filescope::fs
+
+namespace filescope::trash {
+
+struct RestoreRequest {
+    std::string id;                        // files/ 아래 이름
+    std::optional<std::string> target_dir; // TRASH-004: 있으면 이 디렉터리(절대 경로)에 원래 이름으로. 없으면 원래 위치
+};
+
+// [any] TRASH-011: 대상 경로(target_dir 또는 원래 부모 + 원래 이름)에 이미 무엇이 있는 요청의 id. lstat만 한다.
+// id 형식 오류는 INVALID_PATH, info_missing인데 target_dir 없음은 NOT_FOUND
+core::Result<std::vector<std::string>> find_conflicts(const std::vector<RestoreRequest> &requests);
+
+// [main] TRASH-004/011. 항목마다 대상 경로를 정해 renameat2(RENAME_NOREPLACE)로 옮긴 뒤 .trashinfo를 지운다.
+// 대상 이름: 원래 이름(original_path의 마지막 요소). info_missing 항목은 target_dir이 있을 때만 복원하고 이름은 id.
+// 충돌(대상에 무엇이 있음): FAIL → 항목 EXISTS, SKIP → skipped, KEEP_BOTH → fs::keep_both_name으로 고른 이름,
+// OVERWRITE → CONFIRMED 필요(아니면 제출 전 NOT_CONFIRMED). 기존 대상을 fs::trash로 먼저 휴지통에 넣고(영구 삭제 없음) 옮긴다.
+//   fs::trash 실패 → 항목 오류, 양쪽 불변. 디렉터리 대상에 파일 → IS_DIRECTORY, 파일 대상에 디렉터리 → NOT_DIRECTORY(R1 덮어쓰기 금지 규칙).
+// 그 밖의 항목 오류와 검사(PROTECTED_PATH, 부모 없음 NOT_FOUND, CROSS_DEVICE)는 restore와 같다. target_dir 검증 실패
+// (validate_absolute, 디렉터리 아님)는 제출 전 Error. 항목 결과는 job ItemResult
+core::Result<job::JobId> restore_to(job::JobQueue &queue, const std::vector<RestoreRequest> &requests,
+                                    fs::ConflictPolicy policy, fs::Confirmation confirmation);
+
+struct ItemFilter {
+    Glib::ustring text;                        // TRASH-008: 원래 이름 또는 원래 경로의 표시 이름에 casefold 부분 일치. 비면 조건 없음
+    std::optional<std::int64_t> deleted_after_us;  // TRASH-007, 포함. 범위가 있으면 deleted_at_us 없는 항목은 빠진다
+    std::optional<std::int64_t> deleted_before_us; // 제외
+};
+// [any] 메모리 거르기. 입력 순서 유지
+std::vector<Item> filter_items(const std::vector<Item> &items, const ItemFilter &filter);
+
+} // namespace filescope::trash
+```
+
+### 인터페이스 §12 disk (`src/disk/disk.hpp`, R3)
+
+DISK-001(사용량), DISK-003(디렉터리 용량), DISK-004(treemap 배치), DISK-006(확장자), DISK-007(큰 파일), DISK-008(큰 폴더), DISK-010(빈 파일), DISK-011(빈 폴더), DISK-014(끊어진 링크). 집계 규칙의 근거는 ADR-0010 결정 4. GTK·파일 쓰기가 없다. 의존은 core, glibmm, sigc++.
+
+```cpp
+namespace filescope::disk {
+
+struct Usage {
+    std::uint64_t total_bytes = 0;     // f_blocks * f_frsize
+    std::uint64_t free_bytes = 0;      // f_bfree * f_frsize (root 예약분 포함)
+    std::uint64_t available_bytes = 0; // f_bavail * f_frsize (일반 사용자가 쓸 수 있는 양, 화면 기본값)
+    std::uint64_t total_inodes = 0;    // f_files, 파일 시스템이 모르면 0
+    std::uint64_t free_inodes = 0;     // f_favail
+    bool read_only = false;            // ST_RDONLY
+};
+// [any] DISK-001. statvfs 한 번. path는 validate_absolute, 실패는 core::error_from_errno
+core::Result<Usage> usage(const std::string &path);
+
+enum class Metric { LOGICAL, ALLOCATED };
+
+struct Size {
+    std::uint64_t logical = 0;   // st_size 합
+    std::uint64_t allocated = 0; // st_blocks * 512 합
+};
+
+struct Options {
+    std::string root;                  // 절대 경로, 디렉터리
+    Metric metric = Metric::ALLOCATED; // 정렬·상위 N·treemap 기준
+    bool show_hidden = true;           // false면 '.' 시작 항목과 그 하위를 건너뜀
+    std::size_t top_n = 50;            // DISK-007/008, 1~1000
+    std::uint32_t tree_depth = 4;      // nodes에 넣을 디렉터리 깊이(root가 0)
+    std::size_t max_nodes = 20000;     // nodes 상한. 넘거나 tree_depth보다 깊은 디렉터리는 부모 합계에만 들어간다
+    std::size_t max_listed = 1000;     // 빈 파일·빈 폴더·끊어진 링크 목록 각각의 상한
+};
+
+struct DirNode {                          // DISK-003/004
+    std::string path;
+    Size size;                            // 하위 전체 합
+    std::uint64_t files = 0;              // 하위 전체 정규 파일 수(하드 링크는 한 번)
+    std::vector<std::uint32_t> children;  // nodes 인덱스, metric 내림차순
+};
+struct DirTotal { std::string path; Size size; std::uint64_t files = 0; };     // DISK-008
+struct FileItem { std::string path; Size size; std::int64_t mtime_ns = 0; };   // DISK-007
+struct ExtStat { std::string ext; std::uint64_t files = 0; Size size; };       // DISK-006. ext ""는 확장자 없음
+
+struct Report {
+    Metric metric = Metric::ALLOCATED;
+    std::vector<DirNode> nodes;             // nodes[0]이 root
+    std::vector<ExtStat> extensions;        // metric 내림차순, 전부
+    std::vector<FileItem> largest_files;    // metric 내림차순 상위 top_n
+    std::vector<DirTotal> largest_dirs;     // root를 뺀 모든 디렉터리 중 metric 내림차순 상위 top_n (깊이 제한 없음)
+    std::vector<std::string> empty_files;   // DISK-010, 순회 순서, max_listed까지
+    std::vector<std::string> empty_dirs;    // DISK-011
+    std::vector<std::string> broken_links;  // DISK-014
+    std::uint64_t empty_files_count = 0, empty_dirs_count = 0, broken_links_count = 0; // 잘리기 전 수
+    std::uint64_t files = 0, dirs = 0;      // 센 정규 파일(하드 링크 한 번)·디렉터리 수
+    std::uint64_t hardlinks_deduplicated = 0; // 이미 센 (dev, ino)라 더하지 않은 경로 수
+    std::vector<std::string> mount_points;  // 들어가지 않은 마운트 경계 디렉터리 (최대 100)
+    std::vector<std::string> denied;        // 읽지 못한 디렉터리 (최대 100, 넘으면 denied_more)
+    bool denied_more = false;
+    std::uint64_t errors = 0;               // EACCES·EPERM·ENOENT·ENOTDIR 외 오류로 건너뛴 항목 수
+};
+
+struct Progress { std::uint64_t files = 0, dirs = 0; Size size; std::string current_dir; };
+
+using AnalysisId = std::uint64_t; // 0은 무효
+
+class Analyzer {
+  public:
+    Analyzer();  // [main] worker 스레드 1개 시작
+    ~Analyzer(); // [main] 진행 중 분석 취소 → 합류 → Dispatcher 소멸. 반환 후 신호 없음
+    Analyzer(const Analyzer &) = delete;
+    Analyzer &operator=(const Analyzer &) = delete;
+
+    // [main] 검증(validate_absolute, top_n 범위, root가 디렉터리이고 열림) 실패는 Error. 진행 중 분석이 있으면 취소하고
+    // 그 signal_done(CANCELLED)이 새 분석 결과보다 먼저 온다
+    core::Result<AnalysisId> start(Options options);
+    bool cancel(AnalysisId id); // [main] 모르거나 끝났으면 false
+
+    // [main에서 호출됨] 최대 10Hz. 인자는 호출 동안만 유효
+    sigc::signal<void(AnalysisId, const Progress &)> &signal_progress();
+    // [main에서 호출됨] 분석마다 정확히 한 번. 취소는 Error CANCELLED
+    sigc::signal<void(AnalysisId, const core::Result<Report> &)> &signal_done();
+};
+
+struct TreemapRect {
+    std::uint32_t node = 0;  // Report::nodes 인덱스
+    std::uint32_t depth = 1; // 기준 노드의 자식이 1
+    double x = 0, y = 0, width = 0, height = 0;
+};
+// [any] DISK-004. nodes[node]의 자식을 (x, y, width, height) 안에 squarified 방식으로 배치하고 depth 단계까지 재귀한다.
+// 넓이는 metric 크기에 비례한다. 부모 크기에서 자식 합을 뺀 나머지(직접 담긴 파일, 깊이 밖 디렉터리)도 이름 없는 칸으로
+// 자리를 차지하지만 결과에는 넣지 않는다(그래서 칸 넓이 비율이 부모 대비 실제 비율과 같다). 크기 0인 자식과 넓이가
+// min_area 미만인 칸은 넣지 않는다. node 범위 밖이거나 width·height ≤ 0이면 빈 결과
+std::vector<TreemapRect> layout_treemap(const Report &report, std::uint32_t node, double x, double y,
+                                        double width, double height, std::uint32_t depth = 1,
+                                        double min_area = 16.0);
+
+} // namespace filescope::disk
+```
+- 순회·크기·하드 링크·마운트 경계·빈 항목·끊어진 링크·오류 규칙은 ADR-0010 결정 4 그대로다. 열린 디렉터리 fd는 깊이마다 하나이며(재귀 대신 명시 스택), 깊이 256을 넘는 하위는 errors로 세고 들어가지 않는다(fd 소진 방지).
+- 확장자(DISK-006): 이름의 마지막 `.` 뒤 부분이다. 이름이 `.`으로 시작하고 다른 `.`이 없으면(`.bashrc`) 확장자 없음. ASCII 글자만 소문자로 바꾸고 바이트는 그대로 둔다. 길이가 1~16바이트가 아니면 확장자 없음.
+- 정규 파일이 아닌 항목(링크, FIFO, 소켓, 장치)은 크기 0이고 files에 세지 않는다. dirs는 들어간 디렉터리 수다(root 포함).
+- 크기 합은 overflow를 확인한다(메모리 §4).
+- `src/disk/disk_testing.hpp`(tests 전용): 디렉터리 경로별 `st_dev` 덮어쓰기(마운트 경계 흉내)와 디렉터리를 연 직후 부르는 훅(순회 중 삭제·오류 주입)을 둔다. 이름과 형태는 구현 작업이 정한다.
+
+### 인터페이스 §13 pre (`src/pre/pre.hpp`, R3)
+
+PRE-009(CSV), PRE-010(HEX 조회)의 계산과 미리보기용 바이트 읽기. 파싱·서식 함수는 GTK·스레드·전역 상태가 없는 순수 함수이고, `read_window`만 파일을 읽는다(쓰지 않음). 의존은 core, glibmm(UTF-8 검사)뿐이다. PRE-004 이미지, PRE-015 Quick Look은 ui가 한다(인터페이스 §7 R3 추가).
+
+```cpp
+namespace filescope::pre {
+
+struct Window {
+    std::string bytes;
+    std::uint64_t offset = 0;    // 요청한 offset
+    std::uint64_t file_size = 0; // fstat 크기
+};
+// [any] path의 offset부터 최대 max_bytes를 읽는다. open(O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC) 후 fstat이 정규 파일이 아니면
+// NOT_SUPPORTED. max_bytes가 4MiB를 넘으면 TOO_LARGE. offset이 파일 끝 이상이면 bytes가 빈 성공. 짧은 read는 끝까지 이어 읽는다
+core::Result<Window> read_window(const std::string &path, std::uint64_t offset, std::size_t max_bytes);
+
+struct CsvOptions {
+    char delimiter = ',';                    // ui가 .tsv면 '\t'
+    std::size_t max_rows = 10000;
+    std::size_t max_columns = 256;
+    std::size_t max_field_bytes = 64 * 1024;
+};
+struct CsvTable {
+    std::vector<std::vector<std::string>> rows; // 레코드마다 필드. 첫 행을 머리로 볼지는 ui가 정한다
+    std::size_t columns = 0;                    // 가장 긴 행의 필드 수 (max_columns 이하)
+    bool truncated = false;                     // max_rows·max_columns·max_field_bytes 중 하나로 잘림
+    std::optional<std::size_t> error_record;    // 형식 오류가 난 레코드 번호(1부터). rows는 그 앞 레코드까지
+};
+// [any] PRE-009. RFC 4180에 다음 관용을 더한다: 레코드 끝 CRLF 또는 LF, 맨 앞 UTF-8 BOM 제거, 마지막 레코드의 줄바꿈 생략,
+// 행마다 다른 필드 수. 따옴표 필드 안에서는 구분자·CR·LF를 글자로 보고 `""`는 따옴표 하나다. 따옴표 없는 필드 중간의 `"`는 글자다.
+// 형식 오류(error_record): 닫는 따옴표 뒤에 구분자·줄 끝·입력 끝이 아닌 글자, 따옴표 안에서 입력이 끝남.
+// 잘림: max_columns를 넘는 필드는 버리고, max_field_bytes를 넘는 필드는 그 길이에서 자르되 UTF-8 글자 중간에서 자르지 않는다.
+// text가 UTF-8이 아니면 NOT_SUPPORTED. delimiter가 '"', '\r', '\n', '\0'이면 FAILED. 빈 입력은 행 0개
+core::Result<CsvTable> parse_csv(std::string_view text, const CsvOptions &options = {});
+
+struct HexOptions {
+    std::size_t bytes_per_line = 16; // 1~64
+    std::size_t group_bytes = 2;     // 1~bytes_per_line
+};
+// [any] PRE-010. xxd 기본 출력과 같은 형식. 줄마다: 오프셋(base_offset + 줄 시작 위치, 소문자 hex 8자리, 넘으면 필요한 만큼)
+// + ": " + 바이트의 소문자 hex 2자리를 group_bytes개씩 묶고 묶음마다 뒤에 공백 하나(줄 끝 묶음 포함) + 공백 하나 + ASCII(0x20~0x7e는
+// 그대로, 나머지는 '.') + "\n". 마지막 줄의 hex 부분은 꽉 찬 줄과 같은 폭이 되게 공백으로 채운다. 옵션 범위 밖이면 FAILED. 빈 입력은 빈 문자열
+core::Result<std::string> format_hex(std::string_view bytes, std::uint64_t base_offset = 0,
+                                     const HexOptions &options = {});
+
+} // namespace filescope::pre
+```
+
+### 인터페이스 §14 dev (`src/dev/dev.hpp`, R3)
+
+DEV-004(Git 감지), DEV-005(Git 상태), DEV-006(브랜치), DEV-008(Log), DEV-012(IDE 연동), DEV-013(프로젝트 감지). git은 libgit2 없이 `git` 실행 파일을 argv로 부른다(ADR-0010). SRS 개발 도구 공통 계약: argv 실행, 명시적 사용자 실행만(자동 상태 조회는 현재 uid 소유 저장소만, ui §7 R3). 의존은 core, giomm, sigc++. 셸을 거치지 않는다.
+
+```cpp
+namespace filescope::dev {
+
+// [any] DEV-004. dir부터 위로 올라가며 `.git`(디렉터리, 또는 "gitdir: "로 시작하는 정규 파일)이 있는 첫 디렉터리를 찾는다.
+// 각 단계는 fstatat(AT_SYMLINK_NOFOLLOW)로 본다. st_dev가 바뀌는 곳(마운트 경계)과 "/"에서 멈춘다(git 기본 동작과 같음).
+// 없거나 중간 단계 읽기가 거부되면 nullopt(오류 아님). dir은 validate_absolute 실패만 Error
+core::Result<std::optional<std::string>> find_git_root(const std::string &dir);
+
+// [any] PATH에서 git 절대 경로(Glib::find_program_in_path). 없으면 nullopt
+std::optional<std::string> find_git();
+
+enum class Change { UNMODIFIED, MODIFIED, TYPE_CHANGED, ADDED, DELETED, RENAMED, COPIED, UPDATED_UNMERGED }; // XY 글자 . M T A D R C U
+
+struct StatusEntry {
+    std::string path;      // 저장소 루트 기준 상대 원본 바이트 경로
+    std::string orig_path; // 이름 변경·복사(타입 2)의 원래 경로, 그 외 빈 문자열
+    Change index = Change::UNMODIFIED;    // X
+    Change worktree = Change::UNMODIFIED; // Y
+    bool untracked = false; // '?'
+    bool ignored = false;   // '!' (기본 실행은 요청하지 않으므로 나오지 않음)
+    bool unmerged = false;  // 'u'
+};
+struct Branch {                       // DEV-006
+    std::string head;                 // branch.head, detached면 빈 문자열
+    std::string oid;                  // branch.oid, "(initial)"이면 빈 문자열
+    std::string upstream;             // branch.upstream, 없으면 빈 문자열
+    std::optional<std::int32_t> ahead;  // branch.ab, upstream 없으면 nullopt
+    std::optional<std::int32_t> behind;
+    bool detached = false;
+};
+struct Status { Branch branch; std::vector<StatusEntry> entries; }; // entries는 출력 순서
+
+struct Commit {
+    std::string hash;        // 40자(SHA-1) 또는 64자(SHA-256) 소문자 hex
+    std::string author;      // %an, UTF-8 보장 없음
+    std::int64_t time_s = 0; // %at
+    std::string subject;     // %s
+};
+
+// [any] 순수 파서 (고정 출력 골든 테스트용). 형식 오류 → FAILED(메시지에 바이트 오프셋)
+core::Result<Status> parse_status_v2(std::string_view z_output);
+core::Result<std::vector<Commit>> parse_log(std::string_view output);
+
+using StatusSlot = sigc::slot<void(core::Result<Status>)>;
+using LogSlot = sigc::slot<void(core::Result<std::vector<Commit>>)>;
+
+// [main] DEV-005/006. repo_root는 find_git_root 결과(절대 경로). 실행 인자는 아래 표. 결과 슬롯은 메인에서 정확히 한 번.
+// git 없음 → NOT_SUPPORTED, 종료 코드 ≠ 0 → FAILED(표준 오류 첫 줄, 최대 200바이트), 10초 초과 → FAILED "timeout"(SIGKILL),
+// 표준 출력 16MiB 초과 → TOO_LARGE(SIGKILL), 취소 → CANCELLED(SIGKILL)
+void status_async(const std::string &repo_root, const Glib::RefPtr<Gio::Cancellable> &cancellable, StatusSlot done);
+
+struct LogQuery {
+    std::string repo_root;
+    std::optional<std::string> path; // DEV-008 파일 로그: 저장소 안 절대 경로
+    std::uint32_t max_count = 200;   // 1~10000, 범위 밖이면 FAILED
+};
+// [main] DEV-008. 오류 규칙은 status_async와 같다
+void log_async(LogQuery query, const Glib::RefPtr<Gio::Cancellable> &cancellable, LogSlot done);
+
+enum class ProjectKind { CMAKE, MAKE, MESON, NODE, PYTHON, RUST, GO, JAVA_MAVEN, JAVA_GRADLE };
+// [any] DEV-013. dir 바로 아래 표지 파일(아래 표)만 fstatat로 본다. 결과는 열거 순서, 중복 없음. 읽기 거부 → PERMISSION_DENIED
+core::Result<std::vector<ProjectKind>> detect_project(const std::string &dir);
+
+struct Editor {
+    std::string id;           // 아래 표의 id
+    std::string display_name; // 화면 이름 (UTF-8)
+    std::string program;      // PATH에서 찾은 절대 경로
+};
+// [any] DEV-012. 아래 표의 편집기 중 PATH에 있는 것, 표 순서
+std::vector<Editor> find_editors();
+// [main] DEV-012. argv = {program, path}로 실행하고 기다리지 않는다(stdin 닫음, stdout·stderr 버림).
+// id가 find_editors 결과에 없음 → NOT_FOUND. path는 validate_absolute(그래서 '-'로 시작하지 않는다). 실행 실패 → error_from_glib
+core::Result<void> open_in_editor(const std::string &editor_id, const std::string &path);
+
+} // namespace filescope::dev
+```
+
+git 실행 (`Gio::Subprocess`, 표준 출력·오류 파이프, `communicate_async`):
+
+| 호출 | argv (`<git>`은 find_git 결과) |
+|---|---|
+| status_async | `<git> -C <repo_root> --no-optional-locks -c core.fsmonitor=false -c core.quotepath=false -c color.ui=false status --porcelain=v2 -z --branch --untracked-files=normal` |
+| log_async | `<git> -C <repo_root> --no-optional-locks -c core.fsmonitor=false -c log.showSignature=false -c color.ui=false log --no-color --max-count=<n> --format=%H%x1f%an%x1f%at%x1f%s%x1e` + path가 있으면 `-- <path>` |
+
+- 환경: 부모 환경을 물려받되 `LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`을 넣고 `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CEILING_DIRECTORIES`는 지운다(물려받은 값이 다른 저장소를 가리키지 않게). 표준 입력은 닫는다.
+- 출력 파싱은 메인 스레드 밖(GIO 작업 스레드)에서 하고 결과만 메인으로 넘긴다. 16MiB 한도는 읽는 동안 센다.
+- status v2 레코드(NUL 끝): `# branch.oid|head|upstream|ab` 머리(그 밖의 `#` 머리는 무시), `1 XY sub mH mI mW hH hI path`, `2 XY sub mH mI mW hH hI Xscore path` 뒤 NUL과 `origPath`, `u XY sub m1 m2 m3 mW h1 h2 h3 path`, `? path`, `! path`. path는 고정 필드 뒤 나머지 전부다(공백 포함). 그 밖의 첫 글자는 형식 오류.
+- log 레코드는 0x1E로 나누고 각 레코드 앞의 `\n`을 뗀다. 필드는 0x1F로 나누며 앞 세 필드 뒤 나머지가 subject다. 필드가 4개 미만이거나 %at가 정수가 아니면 형식 오류. 빈 출력(커밋 없음)은 빈 목록이다.
+
+프로젝트 표지 (DEV-013):
+
+| ProjectKind | 파일 |
+|---|---|
+| CMAKE | `CMakeLists.txt` |
+| MAKE | `Makefile`, `makefile`, `GNUmakefile` |
+| MESON | `meson.build` |
+| NODE | `package.json` |
+| PYTHON | `pyproject.toml`, `setup.py`, `requirements.txt` |
+| RUST | `Cargo.toml` |
+| GO | `go.mod` |
+| JAVA_MAVEN | `pom.xml` |
+| JAVA_GRADLE | `build.gradle`, `build.gradle.kts`, `settings.gradle` |
+
+편집기 (DEV-012): `code`(Visual Studio Code), `codium`(VSCodium), `subl`(Sublime Text), `idea`(IntelliJ IDEA), `gnome-builder`(GNOME Builder). id는 실행 파일 이름과 같다. 목록 변경은 이 문서와 Coordinator 승인을 거친다.
+
+`src/dev/dev_testing.hpp`(tests 전용): find_git_root의 디렉터리별 `st_dev` 덮어쓰기(마운트 경계 흉내)와 실행 한도(10초, 16MiB) 줄이기를 둔다. 이름과 형태는 구현 작업이 정한다.
 
 ## 이벤트 (R1)
 
@@ -1098,17 +1571,18 @@ his 스레드의 이벤트별 처리 (경로가 제외 경로면 캡처하지 �
 | kind | 처리 |
 |---|---|
 | CLOSE_WRITE (파일) | 캡처 예약 |
-| RENAME, MOVE, MOVED_IN (파일) | path 캡처 예약(편집기의 임시 파일 → 원래 이름 저장 방식). old_path의 버전은 old_path에 남는다(이름 추적 HIS-015는 R3). old_path는 삭제 표시 |
+| RENAME, MOVE, MOVED_IN (파일) | path 캡처 예약(편집기의 임시 파일 → 원래 이름 저장 방식). old_path의 버전은 old_path에 남는다. old_path는 삭제 표시. (R3) RENAME·MOVE는 old_path가 제외 경로가 아니면 renames 행을 넣고 old_path의 files.moved_to에 path를 적는다(HIS-015, DB §9) |
 | CREATE (파일, synthetic) | 캡처 예약(등록 전에 이미 쓰인 파일). 커널 CREATE는 이어서 오는 CLOSE_WRITE를 기다린다 |
 | DELETE, MOVED_OUT (파일) | 그 경로에 버전이 있으면 files.deleted_at_us 기록, 대기 캡처 취소 |
-| DELETE, MOVED_OUT, RENAME·MOVE의 old_path (디렉터리) | 그 경로 아래 모든 파일에 삭제 표시 |
-| 같은 경로 CREATE·CLOSE_WRITE (삭제 표시 있음) | 삭제 표시 해제 |
+| DELETE, MOVED_OUT, RENAME·MOVE의 old_path (디렉터리) | 그 경로 아래 모든 파일에 삭제 표시. (R3) RENAME·MOVE는 is_dir=1인 renames 행 하나를 넣고 아래 파일마다 moved_to를 새 경로로 적는다 |
+| 같은 경로 CREATE·CLOSE_WRITE (삭제 표시 있음) | 삭제 표시 해제 (R3: moved_to도 지움) |
 | OVERFLOW | gaps(OVERFLOW) 열기. RESYNC_DONE에서 닫기 |
 | MODIFY, ATTRIB, SELF 계열 | 이벤트 행만 기록 |
 
 - 캡처 예약은 경로별 `capture_delay_ms`(300ms) 동안 같은 경로 이벤트를 합친 뒤 한 번 실행한다. 실행 시 lstat해 정규 파일이 아니거나 `max_file_bytes` 초과거나 읽기 거부(EACCES)면 버전을 만들지 않는다(오류 아님, 디버그 로그). 최신 버전과 sha256이 같으면 새 버전을 만들지 않는다.
 - 복원·복구가 만든 파일 변경도 mon 이벤트로 돌아와 AUTO 버전이 된다(내용이 바뀐 경우만). 이 덕분에 "되돌린 결과"도 이력에 남는다. 임시 파일 `.filescope-*`는 제외 경로다.
 - 앱이 꺼져 있던 동안의 변경은 알 수 없다. 이전 세션이 끝난 뒤 첫 scan_root까지를 gaps(NOT_RUNNING)로 본다.
+- (R3) ui 연결 추가: 체크포인트 만들기는 사용자 명령에서만 `create_checkpoint_async`를 부른다. dev 상태 자동 갱신은 같은 `Watcher::signal_events` 배치에서 현재 폴더의 저장소 안 경로가 있을 때 500ms로 묶어 `dev::status_async`를 부른다(his와 무관). disk 분석 결과는 mon 이벤트로 갱신하지 않는다(다시 분석해야 한다).
 
 ## 스레드 (R1)
 
@@ -1121,7 +1595,10 @@ his 스레드의 이벤트별 처리 (경로가 제외 경로면 캡처하지 �
 | job worker | JobQueue당 1 (`std::thread`, 대기열은 `std::condition_variable`로 깨움) | 실행 중 작업의 본문 데이터 | JobBody 실행 |
 | GIO 작업 스레드 | GLib 풀 | GTask 데이터 | nav 목록·자동완성, (R2) trash 목록, ui 패널 계산(디코드·diff) |
 | his (R2) | History당 1 (`std::thread`) | SQLite 연결(단 하나), 캡처 대기 표, 기준 스냅샷 순회 상태 | 이벤트 기록, 캡처(파일 읽기·해시·블롭 쓰기), 보관 한도 정리, 조회, 복원·복구 |
-| search worker (R2) | Searcher당 1 (`std::thread`) | 진행 중 검색의 순회 상태 | 디렉터리 순회와 이름 비교 |
+| search worker (R2) | Searcher당 1 (`std::thread`) | 진행 중 검색의 순회 상태 | 디렉터리 순회와 이름 비교, (R3) 크기·날짜·내용 검사, 자기 Regex·PatternSpec |
+| disk worker (R3) | Analyzer당 1 (`std::thread`) | 진행 중 분석의 순회 스택, (dev, ino) 집합, 상위 N 힙, 노드 표 | 용량 분석 순회와 집계 |
+| GIO 작업 스레드 (R3 추가) | GLib 풀 | GTask 데이터 | dev git 출력 파싱·find_git_root, ui 미리보기(pre::read_window·parse_csv·format_hex, Pixbuf 디코드) |
+| git 자식 프로세스 (R3) | 호출마다 1 (별도 프로세스) | 없음 | `Gio::Subprocess`. 메인 컨텍스트의 child watch가 거둔다 |
 
 - GTK 위젯과 `Gtk::TreeModel`은 main에서만 만진다.
 - 공개 신호·슬롯(이벤트, 감시 상태, 작업 상태·진행, nav 결과 슬롯)은 모두 main(기본 메인 컨텍스트)에서 호출된다. sigc++ 객체(signal, slot, connection)는 main에서만 만들고 복사하고 호출한다. 다른 스레드는 sigc++를 만지지 않는다.
@@ -1140,6 +1617,9 @@ his 스레드의 이벤트별 처리 (경로가 제외 경로면 캡처하지 �
 | main → his (R2) | 명령(이벤트 배치, scan_root, note_pause, 조회·복원 요청, STOP)을 잠금 아래 deque에 넣고 `std::condition_variable` 깨우기. 미기록 이벤트 수가 `max_pending_events`를 넘으면 그 배치는 넣지 않고 gaps(HIS_BACKLOG)만 기록한다. 결과 슬롯은 main이 요청 ID 표에 보관하고 his 스레드에는 ID만 넘긴다 |
 | his → main (R2) | 결과·버전 추가·상태 메시지를 전달 큐에 넣고 `Glib::Dispatcher::emit()`. main이 요청 ID로 슬롯을 찾아 호출 |
 | main → search, search → main (R2) | job과 같은 방식(조건 변수 깨우기, 전달 큐 + Dispatcher). 결과 묶음은 10Hz로 모은다 |
+| main → disk, disk → main (R3) | search와 같은 방식. 진행은 분석당 최근 값 하나만 두고 10Hz로 덮어쓰기, 결과 Report는 전달 큐 메시지가 소유하고 신호 반환 후 해제 |
+| dev (R3) | `Gio::Subprocess::communicate_async`(메인 컨텍스트) → 출력 바이트를 GTask로 넘겨 파싱 → 결과 슬롯은 메인에서. 취소는 호출자의 `Gio::Cancellable`(취소 시 자식 SIGKILL) |
+| ui 미리보기 (R3) | R2 패널 계산과 같다(C GTask, 결과는 메인에서만 처리, 선택이 바뀌면 Cancellable 취소) |
 
 - `Glib::Dispatcher`는 객체(Watcher, JobQueue)마다 하나이며 main에서 만들고 main에서 소멸한다(glibmm 규칙). `emit()`만 다른 스레드에서 부른다.
 - 상태와 이벤트 배치가 같은 전달 큐를 지나므로 순서가 유지된다(DESIGN 이벤트 §7).
@@ -1156,6 +1636,8 @@ his 스레드의 이벤트별 처리 (경로가 제외 경로면 캡처하지 �
 | 전달 큐 잠금 (Watcher, JobQueue 각각) | 메인으로 갈 메시지 deque | 말단: 이 잠금을 쥔 채 다른 잠금을 잡지 않음 |
 | (R2) `History` 명령 큐 잠금, `Searcher` 명령 잠금 | 명령 deque, 종료 플래그 | 다른 잠금과 같이 잡지 않음 |
 | (R2) 전달 큐 잠금 (History, Searcher 각각) | 메인으로 갈 메시지 deque | 말단 |
+| (R3) `Analyzer` 명령 잠금 | 명령 deque, 종료 플래그 | 다른 잠금과 같이 잡지 않음 |
+| (R3) 전달 큐 잠금 (Analyzer) | 메인으로 갈 메시지 deque | 말단 |
 
 - (R2) SQLite 연결은 his 스레드만 쓰므로 프로세스 안 잠금이 없다. SQLite 자체 잠금(다른 프로세스, 예: sqlite3 CLI)은 DB 스키마 "동시성"의 busy 재시도로 다룬다.
 
@@ -1169,7 +1651,7 @@ app의 `signal_shutdown`(Gio::Application) 또는 창 닫기에서 `ui::MainWind
 1. ui가 새 사용자 명령을 막는다(작업 제출 버튼 비활성).
 2. `mon::Watcher` 소멸(`std::unique_ptr` reset): STOP 명령 → 스레드 합류 → watch 해제 → inotify fd 닫기 → 전달 큐에 남은 메시지 폐기 → Dispatcher 소멸. 합류 뒤 Dispatcher를 없애므로 이미 emit된 알림이 있어도 처리기가 불리지 않는다.
 3. `job::JobQueue::shutdown()`: 새 제출 거부 → 실행 중 작업 취소 → worker 합류(`std::thread::join`) → 임시 파일 정리는 작업 본문이 취소 경로에서 끝낸다 → 대기 작업 폐기 → 모든 본문을 main에서 소멸 → 전달 큐 폐기.
-4. (R2) `search::Searcher` 소멸(진행 중 검색 취소 → 합류), `his::History::shutdown()`(인터페이스 §8의 순서: 미기록 이벤트 쓰기, 세션 종료 기록, checkpoint, 닫기, 합류). Watcher가 먼저 멈췄으므로 그 뒤 새 이벤트는 없다. 진행 중 복원은 install_file이 끝나거나 취소된 뒤 합류한다(원본 보존 규칙 그대로).
+4. (R2) `search::Searcher` 소멸(진행 중 검색 취소 → 합류), `his::History::shutdown()`(인터페이스 §8의 순서: 미기록 이벤트 쓰기, 세션 종료 기록, checkpoint, 닫기, 합류). Watcher가 먼저 멈췄으므로 그 뒤 새 이벤트는 없다. 진행 중 복원은 install_file이 끝나거나 취소된 뒤 합류한다(원본 보존 규칙 그대로). (R3) `disk::Analyzer` 소멸(진행 중 분석 취소 → 합류)은 Searcher와 같은 자리에서 한다. dev와 미리보기의 Cancellable을 모두 취소한다(git 자식은 SIGKILL, 결과 슬롯은 CANCELLED로 오거나 끊긴 슬롯이라 아무 일도 없다).
 5. 위젯 해제(R2: 트레이 indicator, 요약 창 포함).
 
 - 콜백 수명: UI 처리기가 객체 수명 뒤에 실행되지 않도록 sigc++ 자동 연결 해제(ui 객체는 `sigc::trackable`), nav 비동기는 `Gio::Cancellable` 취소, mon·job은 "합류 후 Dispatcher 소멸"로 막는다. nav 결과 슬롯은 취소되어도 `CANCELLED`로 호출되며(대상 위젯이 이미 사라졌으면 끊긴 슬롯이라 아무 일도 없다), 호출자는 CANCELLED일 때 위젯을 만지지 않는다. 소멸자·shutdown 반환 후 신호는 없다.
@@ -1181,6 +1663,7 @@ app의 `signal_shutdown`(Gio::Application) 또는 창 닫기에서 `ui::MainWind
 - G6(TSan): mon 통합 테스트(실제 이벤트 + overflow 주입 + 종료), job 테스트(진행 중 취소, 종료 중 제출)를 TSan 빌드에서 실행한다.
 - 종료 경쟁(E10): 작업 실행 중·이벤트 폭주 중 소멸(shutdown) 후 신호가 오지 않음을 테스트로 확인한다.
 - (R2) his: 이벤트 폭주 중 record_events와 조회를 섞고 shutdown, 캡처 중 shutdown. search: 검색 중 start 재호출과 소멸. 모두 TSan 빌드에서 실행한다.
+- (R3) disk: 분석 중 start 재호출과 소멸. search: 내용 검색 중 취소·소멸. dev: git 실행 중 취소와 창 종료(자식 프로세스가 남지 않음). his: 타임라인 조회·체크포인트 생성과 이벤트 기록을 섞고 shutdown. 모두 TSan 빌드에서 실행한다.
 
 ## 상태 전이 (R1)
 
@@ -1301,6 +1784,7 @@ UI는 실제 상태 전이만 표시한다. 아래에 없는 전이는 버그다
 - mon 크기 색인(DESIGN 이벤트 §8, ADR-0006) 예산: 정규 파일 10만 개(디렉터리 1만 개 가정) 기준 색인 + watch registry 합계 16MiB 이하. 산정: 파일 항목당 이름 할당(평균 이름 16B → 할당 단위 32B, `std::string` SSO는 15B까지라 대부분 힙) + 해시 슬롯(`std::unordered_map` 노드·버킷, 약 40B) + 크기 8B ≈ 80B → 8MiB, 디렉터리 노드(경로 조각, 표 머리, wd) 약 200B × 1만 ≈ 2MiB, 여유 6MiB. 경로 전체 문자열은 저장하지 않는다(필요할 때 노드 부모를 따라 조립). NFR-009(기본 RSS 150MiB)에 포함된다.
 - 검증: R1-T04 G8에서 10만 파일 fixture를 재귀 등록하기 전후 RSS 차이를 기록한다(측정 전 PASS 금지). 예산 초과는 FAIL이 아니라 Coordinator 보고 후 E-1과 함께 조정.
 - (R2) 상한: his 미기록 이벤트 5만 개, 캡처 대상 파일 8MiB(캡처는 64KiB 버퍼로 흘려 쓰고 파일 전체를 메모리에 올리지 않는다), `read_content_async` 결과 8MiB, 블롭 저장소 512MiB, 이벤트 행 20만, diff 한쪽 5만 줄·편집 거리 5000, 검색 결과 5000·묶음 500·접근 불가 목록 100. 패널 이미지 디코드는 ui가 8MiB 블롭 상한 안에서만 한다. 수치는 측정 전 가정(미결 E-11, E-12).
+- (R3) 상한: 검색 내용 검사 파일 4MiB(한 번에 한 파일), 타임라인 한 번 5000항목, 체크포인트 루트당 100, renames 5만 행, compare_binary 구간 256, disk 노드 2만·상위 N 1000·목록 각 1000·마운트·거부 목록 100·디렉터리 깊이 256, (dev, ino) 집합은 nlink > 1 파일만, pre read_window 4MiB·CSV 1만 행·256열·필드 64KiB, HEX 페이지 64KiB, 이미지 미리보기 파일 32MiB·8192×8192px, git 출력 16MiB·실행 10초·로그 1만 커밋. 수치는 측정 전 가정(미결 E-18).
 
 ### 메모리 §5 검증
 
@@ -1335,9 +1819,21 @@ R1 메모리 모델은 확정 제안(ARCH-001), 영속 모델은 R2 계약 제�
 
 작업 이력(jobs), 감시 루트 목록 저장(watches), 파일 색인(file_index), 설정(settings)은 R2에 없다. 감시 루트 재시작 복원과 색인 검색은 R3에서 다시 정한다.
 
+### R3
+| 모델 | 정의 위치 | 비고 |
+|---|---|---|
+| 이름 변경 기록 | renames 테이블(DB §9) | 덧붙이기만. 조회 때 이름 사슬을 만든다(인터페이스 §8 R3 추가) |
+| his::Checkpoint | checkpoints 테이블, 인터페이스 §8 R3 추가 | 시간 표지. 버전을 고정하지 않는다 |
+| his::Timeline | 인터페이스 §8 R3 추가 | events·versions·gaps·checkpoints를 시간순으로 합친 조회 결과, 메모리만 |
+| disk::Report, disk::Usage | 인터페이스 §12 | 메모리만. 분석할 때마다 새로 만든다 |
+| pre::CsvTable, HEX 문자열 | 인터페이스 §13 | 메모리만 |
+| dev::Status, dev::Commit, ProjectKind | 인터페이스 §14 | 메모리만. 원본은 저장소와 git |
+
+감시 루트 재시작 복원, 파일 색인(SRC-013~015, 사용자 결정으로 미룸), 설정 저장(CFG)은 R3 범위 밖이다. 이후 릴리스에서 다시 정한다.
+
 ## DB 스키마 (SQLite)
 
-상태: R2 계약 제안(2026-11-25, ADR-0009). R1(탐색·파일 작업·감시·작업 큐)은 DB를 쓰지 않는다(ARCH-001 결정). R1의 영속 데이터는 즐겨찾기 파일 하나(`$XDG_CONFIG_HOME/filescope/bookmarks.ini`, DESIGN 인터페이스 §5)뿐이다. 여기 수치는 측정 전 가정이다(미결 E-11, E-12).
+상태: R2 계약 제안(2026-11-25, ADR-0009). R3 스키마 v2(2026-11-30, ADR-0010)는 §9. R1(탐색·파일 작업·감시·작업 큐)은 DB를 쓰지 않는다(ARCH-001 결정). R1의 영속 데이터는 즐겨찾기 파일 하나(`$XDG_CONFIG_HOME/filescope/bookmarks.ini`, DESIGN 인터페이스 §5)뿐이다. 여기 수치는 측정 전 가정이다(미결 E-11, E-12).
 
 의존 관계: PRODUCT.md의 "변경 내용 표시"(텍스트 줄 Diff, 이미지 전후 비교)와 되돌리기는 직전 버전 보관(HIS-001/005)이 전제다. docx·odt 내부 텍스트 블록·첨부 이미지 비교는 R3(libarchive)이고 R2는 바이너리로 다룬다.
 
@@ -1417,7 +1913,7 @@ CREATE INDEX versions_age ON versions(captured_at_us);
 
 CREATE TABLE gaps(
   id INTEGER PRIMARY KEY,
-  kind INTEGER NOT NULL,          -- 0 OVERFLOW, 1 PAUSE, 2 NOT_RUNNING, 3 HIS_BACKLOG
+  kind INTEGER NOT NULL,          -- 0 OVERFLOW, 1 PAUSE, 2 NOT_RUNNING, 3 HIS_BACKLOG, (R3) 4 SCAN_INCOMPLETE
   started_at_us INTEGER NOT NULL,
   ended_at_us INTEGER,            -- NULL이면 진행 중
   root BLOB                       -- 해당 루트, 전체면 NULL
@@ -1431,6 +1927,7 @@ CREATE TABLE gaps(
 - 버전은 `PRAGMA user_version`. 코드에 v0→v1, v1→v2 … 함수 배열을 두고 열 때 현재 값부터 순서대로 각각 한 트랜잭션(`BEGIN IMMEDIATE`)으로 실행한 뒤 user_version을 올린다.
 - user_version이 코드가 아는 값보다 크면(새 버전 앱이 쓴 DB) 아무것도 바꾸지 않고 open이 NOT_SUPPORTED로 실패한다.
 - migration 실패는 롤백하고 open 실패(이력 끔)다. 자동 삭제·재생성은 손상(상태 §3)일 때만 한다.
+- (R3) 코드가 아는 최신 버전은 2다. v1→v2는 DB §9. 새로 만드는 DB도 v0→v1→v2를 차례로 거친다(별도 v2 생성 SQL을 두지 않는다).
 
 ### DB §5 블롭 저장소와 캡처 순서
 
@@ -1452,6 +1949,8 @@ CREATE TABLE gaps(
 | 블롭 합계 | 512MiB | 전체에서 가장 오래된 버전부터 지워 90%(약 460MiB) 아래로 내린다. 각 경로의 최신 버전과 삭제 표시된 파일의 최신 버전은 남긴다. 그래도 넘으면 새 캡처를 멈추고 DEGRADED(NO_SPACE) |
 | 기준 스냅샷 | 파일 1MiB 이하, 루트당 2만 개·128MiB | 그 루트 순회를 멈춘다(나머지 파일은 첫 쓰기부터 버전이 생긴다) |
 | 이벤트 행 | 20만 행, 30일 | 열 때와 1만 행 기록마다 오래된 것부터 지운다 |
+| (R3) renames 행 | 5만 행 | 이벤트 행 정리 때 오래된 것부터 지운다. 지워지면 그 이름 사슬만 끊기고 버전은 남는다 |
+| (R3) 체크포인트 | 루트당 100 | 만들 때 그 루트의 가장 오래된 것부터 지운다 |
 
 - 블롭 디스크 공간 부족(ENOSPC)은 그 캡처만 실패시키고 DEGRADED로 알린다. 사용자 파일에는 영향이 없다.
 
@@ -1479,5 +1978,42 @@ CREATE TABLE gaps(
 | 소음 디렉터리 | 경로 요소 `.git`, `.hg`, `.svn`, `node_modules`, `__pycache__`, `.cache`, `.venv` |
 | 임시 파일 | `.filescope-*`, `*.swp`, `*.swx`, `*~`, `.#*`, `.goutputstream-*`, `4913` |
 
-- 목록 변경은 이 문서와 Coordinator 승인을 거친다. 사용자 설정으로 바꾸는 것(제외 경로 MON-024 등)은 R3.
+- 목록 변경은 이 문서와 Coordinator 승인을 거친다. 사용자 설정으로 바꾸는 것(제외 경로 MON-024 등)은 R3 범위 밖이다(2026-11-30 R3 범위 결정).
 - 파일 내용과 경로는 로그에 쓰지 않는다(ENGINEERING 오류 §3). 블롭은 사용자 홈 안 0700 디렉터리에만 있다.
+
+### DB §9 스키마 v2 (R3)
+
+HIS-015(이름 추적)와 HIS-006(체크포인트)을 위한 추가다. v1 테이블과 열은 그대로 두고 더하기만 한다. 결정 근거는 ADR-0010 결정 5.
+
+```sql
+-- v1 → v2 (BEGIN IMMEDIATE 한 트랜잭션, 끝에 PRAGMA user_version = 2)
+CREATE TABLE renames(
+  id INTEGER PRIMARY KEY,
+  at_us INTEGER NOT NULL,         -- 이벤트 observed_at_us
+  from_path BLOB NOT NULL,
+  to_path BLOB NOT NULL,
+  is_dir INTEGER NOT NULL
+);
+CREATE INDEX renames_to ON renames(to_path, at_us);
+CREATE INDEX renames_from ON renames(from_path, at_us);
+
+ALTER TABLE files ADD COLUMN moved_to BLOB;  -- 이름 변경으로 사라진 경로면 새 경로, 그 외 NULL
+
+CREATE TABLE checkpoints(
+  id INTEGER PRIMARY KEY,
+  created_at_us INTEGER NOT NULL,
+  root BLOB NOT NULL,
+  label BLOB NOT NULL             -- UTF-8, 1~200바이트
+);
+CREATE INDEX checkpoints_root ON checkpoints(root, created_at_us);
+
+-- 기존 이벤트에서 이름 변경 기록을 채운다 (kind 7 RENAME, 8 MOVE: core::EventKind 값)
+INSERT INTO renames(at_us, from_path, to_path, is_dir)
+  SELECT observed_at_us, old_path, path, is_dir FROM events
+  WHERE kind IN (7, 8) AND old_path IS NOT NULL ORDER BY id;
+```
+- 채우기 단계에서 old_path가 제외 경로(DB §8)인 행은 넣지 않는다(편집기 임시 파일 → 원래 이름 저장이 사슬을 만들지 않게). SQL만으로 거르기 어려우면 같은 트랜잭션 안에서 행을 읽어 `is_excluded`로 거른 뒤 넣는다. 기존 files 행의 moved_to는 채우지 않는다(NULL).
+- 이후 기록 규칙은 이벤트 §10의 R3 항목이다. renames 행은 고치지 않고 정리(DB §6)로만 지운다.
+- 접두사 조회(디렉터리 이름 변경으로 이전 경로 만들기, HIS-003 subtree)는 §3과 같은 바이트 범위 비교를 쓴다.
+- 강제 종료 안전: migration은 한 트랜잭션이라 중간에 끊기면 v1 그대로 남고 다음 열기에서 다시 한다. NFR-014 검증(TESTING §8)에 migration 도중 SIGKILL 사례를 더한다(TESTING §9).
+- v2 DB를 R2 앱이 열면 user_version 2 > 1이라 NOT_SUPPORTED로 이력이 꺼진다(DB §4 규칙). 되돌리기는 지원하지 않는다.

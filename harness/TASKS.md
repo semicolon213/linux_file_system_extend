@@ -15,7 +15,7 @@
 - 커밋 메시지에 `Co-Authored-By` 줄을 넣지 않는다.
 - C 구현 참고: 이전 C 코드는 커밋 `b0da73b`에 있다(`git show b0da73b:src/job/fs_job.c` 등). 동작 참고용이며 계약은 docs/DESIGN.md C++ 판이 정본이다. 옛 C 이름 대응은 DESIGN 인터페이스 §0 표.
 
-## 상태 요약 (2026-11-25)
+## 상태 요약 (2026-11-30)
 
 | 작업 | 상태 | 선행 |
 |---|---|---|
@@ -45,12 +45,29 @@
 | R2-F03 새 Ubuntu LTS 빌드 호환 (트레이 deprecated) | VERIFY (6b9f39a 병합, 사용자 VM 빌드 확인 대기) | 사용자 수동 점검 |
 | R2-F04 로그·집계 범위와 파일 메뉴 (사용자 결정) | VERIFY (ce62d5c 병합) | 사용자 수동 점검 |
 | R2-F05 수동 점검 결함 묶음 (취소·덮어쓰기·휴지통·갱신·번호·감시 해제) | VERIFY (ebfe104 병합) | R2-F04 |
+| R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2) | READY | R3 계약 (2026-11-30) |
+| R3-T01 R3 빌드 기반 | READY | R3 계약 |
+| R3-T02 search 조건 확장 | READY | R3 계약 |
+| R3-T03 trash 지정 위치 복원·충돌 정책 | READY | R3 계약 |
+| R3-T04 diff compare_binary | READY | R3 계약 |
+| R3-T05 his 타임라인·이름 추적·체크포인트 (DB v2) | READY (R3-T00 병합 뒤 착수) | R3-T00 |
+| R3-T06 disk | READY (R3-T01 병합 뒤 착수) | R3-T01 |
+| R3-T07 pre | READY (R3-T01 병합 뒤 착수) | R3-T01 |
+| R3-T08 dev | READY (R3-T01 병합 뒤 착수) | R3-T01 |
+| R3-T09 ui 검색·휴지통·이력 화면 | WAITING (R3 화면 시안) | R3-T02~T05, R3-T07, 루트 DESIGN.md R3 화면 승인 |
+| R3-T10 ui 디스크 화면 | WAITING (R3 화면 시안) | R3-T06, R3-T09, 루트 DESIGN.md R3 화면 승인 |
+| R3-T11 ui 미리보기·개발 도구 화면 | WAITING (R3 화면 시안) | R3-T07, R3-T08, R3-T10, 루트 DESIGN.md R3 화면 승인 |
+| R3-T12 libarchive·GtkSourceView (선택) | BACKLOG | 사용자 결정·패키지 설치, ARCHITECTURE §6·ADR 보완 |
 
 의존 순서: R0-002 → R1-T01 → {R1-T02, R1-T04, R1-T05, R1-T07 병렬} → R1-T03(T02 필요) → R1-T06. 독립 QA는 R1 전체를 묶어 한 번 한다(R0-002 포함, PROGRESS 미결 사항 E-6).
 
 R2 의존 순서: {R2-T00, R2-T01 병렬} → {R2-T02(T00 뒤), R2-T03, R2-T04, R2-T06, R2-T08 병렬} → {R2-T05(T02·T04 뒤), R2-T07(T02 뒤)} → R2-T09 → R2-T10 → R2-T11. ui 작업 셋은 같은 ui 파일을 쓰므로 순서대로 한다. 독립 QA는 R2 전체를 묶어 한 번 한다. 새 시스템 패키지 libsqlite3-dev 3.45.1, libayatana-appindicator3-dev 0.5.93은 WSL Ubuntu-24.04에 설치되어 있다(2026-11-25 확인).
 
 파일 소유권: 루트 빌드 파일·scripts·tests/support·tests/integration/CMakeLists.txt·app 진입점은 R0-002, `src/<m>/**`·`tests/<m>/**`는 해당 모듈 작업, `tests/integration/test_<m>_*.cpp`는 해당 모듈 작업이 갖는다. 겹치지 않는다. 다른 작업의 파일을 바꿔야 하면 Coordinator에 보고한다. R2: 루트 빌드 파일·check-architecture.sh·tests/integration/CMakeLists.txt는 R2-T01, `src/fs/**`는 R2-T00 → R2-T02, `src/his/**`는 R2-T04 → R2-T05, `src/ui/**`·`src/main.cpp`·`tests/ui/**`·`scripts/e2e-*.sh`는 R2-T09 → R2-T10 → R2-T11 순서로 넘겨받는다(R2-T00은 ui.cpp 정렬 함수와 interaction.py 정렬 묶음만). 같은 파일을 두 작업이 동시에 갖지 않는다.
+
+R3 의존 순서: {R3-T00, R3-T01, R3-T02, R3-T03, R3-T04 병렬} → {R3-T05(T00 뒤), R3-T06, R3-T07, R3-T08(T01 뒤) 병렬} → R3 화면 시안 승인 → R3-T09 → R3-T10 → R3-T11. R3-T12는 선택 과제로 따로 정한다. ui 작업 셋은 같은 ui 파일을 쓰므로 순서대로 한다. 독립 QA는 R3 전체를 묶어 한 번 한다. 새 시스템 패키지는 없다. WAITING은 선행 디자인을 기다리는 BLOCKED와 같은 뜻이며 시안 승인 뒤 Coordinator가 READY로 올린다.
+
+R3 파일 소유권: 루트 빌드 파일·check-architecture.sh·tests/test_architecture.cpp·tests/integration/CMakeLists.txt는 R3-T01, `src/his/**`는 R3-T00 → R3-T05, `src/fs/**`는 R3-T03(`keep_both_name` 공개만), `src/search/**`는 R3-T02, `src/trash/**`는 R3-T03, `src/diff/**`는 R3-T04, `src/disk/**`는 R3-T06, `src/pre/**`는 R3-T07, `src/dev/**`는 R3-T08, `src/ui/**`·`src/main.cpp`·`tests/ui/**`·`scripts/e2e-*.sh`는 R3-T09 → R3-T10 → R3-T11. 모듈 테스트 디렉터리와 `tests/integration/test_<m>_*.cpp`는 해당 모듈 작업이 갖는다.
 
 ## R0-001 빌드·테스트 하네스 (C, 대체됨)
 
@@ -649,3 +666,304 @@ R2 의존 순서: {R2-T00, R2-T01 병렬} → {R2-T02(T00 뒤), R2-T03, R2-T04, 
 - 목표: 미감시 폴더가 백그라운드로 목록을 다시 읽을 때 스크롤 위치, 커서, 선택을 유지한다.
 - 수용: ui-interaction "unwatched refresh preserves scroll position, selection and keyboard cursor" PASS. 휴지통 실패 띠 테스트의 클릭 타이밍도 보정했다(테스트만 수정).
 - 상태: VERIFY (병합 후 make verify 0, ui-interaction 3/3 0. integration·stress·benchmark 0과 tsan 10/10은 앱 코드가 같은 3177336에서 확인)
+
+## R3 공통 (2026-11-30)
+
+- 범위는 사용자 결정(PROGRESS 결정 기록 "R3 범위")과 docs/PRD.md §3. 새 시스템 패키지 없는 MVP다. 계약은 DESIGN 인터페이스 §7~§11 "R3 추가", §12 disk·§13 pre·§14 dev, 이벤트 §10 R3 항목, 스레드·메모리·데이터 모델 R3 항목, DB §9, ADR-0010, 테스트 규칙은 TESTING §9.
+- 모든 파일 테스트는 임시 디렉터리 안, HOME·XDG_*는 임시 경로. his 테스트는 `Options::data_dir`도 임시 경로. dev 실행 테스트는 `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`.
+- R3 화면 시안: 루트 DESIGN.md에는 아직 R3 화면(검색 조건, 휴지통 복원 위치·충돌, 타임라인·체크포인트, 바이너리 비교, 디스크 사용량·분석·treemap, CSV·HEX·이미지 미리보기, Quick Look, Git 상태·로그·프로젝트 칩·편집기 메뉴)이 없다. 사용자가 Impeccable로 루트 DESIGN.md에 R3 화면을 더하고 승인하기 전에는 R3-T09~T11을 시작하지 않는다. 에이전트는 루트 DESIGN.md, PRODUCT.md, `.impeccable/`, `docs/design/prototype/`을 수정하지 않는다.
+- 게이트 표기는 R2 공통과 같다. 병합 전 `make verify`.
+
+## R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2)
+
+- Task ID / 요구사항 ID: R3-T00 / docs/qa/r2-qa-report.md R2-N2(Low), HIS-005 기준 스냅샷, SRS HIS 공통 계약
+- 상태: READY
+- 목표: `src/his/his.cpp`의 기준 스냅샷 순회를 `std::filesystem::recursive_directory_iterator`에서 dirfd 명시 스택 순회(`openat(O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`, `fstatat(AT_SYMLINK_NOFOLLOW)`)로 바꾼다. 오류 규칙은 DESIGN 인터페이스 §8 R3 추가 마지막 항목(ADR-0010 결정 4): EACCES·EPERM·ENOENT·ENOTDIR은 그 항목만 건너뜀, 그 밖의 오류는 그 하위만 건너뛰고 계속, 하나라도 있었거나 root를 열지 못했으면 gaps SCAN_INCOMPLETE(kind 4) 행. 한도·조회 번갈아 처리·제외 경로 동작은 그대로.
+- 제외 범위: 스키마 v2(R3-T05), 캡처 규칙 변경, 화면.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R3 계약 커밋
+- 선행 작업: R3 계약 (완료)
+- 허용 파일: `src/his/**`(his.hpp 공개 선언 제외, `his_testing.hpp` 입구 추가 허용), `tests/his/**`, `tests/integration/test_his_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §8(R3 추가), 이벤트 §10, DB §3·§6, ADR-0009, ADR-0010, docs/qa/r2-qa-report.md R2-N2
+- 수용 조건 (Given/When/Then):
+  - Given 루트 아래 a/(파일 3개), b/(파일 3개), c/(파일 3개)와 순회 중 디렉터리를 연 직후 부르는 테스트 훅, When 훅이 b를 지우고 scan_root, Then a·c의 파일 6개가 BASELINE을 받고 gaps에 SCAN_INCOMPLETE 행이 없다(사라진 것은 오류 아님).
+  - Given 훅이 b 열기에 EIO를 주입, Then a·c 파일은 BASELINE, b 아래는 없음, gaps에 root의 SCAN_INCOMPLETE 행 1개(시작·끝 시각 채움), 그 뒤 load_history(a의 파일)의 gap_after_latest가 R2 규칙대로 계산된다.
+  - 권한 000 하위 디렉터리(root면 skip) → 나머지 BASELINE, gap 없음. 디렉터리 링크 루프 → 끝남, 링크 아래 BASELINE 없음.
+  - root가 scan_root 직후 사라짐 → 크래시·예외 없음, SCAN_INCOMPLETE 1개.
+  - baseline_max_files 한도 멈춤 → gap 없음(R2와 같음). R2 기준 스냅샷 테스트(2만 파일 순회 중 조회 1초 안 포함) 전부 통과.
+- 필수 테스트 / 게이트: G1~G6, G8(기준 스냅샷 2만 파일 재측정, R2 수치와 비교 기록)
+- 예상 위험 / 차단 조건: 명시 스택 순회는 깊이마다 fd 하나라 깊은 트리에서 fd가 늘어난다(깊이 256 상한, 넘으면 그 하위 건너뜀과 SCAN_INCOMPLETE). his.cpp의 `namespace disk = std::filesystem` 별칭은 R3의 `filescope::disk`와 이름이 겹치므로 이 작업에서 별칭을 없애거나 이름을 바꾼다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T01 R3 빌드 기반
+
+- Task ID / 요구사항 ID: R3-T01 / R3 모듈 빌드·의존 검사 (ARCHITECTURE §1·§3·§6, ADR-0010)
+- 상태: READY
+- 목표: 루트 CMake의 src·tests 모듈 목록을 `core job fs mon nav dash diff his search trash disk pre dev ui`로 늘린다(디렉터리가 있을 때만 add_subdirectory 유지). 새 `pkg_check_modules`는 없다. check-architecture.sh에 ARCHITECTURE §1 R3 행(disk·pre·dev 금지 include)을 더하고, 기존 모듈 행의 금지 목록에 `disk/`, `pre/`, `dev/`를 더한다(ui만 허용). src 전체의 셸 실행 패턴(`system(`, `popen(`, `g_spawn_command_line_`, `spawn_command_line_`, `"/bin/sh"`, `"sh", "-c"`)과 `git2.h` include를 거부하는 규칙을 더한다. pre가 gdk-pixbuf·sigc++ 신호를 include하면 거부한다.
+- 제외 범위: 모듈 구현, 각 모듈 CMakeLists.txt(모듈 작업 소유), ui 링크(`src/ui/CMakeLists.txt`는 R3-T09~T11).
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R3 계약 커밋
+- 선행 작업: R3 계약 (완료)
+- 허용 파일: `CMakeLists.txt`(루트), `scripts/check-architecture.sh`, `tests/test_architecture.cpp`, `tests/integration/CMakeLists.txt`(필요할 때만), `Makefile`(필요할 때만, 대상 이름·의미 유지)
+- 변경 금지: `src/**`, 모듈 테스트, `tests/support/**`, docs, harness, 디자인 파일
+- 참조 계약: ARCHITECTURE §1~§4·§6, ENGINEERING 빌드·의존성, ADR-0004, ADR-0010, TESTING §9
+- 수용 조건 (Given/When/Then):
+  - Given 현재 트리(disk·pre·dev 디렉터리 없음), When `make build test architecture`, Then 0이고 기존 테스트 전부 통과.
+  - Given 임시 사본에서 src/disk가 `gtkmm.h`, src/disk가 `fs/fs.hpp`, src/pre가 `gdk-pixbuf/gdk-pixbuf.h`, src/pre가 `diff/diff.hpp`, src/dev가 `git2.h`, src/dev가 `job/job.hpp`, src/his가 `disk/disk.hpp`, src/search가 `pre/pre.hpp`를 include, When check-architecture.sh, Then 각각 비0(test_architecture.cpp 사례로 추가). src/ui의 `disk/disk.hpp`·`pre/pre.hpp`·`dev/dev.hpp`는 통과.
+  - 임시 사본의 src/dev에 `popen(`, `system(`, `g_spawn_command_line_sync`, `Glib::spawn_command_line_async`, `{"sh", "-c"` → 각각 비0. 주석·문자열 안의 낱말 system(예: "file system")은 오탐하지 않는다(정규식이 호출 형태만 잡는지 사례로 확인).
+  - 임시 사본에 최소 `src/disk/CMakeLists.txt`(`filescope_disk` 정적 라이브러리, 빈 cpp)를 두면 configure가 그 모듈을 포함한다.
+- 필수 테스트 / 게이트: G1, G2, G4, G5, `make verify`
+- 예상 위험 / 차단 조건: 셸 실행 패턴이 기존 코드(R1 FS-003 기본 앱 실행 등)에 걸리면 위반 위치를 보고하고 규칙을 넓히지 않는다(기존 코드가 argv 실행이면 통과해야 한다).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T02 search 조건 확장
+
+- Task ID / 요구사항 ID: R3-T02 / SRC-002(재시작 규칙), SRC-005, SRC-006, SRC-007, SRC-008, SRC-009, SRC-012
+- 상태: READY
+- 목표: DESIGN 인터페이스 §10 "R3 추가"대로 Query에 name_mode·크기·날짜·내용 조건을, Summary에 content_skipped를 더하고 start 검증, 검사 순서, 내용 검사, 스레드별 패턴 컴파일을 구현한다. R2 동작(SUBSTRING, 조건 없음)은 그대로다.
+- 제외 범위: 색인·FTS·이벤트 동기화(SRC-013~015), 권한·소유자 조건(SRC-010/011), 내용 일치 줄 위치·문맥, 300ms 입력 대기(ui, R3-T09), 화면.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R3 계약 커밋
+- 선행 작업: R3 계약 (완료)
+- 허용 파일: `src/search/**`, `tests/search/**`, `tests/integration/test_search_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §10(R3 추가 포함), 스레드 §1~§5(R3), 메모리 §4(R3), SRS 검색 공통 계약, TESTING §9
+- 수용 조건 (Given/When/Then): LC_ALL=C.UTF-8.
+  - SRC-007: Given Notes.md, notes.txt, other.md, `a[1].md`, When GLOB "*.MD", Then Notes.md, other.md, `a[1].md`(대소문자 무시, 이름 전체 맞춤). GLOB "note?.txt" → notes.txt. GLOB 빈 text → FAILED.
+  - SRC-006: REGEX `^n.*s\.(md|txt)$` → Notes.md, notes.txt. REGEX `[` → start가 FAILED, signal_done 없음. REGEX `(a+)+$`와 이름이 a 30개 뒤 b인 파일 → 검색이 끝나고(맞지 않음) 다른 결과는 정상.
+  - SRC-008: 크기 0, 10, 1000, 1MiB 파일과 디렉터리 → min 10, max 1000 → 10·1000 파일만, 디렉터리 없음. min > max → FAILED.
+  - SRC-009: mtime을 `utimensat`로 정한 파일 셋 → after/before 경계(after 포함, before 제외) 정확. after ≥ before → FAILED.
+  - SRC-005: content "Hello" → "say hello world"가 든 UTF-8 파일만. NUL 포함·비 UTF-8·content_max_file_bytes 초과 파일은 결과에 없고 content_skipped에 셈. FIFO는 막히지 않고 건너뜀(정규 파일이 아니라 content_skipped에 세지 않음).
+  - SRC-012: GLOB "*.md" + min_size 5 + content "x" → 세 조건 모두 맞는 파일만. 내용은 앞 조건을 통과한 파일만 읽는다(`search_testing.hpp` 카운터 등 테스트 입구로 읽은 파일 수 확인).
+  - SRC-002 재시작: 내용 검색 진행 중 start 재호출 → 이전 id CANCELLED가 먼저, 새 결과만 새 id. 1만 파일 내용 검색 중 cancel → 1초 안 CANCELLED.
+  - R2 search 테스트 전부 통과.
+- 필수 테스트 / 게이트: G1~G6, G8(1만 파일 내용 검색 시간 기록)
+- 예상 위험 / 차단 조건: glibmm `Glib::Regex::match`는 match limit 실패를 false로만 알릴 수 있다. 테스트는 "끝나고 크래시 없음"만 판정한다. `g_pattern_match`는 UTF-8 문자열 기준이라 casefold한 표시 이름을 넘긴다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T03 trash 지정 위치 복원·충돌 정책
+
+- Task ID / 요구사항 ID: R3-T03 / TRASH-004, TRASH-007(거르기), TRASH-008, TRASH-011
+- 상태: READY
+- 목표: DESIGN 인터페이스 §11 "R3 추가"대로 `trash::find_conflicts`, `trash::restore_to`, `trash::filter_items`와 `fs::keep_both_name`(기존 내부 KEEP_BOTH 이름 함수를 공개로 옮김)을 구현한다. 기존 `trash::restore`는 restore_to로 위임해도 되고 동작은 그대로다.
+- 제외 범위: 다른 마운트 휴지통(E-13), 자동 정리·용량 제한·보호 파일(TRASH-009/010/012), 화면.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R3 계약 커밋
+- 선행 작업: R3 계약 (완료)
+- 허용 파일: `src/trash/**`, `tests/trash/**`, `tests/integration/test_trash_*.cpp`, `src/fs/fs.hpp`(`keep_both_name` 선언 추가만), `src/fs/**`의 KEEP_BOTH 이름 함수 이동 부분, `tests/fs/**`(keep_both_name 테스트 추가만)
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, fs의 다른 동작, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §2·§3·§11(R3 추가 포함), SRS 휴지통 공통 계약, ENGINEERING 보안 §2·§4, freedesktop Trash 규격
+- 수용 조건 (Given/When/Then): HOME·XDG_DATA_HOME은 임시 경로.
+  - keep_both_name: dir에 `x.txt` 없음 → `x.txt`, 있음 → `x (1).txt`, `x (1).txt`도 있음 → `x (2).txt`, 확장자 없는 `README` → `README (1)`. 기존 copy·move KEEP_BOTH 테스트 전부 통과.
+  - TRASH-004: a.txt를 버린 뒤 restore_to({id, target_dir=D}, FAIL) → D/a.txt 생성(같은 내용·모드), 원래 위치에는 없음, files/·info/에서 사라짐. target_dir가 상대 경로·없는 경로·파일 → 제출 전 Error. info_missing 항목은 target_dir 없으면 NOT_FOUND, 있으면 D/<id>로 복원.
+  - TRASH-011: 원래 위치에 같은 이름이 있을 때 find_conflicts가 그 id를 돌려줌. FAIL → 항목 EXISTS, 양쪽 불변. SKIP → skipped, 휴지통 항목 유지. KEEP_BOTH → `a (1).txt`로 복원, 기존 a.txt 불변. OVERWRITE(NONE) → 제출 전 NOT_CONFIRMED. OVERWRITE(CONFIRMED) → 기존 a.txt가 휴지통으로 들어가고(목록에 새 항목) 복원 항목이 a.txt가 됨, 영구 삭제 없음. 기존 대상이 디렉터리이고 복원 항목이 파일 → IS_DIRECTORY, 양쪽 불변.
+  - OVERWRITE에서 기존 대상의 fs::trash가 실패(R2-F05 다른 장치 사전 실패 경로, 테스트 훅으로 장치 비교 대체 가능) → 항목 오류, 양쪽 불변.
+  - 3개 중 1개 실패 → FAILED(PARTIAL), 나머지 복원. 보호 경로 target_dir(`/usr`) → PROTECTED_PATH, 쓰기 시도 없음.
+  - TRASH-007/008 filter_items: 글자 "REPORT"로 report.pdf·old-report.txt가 걸러짐(casefold), 원래 경로 일부로도 맞음, 비 UTF-8 이름 크래시 없음. deleted_after/before 경계(after 포함, before 제외), 범위가 있으면 deleted_at_us 없는 항목 빠짐. 입력 순서 유지.
+  - R2 trash 테스트 전부 통과.
+- 필수 테스트 / 게이트: G1~G6
+- 예상 위험 / 차단 조건: keep_both_name을 고른 뒤 renameat2(NOREPLACE) 사이 경쟁은 EEXIST면 다시 고르는 것으로 처리한다(최대 100회, 넘으면 EXISTS). fs 공개 선언 추가는 이 함수 하나뿐이다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T04 diff compare_binary
+
+- Task ID / 요구사항 ID: R3-T04 / HIS-010(바이너리 비교 계산)
+- 상태: READY
+- 목표: DESIGN 인터페이스 §9 "R3 추가"의 `diff::compare_binary`를 구현한다. 같은 위치 바이트 비교, merge_gap 병합, max_ranges 자르기. GTK·파일 I/O·스레드 없음.
+- 제외 범위: 삽입·삭제 정렬(bsdiff류), HEX 서식(pre, R3-T07), 화면.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R3 계약 커밋
+- 선행 작업: R3 계약 (완료)
+- 허용 파일: `src/diff/**`, `tests/diff/**`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §9(R3 추가 포함), 메모리 §4(R3)
+- 수용 조건 (Given/When/Then):
+  - 같은 입력 → changed_bytes 0, ranges 비어 있음, first_difference nullopt. 둘 다 빈 입력도 같음.
+  - 1KiB 입력의 오프셋 100 한 바이트만 다름 → ranges {100,1}, changed_bytes 1, first_difference 100.
+  - 오프셋 10과 15가 다름(사이 같은 바이트 4개, merge_gap 8) → 구간 1개 {10,6}, changed_bytes 2. merge_gap 3 → 구간 2개.
+  - 길이만 다름(앞 100바이트 같고 after가 50바이트 더 김) → ranges 비어 있음, first_difference 100, old/new_size 정확.
+  - 떨어진 차이 300곳, max_ranges 256 → ranges 256개(오프셋 순), range_count 300.
+  - 성질: 무작위 입력 200쌍에서 ranges 밖 공통 구간 바이트는 모두 같고 changed_bytes는 직접 센 값과 같다.
+  - 8MiB 두 입력 비교 시간 기록(100ms 목표, 판정 아님).
+- 필수 테스트 / 게이트: G1, G2, G4, G5
+- 예상 위험 / 차단 조건: 없음.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T05 his 타임라인·이름 추적·체크포인트 (DB v2)
+
+- Task ID / 요구사항 ID: R3-T05 / HIS-002, HIS-003, HIS-006, HIS-015, NFR-014(migration 중 강제 종료)
+- 상태: READY (R3-T00 병합 뒤 착수)
+- 목표: DB §9 스키마 v2 migration(채우기 포함), 이벤트 §10 R3 기록 규칙(renames 행, files.moved_to), DESIGN 인터페이스 §8 "R3 추가"의 load_timeline_async, create/list/delete_checkpoint_async, restore_to_async, FileHistory::previous_paths와 load_history_async의 이름 사슬, list_deleted_async의 moved_to 제외, DB §6의 renames·체크포인트 정리.
+- 제외 범위: 디렉터리 스냅샷·복원(HIS-013/014), 스냅샷(HIS-004), 체크포인트의 버전 고정, 화면.
+- 기준 브랜치 / SHA: R3-T00 통합 커밋
+- 선행 작업: R3-T00
+- 허용 파일: `src/his/**`, `tests/his/**`, `tests/integration/test_his_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §8(R3 추가 포함), 이벤트 §10, 스레드 §1~§5, 메모리 §4(R3), 데이터 모델 R3, DB §3·§4·§6·§9, ADR-0009, ADR-0010, TESTING §8·§9
+- 수용 조건 (Given/When/Then): 통합 테스트는 R2-T05처럼 실제 `mon::Watcher`와 History를 ui 순서로 잇는다.
+  - migration: TESTING §9 v1→v2 항목 전부(채우기, 제외 경로 행 없음, versions·blobs 불변, v3 거부, 트랜잭션 중 `_exit` 뒤 재시도). 새 DB는 v0→v1→v2를 거쳐 user_version 2.
+  - HIS-015: Given notes.md v1 "a", v2 "b", When 외부 `mv notes.md doc.md` 뒤 doc.md를 "c"로 씀, Then load_history(doc.md)의 versions는 doc.md의 AUTO "c"와 notes.md의 v1·v2(최신 먼저), previous_paths = {notes.md}. list_deleted(부모)에 notes.md 없음. restore_to_async(notes.md의 v1, doc.md, CONFIRMED) → doc.md 내용 "a", PRE_RESTORE는 doc.md 경로. 사슬 밖 버전 id → NOT_FOUND, 파일 불변.
+  - 디렉터리 이름 변경: d1/x.txt 버전 뒤 `mv d1 d2` → load_history(d2/x.txt)에 d1/x.txt 버전 포함. 사슬 a→b→a 순환 → 멈춤, 크래시 없음. 깊이 33 사슬 → 32단계까지만.
+  - 편집기 저장(`.goutputstream-x` → notes.md rename) → renames 행 없음, 사슬 없음.
+  - `mv a.txt b.txt`로 이미 버전 있는 b.txt를 덮어씀 → b.txt 이력에 b의 이전 버전과 a의 버전이 모두 보이고 번호 충돌 없음(각자 자기 경로 번호).
+  - HIS-002: 파일 하나의 이벤트·버전·gap이 시간순(최신 먼저), 같은 시각 순서 규칙, limit 3 → 3개와 truncated, until_us로 다음 페이지 이어짐(겹침·빠짐 없음). limit 0·5001 → FAILED.
+  - HIS-003: subtree=true로 d 아래 파일 둘의 이벤트·버전이 함께, `/a/b`가 `/a/bc`를 포함하지 않음. since_us 경계 포함.
+  - HIS-006: create_checkpoint(root, "릴리스 전") → list에 1개, 생성 직전 300ms 안에 쓴 파일의 AUTO 버전이 체크포인트 시각보다 앞선다(대기 캡처 먼저 처리). 타임라인에 CHECKPOINT 항목. label 빈 문자열·201바이트·비 UTF-8 → FAILED. 101번째 생성 → 가장 오래된 것 삭제. delete 없는 id → NOT_FOUND.
+  - 정리: renames 5만 초과 → 오래된 것부터 삭제, 버전 불변.
+  - 강제 종료(NFR-014): R2 SIGKILL 20회 시험을 v2 스키마와 이름 변경 이벤트를 섞어 다시 실행, 불변식 동일.
+  - 수명 (E10): 타임라인 조회·체크포인트 생성과 이벤트 기록을 섞다가 shutdown → 반환 후 슬롯·신호 없음, ASan·TSan 오류 없음.
+  - R2 his 테스트 전부 통과(이름 변경이 없으면 load_history 결과는 R2와 같다).
+- 필수 테스트 / 게이트: G1~G6, G8(20만 이벤트 DB에서 subtree 타임라인 조회 시간 기록)
+- 예상 위험 / 차단 조건: 이름 사슬 조회가 깊으면 쿼리가 늘어난다(깊이 32 상한). renames 채우기를 SQL만으로 못 거르면 같은 트랜잭션에서 행을 읽어 `is_excluded`로 거른다. R2 앱이 v2 DB를 열면 이력이 꺼진다(DB §9, 되돌리기 미지원).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T06 disk
+
+- Task ID / 요구사항 ID: R3-T06 / DISK-001, DISK-003, DISK-004(배치), DISK-006, DISK-007, DISK-008, DISK-010, DISK-011, DISK-014
+- 상태: READY (R3-T01 병합 뒤 착수)
+- 목표: `src/disk`를 DESIGN 인터페이스 §12대로 만든다: `usage`(statvfs), `Analyzer`(worker 1개, start·cancel·progress 10Hz·done 1회), 순회·집계 규칙(ADR-0010 결정 4: openat/NOFOLLOW, 마운트 경계 안 넘음, 논리·할당 크기, (dev, ino) 하드 링크 1회, 빈 파일·빈 폴더·끊어진 링크, 상위 N, 확장자), `layout_treemap`(squarified), `disk_testing.hpp`, `src/disk/CMakeLists.txt`(`filescope_disk`).
+- 제외 범위: sunburst·오래된 파일·중복·캐시 분석(DISK-005/009/012/015), 파티션 목록(DISK-002), 결과 저장·추적, 삭제 등 쓰기, 그리기(ui), 화면.
+- 기준 브랜치 / SHA: R3-T01 통합 커밋
+- 선행 작업: R3-T01
+- 허용 파일: `src/disk/**`, `tests/disk/**`, `tests/integration/test_disk_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §0·§1·§12, 스레드 §1~§5(R3), 메모리 §4(R3), SRS 디스크 공통 계약, ENGINEERING 보안 §1, ADR-0008, ADR-0010, TESTING §9
+- 수용 조건 (Given/When/Then): 기대값은 테스트가 lstat으로 따로 계산한다.
+  - DISK-001: usage(임시 디렉터리) 값이 테스트가 부른 statvfs와 같고 available ≤ free ≤ total. 상대 경로 → INVALID_PATH, 없는 경로 → NOT_FOUND.
+  - 크기: 4KiB 파일(logical 4096, allocated ≥ 4096), sparse 10MiB(logical 10MiB, allocated < 1MiB), 빈 파일(0, 0). nodes[0].size가 직접 합과 같다. 디렉터리·링크 자체 크기는 들어가지 않는다.
+  - 하드 링크: 1MiB 파일과 같은 디렉터리·다른 디렉터리 링크 2개 → files 1, logical 1MiB, hardlinks_deduplicated 2. 디렉터리 노드 합계도 처음 만난 경로 쪽에만 들어간다.
+  - 마운트 경계: `disk_testing.hpp`로 하위 m의 st_dev를 바꾸면 m 아래 크기가 없고 mount_points에 m. 링크 루프(`ln -s .. loop`)는 따라가지 않고 끝남.
+  - DISK-010/011/014: 빈 파일 2개, 빈 폴더 1개(빈 폴더만 담은 폴더는 빈 폴더 아님), 대상 없는 링크·루프 링크 → 각 목록과 count 정확, max_listed 1이면 목록 1개·count는 실제 수.
+  - DISK-006: TESTING §9 확장자 사례(`.bashrc` 없음, `a.TAR.GZ` → "gz", 17바이트 확장자 없음) 집계와 metric 내림차순.
+  - DISK-007/008: 크기가 다른 파일 60개, top_n 50 → 상위 50개 내림차순, metric LOGICAL·ALLOCATED가 sparse 파일 순위를 다르게 매김. largest_dirs는 root 제외, 깊이 제한 없음.
+  - DISK-003/004: tree_depth 1이면 nodes는 root와 바로 아래 디렉터리만, 더 깊은 크기는 부모 합에 포함. max_nodes 초과도 같은 규칙. layout_treemap: 칸이 서로 겹치지 않고 기준 사각형 안, 각 칸 넓이 / 전체 넓이가 자식 크기 / 부모 크기와 1% 안에서 같음, 크기 0 자식 제외, min_area 미만 제외, 범위 밖 node → 빈 결과. 평균 가로세로 비가 단순 분할(slice)보다 나쁘지 않음.
+  - 오류: 권한 000 하위(root면 skip) → denied, 나머지 정상. 디렉터리 연 직후 훅이 하위를 지움 → 크래시 없음, errors 0. EIO 주입 → errors 1, 계속.
+  - 취소·수명: 10만 파일 분석 중 cancel → 1초 안 CANCELLED 1회, 진행 중 start → 이전 CANCELLED 먼저. 분석 중 소멸 → 신호 없음, ASan·TSan 오류 없음. progress 초당 10회 이하.
+- 필수 테스트 / 게이트: G1~G6, G8(1만·10만 파일 분석 시간과 RSS 증가 기록)
+- 예상 위험 / 차단 조건: WSL /tmp(ext4)의 st_blocks는 실제 Ubuntu와 같지만 drvfs(/mnt/c)는 다르다. 테스트 fixture는 /tmp 아래에 둔다. btrfs 압축·reflink는 반영하지 않는다(E-17).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T07 pre
+
+- Task ID / 요구사항 ID: R3-T07 / PRE-009(CSV 파서), PRE-010(HEX 서식), PRE-004·PRE-015의 바이트 읽기 기반
+- 상태: READY (R3-T01 병합 뒤 착수)
+- 목표: `src/pre`를 DESIGN 인터페이스 §13대로 만든다: `read_window`, `parse_csv`(RFC 4180 + 관용), `format_hex`(xxd 기본 형식), `src/pre/CMakeLists.txt`(`filescope_pre`). 파싱·서식은 순수 함수다.
+- 제외 범위: 이미지 디코드·Quick Look 창(ui, R3-T11), HEX 편집(PRE-011), Markdown·JSON·XML(PRE-006~008), 코드 강조(PRE-002, R3-T12).
+- 기준 브랜치 / SHA: R3-T01 통합 커밋
+- 선행 작업: R3-T01
+- 허용 파일: `src/pre/**`, `tests/pre/**`(골든 파일 `tests/pre/golden/**` 포함)
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §13, 메모리 §4(R3), SRS 미리보기 공통 계약, TESTING §9(골든 테스트)
+- 수용 조건 (Given/When/Then):
+  - parse_csv: TESTING §9 CSV 골든 사례마다 rows·columns·truncated·error_record가 사람이 쓴 expected와 같다. 입력 `a,"b,c","d""e"` CRLF `f,"g` LF `h",i` → 행 2개: [a] [b,c] [d"e] / [f] [g LF h] [i]. 닫는 따옴표 뒤 글자가 있는 3번째 레코드 → error_record 3, rows 2개. 비 UTF-8 → NOT_SUPPORTED. delimiter `"` → FAILED. '\t' 구분자 TSV 사례.
+  - 잘림: 10001행 → rows 10000, truncated. 300열 → 256열, truncated. 70KiB 필드 → 64KiB 이하에서 UTF-8 글자 경계로 잘림, truncated.
+  - format_hex: TESTING §9 HEX 골든 사례 전부 일치. 16바이트 `#include <stdio.`(base 0) → `00000000: 2369 6e63 6c75 6465 203c 7374 6469 6f2e  #include <stdio.` + 줄바꿈. 5바이트 사례는 hex 부분이 꽉 찬 줄과 같은 폭으로 공백 채움. base_offset 0xfffffff0에서 두 번째 줄 오프셋이 `100000000`. bytes_per_line 0·65, group_bytes 0 → FAILED. `xxd`가 있으면 기본 옵션 사례 교차 확인(없으면 그 검사만 NOT_RUN).
+  - read_window: 1MiB 파일 offset 1000, max 4096 → 4096바이트, file_size 1MiB, 내용 일치. offset ≥ 크기 → 빈 성공. max 4MiB+1 → TOO_LARGE. 디렉터리·FIFO(막히지 않음)·링크 → NOT_SUPPORTED. 권한 000 → PERMISSION_DENIED(root면 skip).
+  - 무작위 바이트 1만 개 입력에서 parse_csv·format_hex가 크래시·UB 없음(ASan·UBSan).
+- 필수 테스트 / 게이트: G1, G2, G4, G5
+- 예상 위험 / 차단 조건: 골든 expected를 구현 출력으로 만들지 않는다(QA 확인 항목).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T08 dev
+
+- Task ID / 요구사항 ID: R3-T08 / DEV-004, DEV-005, DEV-006, DEV-008, DEV-012, DEV-013
+- 상태: READY (R3-T01 병합 뒤 착수)
+- 목표: `src/dev`를 DESIGN 인터페이스 §14대로 만든다: `find_git_root`(위로 찾기, 마운트 경계에서 멈춤), `find_git`, `parse_status_v2`·`parse_log`(순수), `status_async`·`log_async`(`Gio::Subprocess` argv, 고정 인자·환경, 10초·16MiB 한도, 취소 시 SIGKILL, 파싱은 메인 밖), `detect_project`, `find_editors`·`open_in_editor`, `src/dev/CMakeLists.txt`(`filescope_dev`). 셸을 쓰지 않고 git이 없으면 NOT_SUPPORTED.
+- 제외 범위: 터미널(DEV-001~003), git Diff·worktree·gitignore(DEV-007/009/010/011), 빌드 실행·로그 tail(DEV-014/015), 쓰기 git 명령(commit, checkout 등), libgit2, 화면.
+- 기준 브랜치 / SHA: R3-T01 통합 커밋
+- 선행 작업: R3-T01
+- 허용 파일: `src/dev/**`, `tests/dev/**`(골든 `tests/dev/golden/**` 포함), `tests/integration/test_dev_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §0·§1·§14, 스레드 §1~§5(R3), 메모리 §4(R3), SRS 개발 도구 공통 계약, ENGINEERING 보안, ADR-0010, TESTING §9
+- 수용 조건 (Given/When/Then):
+  - DEV-004: 임시 repo/.git 디렉터리와 repo/a/b → find_git_root(repo/a/b) = repo. `.git`이 "gitdir: ..." 파일인 worktree 형태도 찾음. `.git` 없는 트리 → nullopt. 마운트 경계 멈춤은 `dev_testing.hpp` 장치 덮어쓰기 입구로 확인. 상대 경로 → INVALID_PATH.
+  - 파서: TESTING §9 dev 골든 전부. 공백·비 UTF-8 경로 바이트 보존, 타입 2의 origPath, detached(head 빈 문자열, detached true), initial(oid 빈 문자열), upstream 없음(ahead nullopt), `branch.ab +3 -1`, 잘린 레코드·모르는 첫 글자 → FAILED. log 0x1E·0x1F 분리, 제목에 공백·탭, 빈 출력 → 빈 목록, 필드 3개 → FAILED.
+  - DEV-005/006 실행(git 있을 때): 임시 저장소(`git init -b main`)에서 커밋 1개, 파일 수정·추가(staged)·추적 안 함·이름 변경(`git mv`) → status_async 항목과 Change 값이 기대와 같고 branch.head = main. detached checkout → detached.
+  - DEV-008: 커밋 3개 → log_async 최신 먼저 3개, max_count 2 → 2개, path 지정 → 그 파일을 바꾼 커밋만. max_count 0·10001 → FAILED.
+  - 오류: PATH를 빈 디렉터리로 → status·log NOT_SUPPORTED, find_git_root·detect_project는 그대로 동작. 저장소 아닌 곳 → FAILED(stderr 첫 줄). 취소 → CANCELLED, 자식 프로세스 남지 않음(`/proc`로 확인). 10초 한도는 테스트 입구로 한도를 줄이고 느린 가짜 git(PATH 앞 임시 스크립트, 테스트 fixture)으로 FAILED "timeout". 16MiB 한도도 가짜 git으로 TOO_LARGE.
+  - 보안: TESTING §9의 셸 문자 경로 저장소에서 status 성공·`pwned` 없음. 저장소 설정 `core.fsmonitor`가 표지 파일을 만드는 명령이어도 실행되지 않음. 부모 환경의 `GIT_DIR`이 다른 저장소를 가리켜도 결과는 repo_root 기준.
+  - DEV-013: CMakeLists.txt + package.json → {CMAKE, NODE}, 표지 없음 → 빈 목록, 하위 폴더의 표지는 보지 않음.
+  - DEV-012: PATH에 가짜 `code` 스크립트(받은 argv를 파일에 씀) → find_editors에 code, open_in_editor("code", 공백 든 절대 경로) → 스크립트가 argv 2개(경로 하나)로 받음. 없는 id → NOT_FOUND. 상대 경로 → INVALID_PATH.
+  - 수명: status_async 진행 중 Cancellable 취소와 함께 테스트 종료 → 슬롯 1회(CANCELLED), ASan·TSan 오류 없음.
+- 필수 테스트 / 게이트: G1~G6
+- 예상 위험 / 차단 조건: WSL Ubuntu-24.04에 git이 없으면 실행 테스트는 NOT_RUN 사유를 기록한다(파서·NOT_SUPPORTED 테스트는 돌아야 한다). 가짜 git·편집기 스크립트는 테스트 임시 디렉터리에만 만든다(테스트 fixture 파일이며 src 셸 금지 규칙과 무관). `dev_testing.hpp`의 형태는 구현 작업이 정한다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T09 ui 검색·휴지통·이력 화면
+
+- Task ID / 요구사항 ID: R3-T09 / SRC-002, SRC-005~009, SRC-012, TRASH-004, TRASH-007, TRASH-008, TRASH-011, HIS-002, HIS-003, HIS-006, HIS-010, HIS-015의 화면
+- 상태: WAITING (루트 DESIGN.md R3 화면 시안 승인 대기)
+- 목표: DESIGN 인터페이스 §7 "R3 추가"의 실시간 검색·검색 조건, 휴지통 삭제 시각 열·거르기·다른 위치 복원·충돌 선택, 타임라인(파일·폴더·이전 이름), 이전 이름 버전 되돌리기, 체크포인트 만들기·목록·비교, 바이너리 비교 표시를 만든다. `src/ui/CMakeLists.txt`에 pre 링크(HEX 표시).
+- 시각 기준: 사용자가 승인한 루트 DESIGN.md R3 화면(아직 없음). 승인 전에는 착수하지 않는다.
+- 제외 범위: 디스크 화면(R3-T10), 미리보기·개발 도구(R3-T11), 내용 일치 줄 표시.
+- 기준 브랜치 / SHA: R3-T02~T05, T07 통합 커밋
+- 선행 작업: R3-T02, R3-T03, R3-T04, R3-T05, R3-T07, R3 화면 시안 승인
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §7(R2·R3 추가)·§8~§11(R3 추가)·§13, 이벤트 §10, 스레드 §4, ENGINEERING 접근성·보안 §4
+- 수용 조건 (Given/When/Then): Xvfb, HOME·XDG 임시 경로.
+  - SRC-002: 검색 칸에 한 글자씩 "note" 입력 → 마지막 입력 300ms 뒤 검색 1회(중간 검색은 취소), 칸을 비우면 결과 비움. 정규식 `[` → 칸 옆 오류, 결과 없음.
+  - SRC-005~009/012: 조건 입력(이름 방식, 크기, 날짜, 내용)을 합쳐 R3-T02 fixture에서 기대 결과. 내용 건너뜀 수가 완료 줄에 보임.
+  - TRASH-007/008: 삭제 시각 열 정렬, 거르기 칸 입력으로 목록이 줄고 개수 표시가 바뀜.
+  - TRASH-004/011: 다른 위치로 복원 → 폴더 선택 → 그 위치에 생김. 같은 이름 충돌 → 충돌 대화상자 건너뛰기·둘 다 유지·덮어쓰기, 덮어쓰기는 2단계 확인(첫 확인 Enter는 취소), 덮어쓴 기존 항목이 휴지통 목록에 나타남.
+  - HIS-002/015: notes.md → doc.md 이름 변경 뒤 doc.md 선택 → 전체 이력에 이전 이름 표시와 함께 notes.md 버전, 고르면 비교, 되돌리기 → doc.md 내용이 그 버전.
+  - HIS-003: 폴더 선택 → 그 아래 이벤트·버전 시간순, 더 보기로 다음 페이지.
+  - HIS-006: 체크포인트 만들기(이름 입력, 빈 이름 거부) → 목록, 고르면 그 뒤 바뀐 파일 목록과 파일별 비교, 정리돼 버전이 없으면 문구.
+  - HIS-010: 바이너리 두 버전 → 바뀐 바이트·구간 수·첫 차이, 구간 선택 시 양쪽 HEX.
+  - 접근성: 새 컨트롤 키보드 조작, accessible name, 빈·로딩·오류 상태. R1·R2 ui-interaction 묶음 전부 통과, `--smoke` 유지.
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify` (+ 실제 Ubuntu 수동 검증 기록)
+- 예상 위험 / 차단 조건: 시안이 이 동작 계약과 다르면 구현을 멈추고 Coordinator에 보고한다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T10 ui 디스크 화면
+
+- Task ID / 요구사항 ID: R3-T10 / DISK-001, DISK-003, DISK-004, DISK-006, DISK-007, DISK-008, DISK-010, DISK-011, DISK-014의 화면
+- 상태: WAITING (루트 DESIGN.md R3 화면 시안 승인 대기)
+- 목표: DESIGN 인터페이스 §7 "R3 추가"의 디스크 사용량, 분석 진행·취소, 결과 탭(디렉터리 용량, treemap Cairo 그리기, 확장자, 큰 파일·폴더, 빈 파일·폴더, 끊어진 링크), 결과 머리 문구, 행 Enter 이동. MainWindow가 `disk::Analyzer`를 소유하고 종료 순서에 넣는다. `src/ui/CMakeLists.txt`에 disk 링크.
+- 시각 기준: 사용자가 승인한 루트 DESIGN.md R3 화면(아직 없음). treemap 색·글자·칸 테두리는 시안이 정한다.
+- 제외 범위: 디스크 화면에서 삭제 등 쓰기, sunburst, 결과 저장.
+- 기준 브랜치 / SHA: R3-T09 통합 커밋(R3-T06 포함)
+- 선행 작업: R3-T06, R3-T09, R3 화면 시안 승인
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §7(R3 추가)·§12, 스레드 §4, ENGINEERING 접근성
+- 수용 조건 (Given/When/Then):
+  - DISK-001: 현재 폴더 사용량(사용·여유·전체)이 statvfs 값과 같은 숫자로 표시.
+  - 분석: R3-T06 fixture 폴더에서 분석 → 진행 표시 → 결과 탭마다 값이 Report와 같음(논리·할당 둘 다), 접근 불가·마운트 경계·하드 링크 1회 문구. 분석 중 취소 → 취소 표시, 폴더 이동해도 앱 응답(NFR-015).
+  - DISK-004: treemap 칸 수가 layout_treemap 결과와 같고(accessible 설명 또는 캡처), 칸 클릭·Enter로 내려가고 Backspace(또는 시안의 키)로 올라옴, 방향키로 칸 이동, 포커스 칸의 이름·크기를 accessible 설명으로.
+  - 큰 파일·빈 폴더·끊어진 링크 행 Enter → 그 위치로 이동하고 선택.
+  - 종료 (E10): 분석 중 창 닫기 → 스레드 §4 순서, ASan 누수 없음. R1·R2·R3-T09 ui-interaction 묶음 전부 통과.
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify` (+ 실제 Ubuntu 수동 검증: treemap 캡처, 큰 홈 폴더 분석 시간)
+- 예상 위험 / 차단 조건: 큰 결과 표는 `Gtk::TreeView`로. Cairo 그리기는 칸이 많으면 느릴 수 있어 min_area로 줄인다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T11 ui 미리보기·개발 도구 화면
+
+- Task ID / 요구사항 ID: R3-T11 / PRE-004, PRE-009, PRE-010, PRE-015, DEV-004, DEV-005, DEV-006, DEV-008, DEV-012, DEV-013의 화면
+- 상태: WAITING (루트 DESIGN.md R3 화면 시안 승인 대기)
+- 목표: DESIGN 인터페이스 §7 "R3 추가"의 미리보기 보기 선택(이미지·CSV·텍스트·HEX), 이미지 크기 제한, HEX 페이지, Quick Look 창, Git 브랜치 표시·상태 열·로그·파일 로그, 자동 상태 조회 조건(현재 uid 소유 저장소), 프로젝트 칩, 편집기로 열기 메뉴. `src/ui/CMakeLists.txt`에 dev 링크.
+- 시각 기준: 사용자가 승인한 루트 DESIGN.md R3 화면(아직 없음).
+- 제외 범위: 코드 강조·압축 탐색(R3-T12), PDF·오디오·동영상, 터미널, git 쓰기 명령.
+- 기준 브랜치 / SHA: R3-T10 통합 커밋(R3-T07, R3-T08 포함)
+- 선행 작업: R3-T07, R3-T08, R3-T10, R3 화면 시안 승인
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §7(R3 추가)·§9·§13·§14, 이벤트 §10(R3), 스레드 §2·§4, ENGINEERING 접근성·보안, ADR-0010
+- 수용 조건 (Given/When/Then):
+  - PRE-004: PNG·JPEG 미리보기 표시(창에 맞춰 축소). 33MiB 파일·9000×100 이미지 → 크기 한도 문구, 디코드 안 함. 깨진 PNG → 오류 문구, critical 없음.
+  - PRE-009: data.csv → 표, 형식 오류 줄·잘림 문구, data.tsv → 탭 구분. 비 UTF-8 csv → HEX로.
+  - PRE-010: 바이너리 → HEX 첫 페이지, 다음 페이지·오프셋 이동, 내용이 `pre::format_hex`와 같음.
+  - PRE-015: 목록에서 Space → Quick Look 창, ↑/↓로 바뀜, Space·Esc로 닫고 포커스가 목록으로. 선택을 빠르게 바꾸면 마지막 파일만 보임.
+  - DEV-004/006: 저장소 하위 폴더로 이동 → 브랜치 이름·ahead/behind 표시, 저장소 밖 → 숨김.
+  - DEV-005: 수정·추가·추적 안 함 파일에 상태 열 글자 기호, 외부에서 파일 수정 → 1초 안 상태 갱신(소유 저장소). 소유자가 다른 저장소(테스트 입구로 uid 비교 대체)면 자동 조회 없이 버튼으로만.
+  - DEV-008: 로그 목록, 파일 로그. git 없음(PATH 비움) → 비활성 표시와 NOT_SUPPORTED 문구, 다른 기능 정상.
+  - DEV-013: CMake·Node 표지 폴더 → 칩 2개. DEV-012: 가짜 `code`가 PATH에 있으면 메뉴에 보이고 고르면 그 폴더 경로로 실행(R3-T08의 argv 기록 스크립트 재사용).
+  - 접근성·종료: 새 컨트롤 키보드·accessible name, git 실행 중 창 닫기 → 자식 프로세스 남지 않음. R1·R2·R3-T09·T10 ui-interaction 묶음 전부 통과.
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify` (+ 실제 Ubuntu 수동 검증: 실제 저장소 상태 표시, VS Code 열기)
+- 예상 위험 / 차단 조건: Space 키가 R1 목록의 다른 동작(타이핑 검색 등)과 겹치면 Coordinator에 보고한다. Pixbuf 디코드는 GIO 작업 스레드에서 한다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R3-T12 libarchive·GtkSourceView (선택)
+
+- Task ID / 요구사항 ID: R3-T12 / PRE-014(압축 탐색), docx·odt 내부 텍스트 비교(HIS-008 확장), PRE-002(코드 강조)
+- 상태: BACKLOG (선택 과제)
+- 목표: R3 기본 범위가 끝나고 여유가 있을 때만 한다. 착수 전에 (1) 사용자 결정과 WSL Ubuntu-24.04·22.04의 libarchive-dev, libgtksourceview-4-dev 설치 확인, (2) Coordinator가 ARCHITECTURE §1·§3·§6, DESIGN 인터페이스(아카이브 목록·읽기 API, SRS ARC 공통 계약의 경로 탈출 차단), ADR(새 ADR 또는 ADR-0010 보완), TESTING을 먼저 쓴다. 그 전에는 READY로 올리지 않는다.
+- 제외 범위: 압축 해제·생성(ARC 기능), 아카이브 쓰기.
+- 허용 파일 / 수용 조건 / 게이트: 계약 작성 때 정한다.
+- 예상 위험 / 차단 조건: 새 패키지라 R3 "새 패키지 없음" 결정의 예외다. 악성 아카이브(E08) 검증이 필수다.

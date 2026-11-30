@@ -2,7 +2,7 @@
 
 Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 사유, QA 증거를 기록한다. 작업 상세 상태는 harness/TASKS.md 상태 요약.
 
-## 1. 현재 상태 (2026-11-25)
+## 1. 현재 상태 (2026-11-30)
 
 | 단계 | 상태 |
 |---|---|
@@ -12,7 +12,9 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 | R0-002, R1-T01~T07 | APPROVED (R1 묶음 QA PASS, 8c469a9, docs/qa/r1-qa-report.md). 실제 Ubuntu 수동 검증(보고서 끝 체크리스트 15항목)은 사용자 수행 대기 |
 | R2 계약 | 승인 (2026-11-25, Coordinator, ad49d0b): DESIGN R2 추가·DB 스키마, ARCHITECTURE R2 모듈, ADR-0009(제안), TESTING §8, TASKS R2-T00~T11. |
 | R2 작업 | R2-T00~T11·F01 R2 묶음 QA PASS(3e49268). R2-F02(N1) 병합·해소 확인. 수동 점검 1차 결함 R2-F03~F05 병합(d52523e, VERIFY). APPROVED는 사용자 실제 Ubuntu 수동 점검(docs/qa/r2-qa-report.md 끝 1~30항목) 뒤 |
-| R3~ | PLANNED |
+| R3 계약 | 승인 (2026-11-30, Coordinator, 사용자 결정 "R3 범위"): PRD §3, ARCHITECTURE R3 모듈(disk·pre·dev)·§6, DESIGN R3 추가·§12~§14·DB §9 v2, ADR-0010, TESTING §9, TASKS R3-T00~T12 |
+| R3 작업 | R3-T00~T08 READY(T05는 T00 뒤, T06~T08은 T01 뒤). R3-T09~T11 WAITING(루트 DESIGN.md R3 화면 시안 승인 필요). R3-T12 BACKLOG(선택) |
+| R4~ | PLANNED (자동화 AUTO, 백업 BACK 포함) |
 
 ### 이력
 
@@ -43,6 +45,7 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 - 2026-11-26: 사용자 VMware Ubuntu(새 LTS, GCC 15.2, libayatana-appindicator3 0.5.94) 수동 점검 1차: 묶음 2(이력)·3(트레이)·4(트레이 없음 크래시)·10~12·15·16~29·검색·저장 충돌 통과. 발견: 새 Ubuntu 빌드 실패(deprecated -Werror), 홈 감시 시 이력 폴더 자기 감지 루프, 메뉴·감시 해제 없음, 둘 다 유지 (2) 시작, 덮어쓰기 추가 확인 없음, /tmp 휴지통 실패 무표시, 미감시 폴더 미갱신, 큰 복사 취소 불가. 사용자 결정: 이벤트 로그·세션 집계는 현재 폴더 기준, 파일 메뉴는 우클릭·별도 버튼, 둘 다 유지는 (1)부터. R2-F03·F04·F05 등록.
 - 2026-11-27: R2-F03(6b9f39a, tray 호출 구간 deprecated 국소 억제), R2-F04(ce62d5c, 이력 폴더 이벤트 제외·현재 폴더 기준 로그·집계·우클릭 메뉴·새로 만들기 버튼), R2-F05(ebfe104, 취소 원인: 완료 토스트가 취소 버튼 클릭을 가로챔; 덮어쓰기 2단계, 홈 휴지통 외 장치 사전 실패와 [영구 삭제], 대기 N개, 미감시 폴더 Gio 모니터 갱신, (1)부터 번호, 감시 중지 3곳, 트레이 "감시 경로 없음" 상태) 병합. F03·F04 병합 상태 tsan 1/10 실패는 병렬 작업자 부하 중 발생, 단독 20회 0/20. 최종 d52523e 게이트: verify·integration·stress·benchmark·ui-interaction 0, tsan 10/10. README 재작성. 남은 것: 사용자 VM 재빌드·재점검(9·휴지통·미리보기 비 UTF-8 문구·13·14), F03~F05 독립 QA는 R2 APPROVED 전 묶음으로.
 - 2026-11-27: F03~F05 묶음 QA FAIL(Major: 미감시 폴더 외부 변경 때마다 스크롤이 맨 위로 튐; Minor: 하위 폴더에서 감시 중지 시 상위 루트 전체 해제(사용자 결정 대기), 일시 정지 폴더 자동 갱신 없음(보류)). R2-F06(3177336, db18279) 병합: 스크롤·커서·선택 보존. 첫 병합 뒤 ui-interaction의 휴지통 실패 테스트가 실패했는데, 원인은 띠가 다 펼쳐지기 전 클릭(테스트 타이밍, 12회 중 7회)이어서 대기를 추가했다. 병합 후 verify 0, ui-interaction 3/3 0. F06 기준 QA 재요청 예정.
+- 2026-11-30: R3 범위 사용자 결정(권장안 채택, §3 결정 기록 "R3 범위"). R3 계약 확정: PRD §3, ARCHITECTURE(disk·pre·dev 모듈·빌드 타깃·스레드·§6 의존성), DESIGN(인터페이스 §7~§11 R3 추가, §12 disk·§13 pre·§14 dev, 이벤트 §10, 스레드·메모리·데이터 모델 R3, DB §9 v2), ADR-0010, TESTING §9, ENGINEERING 의존성(libgit2 → git CLI). 작업 R3-T00~T12 등록. R2 QA N2는 R3-T00으로 수용. R3 화면은 루트 DESIGN.md 시안이 없어 R3-T09~T11은 WAITING.
 
 ## 2. 요구사항 추적표
 
@@ -137,11 +140,56 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 | PRE-003 | R2-T11 (R1 FS-005 편집기 재사용) | TC-PRE-003: 저장, 외부 변경 충돌 선택(E07) | PLANNED |
 | R1 QA N1~N3 | R2-T00 | copy OVERWRITE 대상 보존, EXDEV 원본 삭제는 복사한 항목만, 자연 순서 정렬 | PLANNED |
 
+### R3 (새 패키지 없는 MVP, 2026-11-30 사용자 결정)
+
+| 요구사항 | 작업 | 테스트 계획 | 상태 |
+|---|---|---|---|
+| R2 QA N2 | R3-T00 | 기준 스냅샷 순회 중 삭제·EIO·권한 000·링크 루프, SCAN_INCOMPLETE gap | PLANNED |
+| SRC-002 | R3-T02, R3-T09 | TC-SRC-002: 진행 중 재시작 시 이전 취소 먼저, 300ms 입력 대기 1회 검색 | PLANNED |
+| SRC-005 | R3-T02, R3-T09 | TC-SRC-005: casefold 내용 일치, NUL·비 UTF-8·4MiB 초과 건너뜀 수, FIFO 비차단 | PLANNED |
+| SRC-006 | R3-T02, R3-T09 | TC-SRC-006: Glib::Regex 이름 일치, 잘못된 패턴 FAILED, 느린 패턴 종료 | PLANNED |
+| SRC-007 | R3-T02, R3-T09 | TC-SRC-007: g_pattern_match 이름 전체 일치(대소문자 무시) | PLANNED |
+| SRC-008 | R3-T02, R3-T09 | TC-SRC-008: 크기 범위(포함), 정규 파일만, min > max FAILED | PLANNED |
+| SRC-009 | R3-T02, R3-T09 | TC-SRC-009: mtime 범위(after 포함, before 제외) | PLANNED |
+| SRC-012 | R3-T02, R3-T09 | TC-SRC-012: 조건 AND, 싼 조건 먼저(내용은 통과 파일만 읽음) | PLANNED |
+| TRASH-004 | R3-T03, R3-T09 | TC-TRASH-004: 지정 디렉터리 복원, info 없는 항목은 지정 위치만 | PLANNED |
+| TRASH-007 | R3-T03, R3-T09 | TC-TRASH-007: 삭제 시각 열 정렬, 날짜 범위 거르기 | PLANNED |
+| TRASH-008 | R3-T03, R3-T09 | TC-TRASH-008: 이름·원래 경로 casefold 거르기 | PLANNED |
+| TRASH-011 | R3-T03, R3-T09 | TC-TRASH-011: find_conflicts, FAIL·SKIP·KEEP_BOTH·OVERWRITE(기존 대상은 휴지통으로, 영구 삭제 없음) | PLANNED |
+| HIS-002 | R3-T05, R3-T09 | TC-HIS-002: 파일 타임라인 시간순·페이지·limit 검증 | PLANNED |
+| HIS-003 | R3-T05, R3-T09 | TC-HIS-003: 디렉터리 subtree 타임라인, 경로 경계 | PLANNED |
+| HIS-006 | R3-T05, R3-T09 | TC-HIS-006: 체크포인트 생성 전 대기 캡처 처리, 목록·삭제·루트당 100, 그 뒤 변경 비교 | PLANNED |
+| HIS-010 | R3-T04, R3-T09 | TC-HIS-010: compare_binary 구간·병합·자르기, 패널 HEX 나란히 | PLANNED |
+| HIS-015 | R3-T05, R3-T09 | TC-HIS-015: renames 사슬(파일·디렉터리·순환·깊이 32), 이전 이름 버전 restore_to, v1→v2 migration | PLANNED |
+| DISK-001 | R3-T06, R3-T10 | TC-DISK-001: statvfs 사용량 일치. P0, R3 배정(사용자 결정) | PLANNED |
+| DISK-003 | R3-T06, R3-T10 | TC-DISK-003: 디렉터리 용량 트리, 깊이·노드 상한 | PLANNED |
+| DISK-004 | R3-T06, R3-T10 | TC-DISK-004: squarified 배치 비율·겹침 없음, Cairo 그리기·키보드 | PLANNED |
+| DISK-006 | R3-T06, R3-T10 | TC-DISK-006: 확장자 규칙과 집계 | PLANNED |
+| DISK-007 | R3-T06, R3-T10 | TC-DISK-007: 큰 파일 상위 N, 논리·할당 기준 | PLANNED |
+| DISK-008 | R3-T06, R3-T10 | TC-DISK-008: 큰 폴더 상위 N(root 제외) | PLANNED |
+| DISK-010 | R3-T06, R3-T10 | TC-DISK-010: 빈 파일 목록·수 | PLANNED |
+| DISK-011 | R3-T06, R3-T10 | TC-DISK-011: 빈 폴더(항목 0개) 목록·수 | PLANNED |
+| DISK-014 | R3-T06, R3-T10 | TC-DISK-014: 끊어진 링크(ENOENT·ENOTDIR·ELOOP) | PLANNED |
+| DISK 공통 계약 | R3-T06 | 논리·할당 구분(sparse), (dev, ino) 하드 링크 1회, 마운트 경계 유지(E-7은 disk에만 적용) | PLANNED |
+| PRE-004 | R3-T07, R3-T11 | TC-PRE-004: Pixbuf 디코드, 32MiB·8192px 한도, 깨진 이미지 | PLANNED |
+| PRE-009 | R3-T07, R3-T11 | TC-PRE-009: RFC 4180 골든, 형식 오류·잘림, TSV | PLANNED |
+| PRE-010 | R3-T07, R3-T11 | TC-PRE-010: xxd 형식 골든, 64KiB 페이지 | PLANNED |
+| PRE-015 | R3-T07, R3-T11 | TC-PRE-015: Space Quick Look 열기·닫기·포커스 복귀, 선택 따라 갱신 | PLANNED |
+| DEV-004 | R3-T08, R3-T11 | TC-DEV-004: .git 위로 찾기(gitdir 파일 포함), 마운트 경계 멈춤 | PLANNED |
+| DEV-005 | R3-T08, R3-T11 | TC-DEV-005: porcelain v2 -z 파싱, argv 실행·셸 미사용, fsmonitor 끔, git 없음 NOT_SUPPORTED | PLANNED |
+| DEV-006 | R3-T08, R3-T11 | TC-DEV-006: branch 머리(detached·initial·upstream·ahead/behind) | PLANNED |
+| DEV-008 | R3-T08, R3-T11 | TC-DEV-008: log 고정 형식 파싱, 파일 로그, max_count | PLANNED |
+| DEV-012 | R3-T08, R3-T11 | TC-DEV-012: 편집기 목록, argv {program, path} 실행 | PLANNED |
+| DEV-013 | R3-T08, R3-T11 | TC-DEV-013: 프로젝트 표지 표 | PLANNED |
+| R3 빌드·의존 규칙 | R3-T01 | disk·pre·dev 금지 include, 셸 실행·libgit2 금지 검사 | PLANNED |
+
 ### R3 이후 (참고)
 
 | 요구사항 | 작업 | 테스트 계획 | 상태 |
 |---|---|---|---|
-| HIS·SRC·PRE·TRASH의 나머지 P1·P2, docx·odt 내부 비교 | R3 | R2 결정으로 미룸 | PLANNED |
+| PRE-014, PRE-002, docx·odt 내부 비교 | R3-T12 (선택, BACKLOG) | 패키지 설치·계약 작성 뒤 정함 | PLANNED |
+| DEV-001~003(VTE), PRE-005(Poppler), PRE-012/013(GStreamer), SRC-013~015, HIS-013/014, TRASH-009/010/012, 그 밖의 P1·P2 | R4 이후 | R3 결정으로 미룸 | PLANNED |
+| AUTO, BACK | R4 | R3 결정으로 R4로 옮김 | PLANNED |
 | ARC-016 | ARC-safe | 경로 탈출·링크 차단 | PLANNED |
 
 추가 열(구현 SHA, 테스트 경로, 증거 경로, QA 판정)은 통합 시 Integration이 채운다. UI P0와 CFG-001 행은 U-9 결정 범위로 R1-T06 수용 조건에서 추적한다. 변동 열(U-4)은 MON-017 행과 R1-T06 수용 조건에서 추적한다.
@@ -226,6 +274,27 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 |---|---|---|
 | E-11 | 보관 한도(경로별 20개, 파일 8MiB, 전체 512MiB, 이벤트 20만 행·30일)는 측정 전 가정 | R2-T04·T05 G8 기록과 실제 데모 저장소 크기로 조정, DESIGN DB §6 갱신 |
 | E-12 | 기준 스냅샷 한도(파일 1MiB, 루트당 2만 개·128MiB)와 캡처 지연 300ms, 미기록 이벤트 상한 5만은 측정 전 가정 | R2-T05 G8(2만 파일 순회 시간, 캡처 처리량)과 편집기 저장 수동 검증 후 조정 |
-| E-13 | 휴지통 목록은 홈 휴지통($XDG_DATA_HOME/Trash)만. 다른 마운트의 .Trash-$uid에 버린 항목은 보이지 않는다 | R3에서 마운트별 휴지통 또는 trash:/// 사용을 다시 결정 |
+| E-13 | 휴지통 목록은 홈 휴지통($XDG_DATA_HOME/Trash)만. 다른 마운트의 .Trash-$uid에 버린 항목은 보이지 않는다 | R3 범위 밖(2026-11-30 결정). R4 이후 마운트별 휴지통 또는 trash:/// 사용을 다시 결정 |
 | E-14 | Xvfb·dbus-run-session에는 StatusNotifier 호스트가 없어 트레이 연결 동작을 자동으로 재현하기 어렵다 | R2-T10에서 테스트용 StatusNotifierWatcher로 재현 시도, 안 되면 NOT_RUN과 실제 Ubuntu 수동 검증 |
 | E-15 | 편집기마다 저장 방식(직접 쓰기, 임시 파일 rename, 백업 파일)이 달라 자동 버전 시점이 다를 수 있다 | R2-T05 통합 테스트 두 방식 + gedit·vim·VS Code 수동 확인 |
+
+### 결정 기록 (2026-11-30, 사용자): R3 범위
+
+- 사용자가 권장안을 채택했다. R3는 새 시스템 패키지 없는 MVP다.
+  - 검색 SRC-002, 005~009, 012 (`Glib::Regex`, `g_pattern_match`)
+  - 휴지통 TRASH-004, 007, 008, 011
+  - 이력 HIS-002, 003, 006, 010, 015
+  - 디스크 DISK-001(P0, R3 배정), 003, 004(Cairo treemap), 006, 007, 008, 010, 011, 014
+  - 미리보기 PRE-004(`Gdk::Pixbuf`), 009(CSV), 010(HEX), 015(Quick Look)
+  - 개발 도구 DEV-004, 005, 006, 008, 012, 013 (libgit2 대신 `git` CLI를 argv로)
+- 미룸: libarchive(PRE-014, docx·odt 비교)와 GtkSourceView(PRE-002)는 R3-T12 선택 과제. VTE(DEV-001~003), Poppler(PRE-005), GStreamer, SRC-013~015, HIS-013/014, TRASH-009/010/012는 R3 밖. 자동화(AUTO)와 백업(BACK)은 R4로 옮긴다.
+- 작업 분해: R3-T00(R2 QA N2), T01 빌드 기반, T02 search, T03 trash, T04 diff, T05 his(DB v2), T06 disk, T07 pre, T08 dev, T09~T11 ui(순서대로), T12 선택. 의존 규칙: pre는 core+GLib(GTK 없음), dev는 core+GIO, disk는 core+GLib+sigc++.
+- 계약 반영(Coordinator): ADR-0010(승인), ARCHITECTURE §1~§3·§5·§6, DESIGN R3 추가·§12~§14·DB §9, TESTING §9, TASKS R3 절, PRD §3, ENGINEERING 의존성. R3 화면은 루트 DESIGN.md에 시안이 없어 사용자가 Impeccable로 추가·승인한 뒤 R3-T09를 READY로 올린다.
+
+### 기술 확인 (R3)
+
+| ID | 내용 | 닫는 방법 |
+|---|---|---|
+| E-16 | 신뢰하지 않는 저장소의 `.gitattributes` filter 드라이버는 `git status`가 실행할 수 있다(`core.fsmonitor`는 끄지만 filter는 이름을 몰라 끌 수 없음) | 자동 상태 조회는 현재 uid 소유 저장소만(ui §7 R3). 사용 중 문제가 보이면 자동 조회를 끄는 설정을 R4에서 검토 |
+| E-17 | 할당 크기(st_blocks)는 btrfs 압축·reflink 공유 블록을 반영하지 못한다 | 실제 Ubuntu ext4·btrfs에서 `du`와 비교해 차이를 기록, 화면 문구 필요 여부 결정 |
+| E-18 | R3 상한(검색 내용 4MiB, disk 노드 2만·깊이 256, CSV 1만 행, 이미지 32MiB·8192px, git 10초·16MiB, 타임라인 5000, renames 5만)은 측정 전 가정 | R3-T02·T05·T06 G8 기록과 실제 홈 폴더 수동 점검 뒤 조정, DESIGN 메모리 §4 갱신 |
