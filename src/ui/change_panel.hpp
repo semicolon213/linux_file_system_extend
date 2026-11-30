@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,9 @@ class ChangePanel final : public Gtk::Box {
 
     using Notify = std::function<void(const std::string &, bool)>;
     using FolderEvents = std::function<std::vector<core::EventPtr>(const std::string &)>;
-    ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events);
+    using WatchRoot = std::function<std::optional<std::string>(const std::string &)>;
+    ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
+                WatchRoot watch_root);
     ~ChangePanel() override;
 
     void set_history(his::History *history, const std::string &reason = {});
@@ -42,6 +45,7 @@ class ChangePanel final : public Gtk::Box {
     void update_events(const std::vector<core::EventPtr> &events);
     void version_added(const his::Version &version);
     bool cancel_confirmation();
+    void create_checkpoint(const std::string &folder);
     void open_text(const std::string &path, bool edit);
     bool text_key(GdkEventKey *event);
     bool finish_text_job(job::JobId id, const std::optional<core::Error> &error);

@@ -7,6 +7,7 @@ import time
 from history_interaction import focused, label
 from interaction import click, close, find, key, named, replace_text, row, run, wait
 from r2_interaction import navigate
+from gi.repository import Atspi
 
 
 def exercise(app, root):
@@ -19,10 +20,12 @@ def exercise(app, root):
     replace_text(content, "todo")
     assert named(app, "파일 목록") and not named(app, "검색 결과")
 
+    assert search.get_component_iface().grab_focus()
     for letter in "note":
         key(letter)
         time.sleep(0.04)
         assert not named(app, "검색 결과")
+    assert Atspi.Text.get_text(search, 0, -1) == "note"
     label(app, "2개 찾음")
     label(app, "내용 건너뜀 1")
     results = find(app, "검색 결과")

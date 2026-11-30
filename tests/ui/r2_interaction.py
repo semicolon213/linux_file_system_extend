@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from history_interaction import capture, focused, label, select_file
-from interaction import X11, click, close, display, find, key, named, replace_text, row, run, wait
+from interaction import X11, click, close, display, find, key, named, replace_text, row, row_index, run, wait
 from gi.repository import Atspi
 
 
@@ -123,9 +123,12 @@ def exercise_trash(app, root):
     label(app, "1개 선택")
     find(app, "원래 위치로 복원")
     first.write_text("external occupant")
-    click(find(app, "복원"))
-    label(app, "원래 위치에 같은 이름의 항목")
-    find(app, "원래 폴더 열기")
+    click(find(app, "원래 위치로 복원"))
+    find(app, "복원할 위치에 같은 이름이 있습니다", Atspi.Role.DIALOG)
+    with focus_transient():
+        wait("Cancel focused on restore conflict", lambda: focused(find(app, "취소")))
+        key("Return")
+        wait("restore conflict dismissed", lambda: not named(app, "건너뛰기"))
     assert first.read_text() == "external occupant"
     assert (trash / first.name).read_text() == "first"
     capture("r2-trash-conflict")
@@ -136,7 +139,10 @@ def exercise_trash(app, root):
     find(app, "휴지통 1")
     wait("restored row removed", lambda: not row(table, first.name, 1))
 
-    click(row(table, second.name, 1))
+    second_row = row_index(table, second.name, 1)
+    assert table.get_table_iface().add_row_selection(second_row)
+    wait("selected item can be deleted", lambda:
+         find(app, "영구 삭제…").get_state_set().contains(Atspi.StateType.SENSITIVE))
     click(find(app, "영구 삭제…"))
     label(app, "삭제하면 되돌릴 수 없습니다")
     with focus_transient():
