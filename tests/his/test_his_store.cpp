@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -6,6 +7,7 @@
 #include <glibmm/init.h>
 #include <glibmm/miscutils.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "his/his_testing.hpp"
 #include "test_support.hpp"
@@ -444,6 +446,146 @@ void test_synthetic_create() {
     g_assert_true(history.versions.front().origin == his::Origin::AUTO);
 }
 
+void scan_and_wait(Fixture &fixture, const std::string &root) {
+    const auto probe = fixture.path("scan-probe");
+    disk::create_directory(probe);
+    write_file(probe + "/done", "done");
+    bool finished = false;
+    sigc::connection connection = fixture.history->signal_version_added().connect(
+        [&](const his::Version &v) { finished |= v.path == probe + "/done"; });
+    fixture.history->scan_root(root, true);
+    // Scans run in order. The probe also detects completion when the first scan adds no versions.
+    fixture.history->scan_root(probe, false);
+    g_assert_true(test::wait_until([&] { return finished; }, 3000));
+    connection.disconnect();
+}
+
+Rows scan_gaps(const Fixture &fixture) {
+    return fixture.sql("SELECT root,started_at_us,ended_at_us FROM gaps WHERE kind=4");
+}
+
+void expect_scan_gap(const Fixture &fixture, const std::string &root, std::int64_t before) {
+    const auto gaps = scan_gaps(fixture);
+    g_assert_cmpuint(gaps.size(), ==, 1);
+    g_assert_true(gaps.front()[0] == root);
+    g_assert_true(gaps.front()[1].has_value() && gaps.front()[2].has_value());
+    const auto start = std::stoll(gaps.front()[1].value_or("0"));
+    const auto end = std::stoll(gaps.front()[2].value_or("0"));
+    g_assert_cmpint(start, >=, before);
+    g_assert_cmpint(end, >=, start);
+    g_assert_cmpint(end, <=, g_get_real_time());
+}
+
+void test_baseline_subdirectory(gconstpointer data) {
+    const int error = GPOINTER_TO_INT(data);
+    if (error == EACCES && geteuid() == 0) {
+        g_test_skip("Requires an unprivileged user");
+        return;
+    }
+    Fixture fixture;
+    fixture.open();
+    const auto root = fixture.path("scan");
+    const auto skipped = root + "/b";
+    for (const auto *child : {"a", "b", "c"}) {
+        const auto dir = root + "/" + child;
+        disk::create_directories(dir);
+        for (unsigned i = 0; i < 3; ++i) {
+            write_file(dir + "/" + std::to_string(i), "baseline");
+        }
+    }
+    disk::create_directory_symlink(".", root + "/loop");
+    if (error == EACCES) {
+        g_assert_cmpint(chmod(skipped.c_str(), 0000), ==, 0);
+    } else if (error == EIO) {
+        his::testing::set_scan_hooks(*fixture.history, [skipped](const std::string &path) {
+            return path == skipped ? EIO : 0;
+        });
+    } else {
+        his::testing::set_scan_hooks(*fixture.history, {}, [skipped](const std::string &path) {
+            if (path == skipped) {
+                g_assert_cmpuint(disk::remove_all(path), ==, 4);
+            }
+        });
+    }
+    const auto outside = fixture.path("outside");
+    fixture.capture(outside, "before scan");
+    const auto before = g_get_real_time();
+    scan_and_wait(fixture, root);
+    if (error == EACCES) {
+        g_assert_cmpint(chmod(skipped.c_str(), 0700), ==, 0);
+    }
+    for (const auto *child : {"a", "c"}) {
+        const auto dir = root + "/" + child;
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto history = load(*fixture.history, dir + "/" + std::to_string(i));
+            g_assert_cmpuint(history.versions.size(), ==, 1);
+            g_assert_true(history.versions.front().origin == his::Origin::BASELINE);
+            g_assert_true(history.gap_after_latest == (error == EIO));
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        g_assert_true(load(*fixture.history, skipped + "/" + std::to_string(i)).versions.empty());
+    }
+    g_assert_true(load(*fixture.history, root + "/loop/a/0").versions.empty());
+    g_assert_false(load(*fixture.history, outside).gap_after_latest);
+    if (error == EIO) {
+        expect_scan_gap(fixture, root, before);
+    } else {
+        g_assert_true(scan_gaps(fixture).empty());
+    }
+}
+
+void test_baseline_missing_root() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = fixture.path("scan");
+    disk::create_directory(root);
+    his::testing::set_scan_hooks(*fixture.history, [root](const std::string &path) {
+        if (path == root) {
+            g_assert_true(disk::remove(path));
+        }
+        return 0;
+    });
+    const auto before = g_get_real_time();
+    scan_and_wait(fixture, root);
+    expect_scan_gap(fixture, root, before);
+}
+
+void test_baseline_file_limit() {
+    Fixture fixture;
+    fixture.limits.baseline_max_files = 1;
+    fixture.open();
+    const auto root = fixture.path("scan");
+    disk::create_directory(root);
+    write_file(root + "/a", "first");
+    write_file(root + "/b", "second");
+    scan_and_wait(fixture, root);
+    const auto a = load(*fixture.history, root + "/a");
+    const auto b = load(*fixture.history, root + "/b");
+    g_assert_cmpuint(a.versions.size() + b.versions.size(), ==, 1);
+    g_assert_true(scan_gaps(fixture).empty());
+}
+
+void test_baseline_depth_limit() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = fixture.path("scan");
+    auto deepest = root;
+    for (unsigned i = 0; i < 256; ++i) {
+        deepest += "/d";
+    }
+    disk::create_directories(deepest + "/too-deep");
+    write_file(deepest + "/allowed", "at the limit");
+    write_file(deepest + "/too-deep/skipped", "past the limit");
+    write_file(root + "/sibling", "still visited");
+    const auto before = g_get_real_time();
+    scan_and_wait(fixture, root);
+    g_assert_cmpuint(load(*fixture.history, deepest + "/allowed").versions.size(), ==, 1);
+    g_assert_true(load(*fixture.history, deepest + "/too-deep/skipped").versions.empty());
+    g_assert_cmpuint(load(*fixture.history, root + "/sibling").versions.size(), ==, 1);
+    expect_scan_gap(fixture, root, before);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -458,5 +600,13 @@ int main(int argc, char **argv) {
     g_test_add_func("/his/query/deleted-and-gaps", test_deleted_and_gaps);
     g_test_add_func("/his/excluded/rules", test_excluded_paths);
     g_test_add_func("/his/events/synthetic-create", test_synthetic_create);
+    g_test_add_data_func("/his/baseline/subdirectory-removed", nullptr, test_baseline_subdirectory);
+    g_test_add_data_func("/his/baseline/subdirectory-io-error", GINT_TO_POINTER(EIO),
+                         test_baseline_subdirectory);
+    g_test_add_data_func("/his/baseline/subdirectory-permission-denied", GINT_TO_POINTER(EACCES),
+                         test_baseline_subdirectory);
+    g_test_add_func("/his/baseline/missing-root", test_baseline_missing_root);
+    g_test_add_func("/his/baseline/file-limit", test_baseline_file_limit);
+    g_test_add_func("/his/baseline/depth-limit", test_baseline_depth_limit);
     return g_test_run();
 }

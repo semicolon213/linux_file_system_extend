@@ -9,6 +9,9 @@ namespace filescope::his::testing {
 enum class FaultPoint : std::uint8_t { AFTER_BLOB_RENAME, AFTER_COMMIT_BEFORE_UNLINK };
 
 void set_fault(History &history, FaultPoint point);
+// Runs on the history worker. Return an errno from before_open to fail that open.
+void set_scan_hooks(History &history, std::function<int(const std::string &)> before_open,
+                    std::function<void(const std::string &)> after_open = {});
 void flush(History &history);
 void capture(History &history, const std::string &path, Origin origin = Origin::AUTO,
              std::function<void()> after_copy = {});
