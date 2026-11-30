@@ -54,9 +54,9 @@
 | R3-T06 disk | READY (R3-T01 병합 뒤 착수) | R3-T01 |
 | R3-T07 pre | READY (R3-T01 병합 뒤 착수) | R3-T01 |
 | R3-T08 dev | READY (R3-T01 병합 뒤 착수) | R3-T01 |
-| R3-T09 ui 검색·휴지통·이력 화면 | WAITING (R3 화면 시안) | R3-T02~T05, R3-T07, 루트 DESIGN.md R3 화면 승인 |
-| R3-T10 ui 디스크 화면 | WAITING (R3 화면 시안) | R3-T06, R3-T09, 루트 DESIGN.md R3 화면 승인 |
-| R3-T11 ui 미리보기·개발 도구 화면 | WAITING (R3 화면 시안) | R3-T07, R3-T08, R3-T10, 루트 DESIGN.md R3 화면 승인 |
+| R3-T09 ui 검색·휴지통·이력 화면 | BLOCKED (선행 작업) | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T10 ui 디스크 화면 | BLOCKED (선행 작업) | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T11 ui 미리보기·개발 도구 화면 | BLOCKED (선행 작업) | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T12 libarchive·GtkSourceView (선택) | BACKLOG | 사용자 결정·패키지 설치, ARCHITECTURE §6·ADR 보완 |
 
 의존 순서: R0-002 → R1-T01 → {R1-T02, R1-T04, R1-T05, R1-T07 병렬} → R1-T03(T02 필요) → R1-T06. 독립 QA는 R1 전체를 묶어 한 번 한다(R0-002 포함, PROGRESS 미결 사항 E-6).
@@ -671,7 +671,7 @@ R3 파일 소유권: 루트 빌드 파일·check-architecture.sh·tests/test_arc
 
 - 범위는 사용자 결정(PROGRESS 결정 기록 "R3 범위")과 docs/PRD.md §3. 새 시스템 패키지 없는 MVP다. 계약은 DESIGN 인터페이스 §7~§11 "R3 추가", §12 disk·§13 pre·§14 dev, 이벤트 §10 R3 항목, 스레드·메모리·데이터 모델 R3 항목, DB §9, ADR-0010, 테스트 규칙은 TESTING §9.
 - 모든 파일 테스트는 임시 디렉터리 안, HOME·XDG_*는 임시 경로. his 테스트는 `Options::data_dir`도 임시 경로. dev 실행 테스트는 `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`.
-- R3 화면 시안: 루트 DESIGN.md에는 아직 R3 화면(검색 조건, 휴지통 복원 위치·충돌, 타임라인·체크포인트, 바이너리 비교, 디스크 사용량·분석·treemap, CSV·HEX·이미지 미리보기, Quick Look, Git 상태·로그·프로젝트 칩·편집기 메뉴)이 없다. 사용자가 Impeccable로 루트 DESIGN.md에 R3 화면을 더하고 승인하기 전에는 R3-T09~T11을 시작하지 않는다. 에이전트는 루트 DESIGN.md, PRODUCT.md, `.impeccable/`, `docs/design/prototype/`을 수정하지 않는다.
+- R3 화면 시안: 루트 DESIGN.md에는 아직 R3 화면(검색 조건, 휴지통 복원 위치·충돌, 타임라인·체크포인트, 바이너리 비교, 디스크 사용량·분석·treemap, CSV·HEX·이미지 미리보기, Quick Look, Git 상태·로그·프로젝트 칩·편집기 메뉴)이 없다. 사용자가 Impeccable로 루트 DESIGN.md에 R3 화면을 더하고 승인하기 전에는 R3-T09~T11을 시작하지 않는다. 에이전트는 루트 DESIGN.md, PRODUCT.md, `.impeccable/`, `docs/design/prototype/`을 수정하지 않는다. → 2026-11-30 사용자가 결정을 추천안에 맡겨 Coordinator가 시안(3c57c9c)을 채택했다. 선행 모듈 작업이 끝나면 READY로 올린다.
 - 게이트 표기는 R2 공통과 같다. 병합 전 `make verify`.
 
 ## R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2)
