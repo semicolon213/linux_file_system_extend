@@ -1,0 +1,6 @@
+columns=3 truncated=no error=0
+[a][b,c][d\"e]
+[f][g\nh][i]
+[]
+[][j\r\nk][]
+[u\"v][w]
