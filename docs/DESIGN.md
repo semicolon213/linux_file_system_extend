@@ -1354,7 +1354,7 @@ core::Result<void> open_in_editor(const std::string &editor_id, const std::strin
 } // namespace filescope::dev
 ```
 
-git 실행 (`Gio::Subprocess`, 표준 출력·오류 파이프, `communicate_async`):
+git 실행 (GTask 작업 스레드에서 `posix_spawnp`, 셸 없음, 표준 출력·오류 파이프를 poll로 합계 16 MiB까지 읽고 넘으면 SIGKILL, 같은 스레드에서 `waitpid`. GLib 자식 감시는 TSan 경합 때문에 쓰지 않는다, 2026-12-01):
 
 | 호출 | argv (`<git>`은 find_git 결과) |
 |---|---|
@@ -1619,7 +1619,7 @@ his 스레드의 이벤트별 처리 (경로가 제외 경로면 캡처하지 �
 | his → main (R2) | 결과·버전 추가·상태 메시지를 전달 큐에 넣고 `Glib::Dispatcher::emit()`. main이 요청 ID로 슬롯을 찾아 호출 |
 | main → search, search → main (R2) | job과 같은 방식(조건 변수 깨우기, 전달 큐 + Dispatcher). 결과 묶음은 10Hz로 모은다 |
 | main → disk, disk → main (R3) | search와 같은 방식. 진행은 분석당 최근 값 하나만 두고 10Hz로 덮어쓰기, 결과 Report는 전달 큐 메시지가 소유하고 신호 반환 후 해제 |
-| dev (R3) | `Gio::Subprocess::communicate_async`(메인 컨텍스트) → 출력 바이트를 GTask로 넘겨 파싱 → 결과 슬롯은 메인에서. 취소는 호출자의 `Gio::Cancellable`(취소 시 자식 SIGKILL) |
+| dev (R3) | GTask 작업 스레드: `posix_spawnp` → poll 읽기(16 MiB 상한) → `waitpid` → 파싱 → 결과 슬롯은 메인 컨텍스트에서. 취소는 호출자의 `Gio::Cancellable`을 poll 루프에서 확인해 자식 SIGKILL |
 | ui 미리보기 (R3) | R2 패널 계산과 같다(C GTask, 결과는 메인에서만 처리, 선택이 바뀌면 Cancellable 취소) |
 
 - `Glib::Dispatcher`는 객체(Watcher, JobQueue)마다 하나이며 main에서 만들고 main에서 소멸한다(glibmm 규칙). `emit()`만 다른 스레드에서 부른다.
