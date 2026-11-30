@@ -1234,8 +1234,16 @@ class MainWindow::Impl : public sigc::trackable {
         work->pack_end(*panel_, false, false);
         work->signal_size_allocate().connect([this](Gtk::Allocation &) {
             const int width = window_.get_allocated_width();
+            int condition_width = 40;
+            for (const auto *section : search_condition_ranges_->get_children()) {
+                int minimum = 0, natural = 0;
+                section->get_preferred_width(minimum, natural);
+                condition_width += minimum;
+            }
             const auto orientation =
-                width < 1280 ? Gtk::ORIENTATION_VERTICAL : Gtk::ORIENTATION_HORIZONTAL;
+                width < 1280 || center_->get_allocated_width() < condition_width
+                    ? Gtk::ORIENTATION_VERTICAL
+                    : Gtk::ORIENTATION_HORIZONTAL;
             if (search_condition_ranges_->get_orientation() != orientation) {
                 search_condition_ranges_->set_orientation(orientation);
             }
@@ -1290,6 +1298,7 @@ class MainWindow::Impl : public sigc::trackable {
 
     void build_search_conditions(Gtk::Box &page) {
         search_conditions_ = Gtk::make_managed<Gtk::Revealer>();
+        search_conditions_->set_no_show_all(true);
         search_conditions_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
         auto *rows = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
         add_class(*rows, "fs-search-conditions");
@@ -1376,7 +1385,11 @@ class MainWindow::Impl : public sigc::trackable {
                             search_dates_[1]}) {
             entry->signal_changed().connect(sigc::mem_fun(*this, &Impl::schedule_search));
         }
-        search_conditions_->add(*rows);
+        auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+        scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+        scroll->add(*rows);
+        search_conditions_->add(*scroll);
+        scroll->show_all();
         page.pack_start(*search_conditions_, false, false);
     }
 
@@ -1516,6 +1529,12 @@ class MainWindow::Impl : public sigc::trackable {
 
     bool open_search_conditions() const { return search_conditions_->get_reveal_child(); }
 
+    void reveal_search_conditions(bool open) {
+        search_conditions_->set_reveal_child(open);
+        search_conditions_->set_visible(open);
+        update_search_conditions();
+    }
+
     void toggle_search_conditions() {
         const bool open = !open_search_conditions();
         const bool results = center_->get_visible_child_name() == "search";
@@ -1523,8 +1542,7 @@ class MainWindow::Impl : public sigc::trackable {
             search_->grab_focus();
             place_search_conditions(*folder_page_, 0);
         }
-        search_conditions_->set_reveal_child(open);
-        update_search_conditions();
+        reveal_search_conditions(open);
     }
 
     int search_condition_count() const {
@@ -1620,8 +1638,7 @@ class MainWindow::Impl : public sigc::trackable {
         search_model_->clear();
         place_search_conditions(*folder_page_, 0);
         if (focus || !search_->has_focus()) {
-            search_conditions_->set_reveal_child(false);
-            update_search_conditions();
+            reveal_search_conditions(false);
         }
         if (location_->get_visible_child_name() == "trash") {
             location_->set_visible_child("crumbs");
@@ -3523,8 +3540,7 @@ class MainWindow::Impl : public sigc::trackable {
                 return true;
             }
             if (open_search_conditions() && focused && focused->is_ancestor(*search_conditions_)) {
-                search_conditions_->set_reveal_child(false);
-                update_search_conditions();
+                reveal_search_conditions(false);
                 search_->grab_focus();
                 return true;
             }

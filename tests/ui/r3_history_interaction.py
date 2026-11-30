@@ -88,10 +88,10 @@ def exercise(app, home):
     select_file(app, binary.name)
     label(app, "바이너리 변경")
     updated = bytearray(binary.read_bytes())
-    updated[10], updated[380] = 1, 2
+    updated[10], updated[590] = 1, 2
     updated.extend(bytes(50))
     binary.write_bytes(updated)
-    label(app, "바뀐 바이트 52 · 구간 3 · 첫 차이 0x0000000a")
+    label(app, "바뀐 바이트 2 · 구간 2 · 첫 차이 0x0000000a")
     ranges = find(app, "바뀐 구간 목록")
     before = find(app, "이전 버전 HEX")
     after = find(app, "현재 버전 HEX")
@@ -100,11 +100,15 @@ def exercise(app, home):
     click(row(ranges, "1"))
     key("Down")
     wait("second range moves both HEX windows", lambda:
-         all(Atspi.Text.get_text(view, 0, -1).startswith("0000016c:") for view in (before, after)))
-    key("Down")
+         all(Atspi.Text.get_text(view, 0, -1).startswith("0000023e:") for view in (before, after)))
     wait("a range beyond the old file is labelled", lambda:
          Atspi.Text.get_text(before, 0, -1).endswith("(파일 끝)"))
     assert "(파일 끝)" not in Atspi.Text.get_text(after, 0, -1)
+
+    binary.write_bytes(updated + b"\x00")
+    label(app, "바뀐 바이트 0 · 구간 0 · 첫 차이 0x0000028a")
+    before = find(app, "이전 버전 HEX")
+    assert Atspi.Text.get_text(before, 0, -1).endswith("(파일 끝)")
     print("PASS R3 rename and restore, folder paging, checkpoints and interactive binary HEX")
     close(app)
 

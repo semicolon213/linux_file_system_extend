@@ -1382,6 +1382,7 @@ class ChangePanel::Impl : public sigc::trackable {
                 "monospace";
         }
         table.get_parent()->show_all();
+        table.get_parent()->set_visible(!diff.ranges.empty());
         if (diff.ranges.size() < diff.range_count) {
             append_label(*body_,
                          "전체 " + std::to_string(diff.range_count) + "개 중 " +
@@ -1390,20 +1391,26 @@ class ChangePanel::Impl : public sigc::trackable {
         }
         auto &old_hex = append_hex_box("− 이전 " + version_name(before), "이전 버전 HEX");
         auto &new_hex = append_hex_box("+ 현재 " + version_name(latest), "현재 버전 HEX");
-        const auto selection = table.get_selection();
-        selection->signal_changed().connect([this, selection = selection.get(), old_hex = &old_hex,
-                                             new_hex = &new_hex, ranges = std::move(diff.ranges),
-                                             input = std::move(input)] {
-            const auto selected = selection->get_selected();
-            if (!selected) {
-                return;
-            }
-            const auto start = ranges[(*selected)[rows_.index]].offset;
+        auto show_pair = [old_hex = &old_hex, new_hex = &new_hex,
+                          input = std::move(input)](std::uint64_t start) {
             const auto offset = static_cast<std::size_t>(start > 16 ? start - 16 : 0);
             show_hex_window(*old_hex, *input.before, input.after, offset, false);
             show_hex_window(*new_hex, input.after, *input.before, offset, true);
+        };
+        if (diff.ranges.empty()) {
+            show_pair(*first);
+            return;
+        }
+        const auto selection = table.get_selection();
+        selection->signal_changed().connect([this, selection = selection.get(),
+                                             ranges = std::move(diff.ranges),
+                                             show_pair = std::move(show_pair)] {
+            const auto selected = selection->get_selected();
+            if (selected) {
+                show_pair(ranges[(*selected)[rows_.index]].offset);
+            }
         });
-        selection->select(model->children().begin());
+        table.set_cursor(Gtk::TreeModel::Path("0"));
     }
 
     Gtk::TextView &append_hex_box(const std::string &title, const char *accessible) {
