@@ -1,0 +1,6 @@
+add_executable(test_dev test_dev.cpp)
+target_compile_definitions(test_dev PRIVATE FILESCOPE_DEV_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/golden")
+target_link_libraries(test_dev PRIVATE filescope_dev filescope_test_support)
+filescope_configure_target(test_dev)
+filescope_add_test(dev test_dev)
+set_tests_properties(dev PROPERTIES LABELS unit)
