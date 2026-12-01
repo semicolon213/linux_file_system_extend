@@ -3822,7 +3822,7 @@ class MainWindow::Impl : public sigc::trackable {
         }
         const auto rows = tab->tree->get_selection()->get_selected_rows();
         if (rows.empty()) {
-            close_quick_look(true);
+            close_quick_look(false);
             return false;
         }
         Gtk::TreeModel::Path cursor;
@@ -3835,7 +3835,7 @@ class MainWindow::Impl : public sigc::trackable {
         }
         const auto row = tab->model->get_iter(cursor);
         if (!row) {
-            close_quick_look(true);
+            close_quick_look(false);
             return false;
         }
         const std::string path = (*row)[file_columns_.path];

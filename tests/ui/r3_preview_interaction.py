@@ -1,4 +1,5 @@
 """Exercise preview rendering, paging, and Quick Look selection and focus."""
+import os
 from pathlib import Path
 import struct
 import sys
@@ -124,6 +125,24 @@ def exercise(app, home):
     print("PASS R3 image limits, CSV and TSV, HEX navigation, Quick Look selection and focus")
 
 
+def exercise_automatic_close(app, home):
+    frame = find(app, "FileScope", Atspi.Role.FRAME)
+    files = find(frame, "파일 목록")
+    focus_window(frame)
+    click(wait("image row is listed", lambda: row(files, "a.png")))
+    key("space")
+    title = "Quick Look — a.png"
+    find(app, title, Atspi.Role.FRAME)
+    search = find(frame, "이 폴더에서 검색")
+    assert search.get_component_iface().grab_focus()
+    wait("search takes focus", lambda: focused(search))
+    (home / "a.png").unlink()
+    wait("row removal closes Quick Look", lambda: not named(app, title))
+    assert focused(search)
+    close(app)
+    print("PASS automatic Quick Look close preserves focus")
+
+
 def main():
     home = Path(sys.argv[2]) / "home"
     png(home / "a.png", 1200, 60)
@@ -141,7 +160,12 @@ def main():
     (home / "i-invalid.csv").write_bytes(b"\xff,invalid\n")
     (home / "j.bin").write_bytes(bytes(range(256)) * 512 + bytes(range(16)))
     (home / "k-text.txt").write_text("hello text\n")
-    run(str(Path(sys.argv[1]).resolve()), lambda app: exercise(app, home))
+    binary = str(Path(sys.argv[1]).resolve())
+    run(binary, lambda app: exercise(app, home))
+    gtk_config = Path(os.environ["XDG_CONFIG_HOME"]) / "gtk-3.0"
+    gtk_config.mkdir(exist_ok=True)
+    (gtk_config / "settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
+    run(binary, lambda app: exercise_automatic_close(app, home))
 
 
 if __name__ == "__main__":
