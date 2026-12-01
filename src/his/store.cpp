@@ -4,12 +4,16 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <dirent.h>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <fcntl.h>
 #include <glib.h>
@@ -28,6 +32,9 @@ enum class FaultPoint : std::uint8_t {
     AFTER_BLOB_RENAME,
     AFTER_COMMIT_BEFORE_UNLINK,
     AFTER_MIGRATION_BACKFILL,
+    AFTER_SNAPSHOT_MIGRATION,
+    BEFORE_SNAPSHOT_COMMIT,
+    KILL_BEFORE_SNAPSHOT_COMMIT,
 };
 using Rows = std::vector<std::vector<std::optional<std::string>>>;
 } // namespace testing
@@ -83,6 +90,22 @@ CREATE TABLE checkpoints(
   id INTEGER PRIMARY KEY, created_at_us INTEGER NOT NULL, root BLOB NOT NULL, label BLOB NOT NULL
 );
 CREATE INDEX checkpoints_root ON checkpoints(root, created_at_us);
+)sql";
+
+constexpr char schema_v3[] = R"sql(
+CREATE TABLE dir_snapshots(
+  id INTEGER PRIMARY KEY, created_at_us INTEGER NOT NULL, root BLOB NOT NULL,
+  label BLOB NOT NULL, files INTEGER NOT NULL, dirs INTEGER NOT NULL, not_stored INTEGER NOT NULL,
+  total_bytes INTEGER NOT NULL
+);
+CREATE INDEX dir_snapshots_root ON dir_snapshots(root, created_at_us);
+CREATE TABLE dir_snapshot_entries(
+  snapshot_id INTEGER NOT NULL REFERENCES dir_snapshots(id),
+  rel_path BLOB NOT NULL, type INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+  mode INTEGER NOT NULL, stored INTEGER NOT NULL, sha256 BLOB REFERENCES blobs(sha256),
+  PRIMARY KEY(snapshot_id, rel_path)
+) WITHOUT ROWID;
+CREATE INDEX dir_snapshot_entries_blob ON dir_snapshot_entries(sha256) WHERE sha256 IS NOT NULL;
 )sql";
 
 // The timeline SQL assigns these kinds ranks 1 through 4 and sorts descending.
@@ -353,6 +376,300 @@ core::Error no_space() {
     return core::make_error(ErrorCode::NO_SPACE, "Latest history versions exceed the store limit");
 }
 
+constexpr std::size_t snapshot_depth = 256;
+constexpr std::size_t plan_item_limit = 5000;
+constexpr std::size_t restore_failure_limit = 1000;
+
+struct SnapshotEntry {
+    core::FileType type = core::FileType::OTHER;
+    std::uint64_t size = 0;
+    std::int64_t mtime = 0;
+    std::uint32_t mode = 0;
+    bool stored = false;
+    std::string digest;
+};
+
+using SnapshotEntries = std::map<std::string, SnapshotEntry>;
+
+DirSnapshot read_snapshot(const Statement &row) {
+    return {row.integer(0),
+            row.bytes(1),
+            row.bytes(2),
+            row.integer(3),
+            static_cast<std::uint32_t>(row.integer(4)),
+            static_cast<std::uint32_t>(row.integer(5)),
+            static_cast<std::uint32_t>(row.integer(6)),
+            static_cast<std::uint64_t>(row.integer(7))};
+}
+
+core::FileType file_type(mode_t mode) {
+    if (S_ISREG(mode)) {
+        return core::FileType::REGULAR;
+    }
+    if (S_ISDIR(mode)) {
+        return core::FileType::DIRECTORY;
+    }
+    return S_ISLNK(mode) ? core::FileType::SYMLINK : core::FileType::OTHER;
+}
+
+std::int64_t snapshot_mtime(const struct stat &info) {
+    std::int64_t mtime = 0;
+    if (__builtin_mul_overflow(info.st_mtim.tv_sec, ns_per_second, &mtime) ||
+        __builtin_add_overflow(mtime, info.st_mtim.tv_nsec, &mtime)) {
+        return 0;
+    }
+    return mtime;
+}
+
+bool same_entry(const struct stat &a, const struct stat &b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+bool same_contents(const struct stat &a, const struct stat &b) {
+    return same_entry(a, b) && a.st_size == b.st_size && a.st_mode == b.st_mode &&
+           a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+           a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+}
+
+std::string rel_parent(const std::string &path) {
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? std::string{} : path.substr(0, slash);
+}
+
+const char *entry_name(const std::string &path) { return path.c_str() + (path.rfind('/') + 1); }
+
+// Keep lookup relative to an open root and reject symlinks and mounted subtrees.
+UniqueFd open_descendant(int root, const std::string &rel, std::optional<dev_t> device) {
+    UniqueFd current;
+    for (std::size_t start = 0; start < rel.size();) {
+        const auto end = rel.find('/', start);
+        const auto name = rel.substr(start, end - start);
+        UniqueFd next(openat(current ? current.get() : root, name.c_str(),
+                             O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!next) {
+            return {};
+        }
+        if (device) {
+            struct stat info {};
+            if (fstat(next.get(), &info) != 0) {
+                return {};
+            }
+            if (info.st_dev != *device) {
+                errno = EXDEV;
+                return {};
+            }
+        }
+        current = std::move(next);
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return current ? std::move(current) : UniqueFd(openat(root, ".", O_PATH | O_CLOEXEC));
+}
+
+struct SnapshotRoot {
+    UniqueFd fd;
+    struct stat info {};
+
+    explicit SnapshotRoot(const std::string &path) {
+        const UniqueFd slash(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+        if (slash) {
+            fd = open_descendant(slash.get(), path.substr(1), std::nullopt);
+        }
+        if (!fd || fstat(fd.get(), &info) != 0) {
+            file_error("open snapshot root", path);
+        }
+    }
+};
+
+struct CloseDirectory {
+    void operator()(DIR *stream) const { closedir(stream); }
+};
+using Directory = std::unique_ptr<DIR, CloseDirectory>;
+
+Directory read_directory(int dir) {
+    UniqueFd fd(openat(dir, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    Directory stream(fd ? fdopendir(fd.get()) : nullptr);
+    if (stream) {
+        fd.release();
+    }
+    return stream;
+}
+
+class SnapshotProgress {
+  public:
+    explicit SnapshotProgress(const internal::SnapshotStep &step) : step_(step) {}
+
+    bool next() { return step_(++processed_ % 256 == 0); }
+
+    void check() {
+        if (!next()) {
+            throw core::make_error(ErrorCode::CANCELLED, "Directory snapshot interrupted");
+        }
+    }
+
+  private:
+    const internal::SnapshotStep &step_;
+    std::size_t processed_ = 0;
+};
+
+struct WalkEntry {
+    std::string rel;
+    int parent;
+    struct stat info;
+    Directory children;
+};
+
+template <typename Visit>
+bool walk_snapshot(DIR *stream, const std::string &prefix, std::size_t depth,
+                   SnapshotProgress &progress, const Visit &visit) {
+    bool complete = true;
+    const int parent = dirfd(stream);
+    for (;;) {
+        errno = 0;
+        const auto *item = readdir(stream);
+        if (!item) {
+            return complete && errno == 0;
+        }
+        const std::string_view name(item->d_name);
+        if (name == "." || name == "..") {
+            continue;
+        }
+        progress.check();
+        WalkEntry entry{prefix + item->d_name, parent, {}, {}};
+        if (fstatat(parent, item->d_name, &entry.info, AT_SYMLINK_NOFOLLOW) != 0) {
+            complete &= errno == ENOENT || errno == ENOTDIR;
+            continue;
+        }
+        if (!visit(entry, depth)) {
+            continue;
+        }
+        complete &=
+            walk_snapshot(entry.children.get(), entry.rel + '/', depth + 1, progress, visit);
+    }
+}
+
+bool open_children(WalkEntry &entry, dev_t device, std::size_t depth) {
+    if (!S_ISDIR(entry.info.st_mode) || entry.info.st_dev != device || depth >= snapshot_depth) {
+        return false;
+    }
+    UniqueFd fd(openat(entry.parent, entry_name(entry.rel),
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat opened {};
+    if (!fd || fstat(fd.get(), &opened) != 0 || !same_entry(entry.info, opened)) {
+        return false;
+    }
+    entry.children.reset(fdopendir(fd.get()));
+    if (entry.children) {
+        fd.release();
+    }
+    return static_cast<bool>(entry.children);
+}
+
+struct SnapshotRead {
+    std::string digest;
+    bool changed = false;
+};
+
+struct RestoreChange {
+    DirRestoreItem item;
+    std::string rel;
+    std::string digest;
+    std::uint32_t mode = 0;
+    struct stat observed {};
+};
+
+void add_preview(DirRestorePlan &plan, DirRestoreItem item) {
+    switch (item.action) {
+    case DirRestoreAction::RESTORE:
+        ++plan.restore_count;
+        break;
+    case DirRestoreAction::CREATE_DIR:
+        ++plan.create_dir_count;
+        break;
+    case DirRestoreAction::TRASH_EXTRA:
+        ++plan.trash_count;
+        break;
+    case DirRestoreAction::UNRESTORABLE:
+        ++plan.unrestorable_count;
+        break;
+    }
+    const auto less = [](const auto &a, const auto &b) { return a.path < b.path; };
+    if (plan.items.size() == plan_item_limit) {
+        plan.truncated = true;
+        if (!less(item, plan.items.front())) {
+            return;
+        }
+        std::pop_heap(plan.items.begin(), plan.items.end(), less);
+        plan.items.pop_back();
+    }
+    plan.items.push_back(std::move(item));
+    std::push_heap(plan.items.begin(), plan.items.end(), less);
+}
+
+bool restore_order(const RestoreChange &a, const RestoreChange &b) {
+    const auto phase = [](DirRestoreAction action) {
+        if (action == DirRestoreAction::CREATE_DIR) {
+            return 0;
+        }
+        return action == DirRestoreAction::RESTORE ? 1 : 2;
+    };
+    const auto depth = [&](const RestoreChange &change) {
+        const auto levels = std::count(change.rel.begin(), change.rel.end(), '/');
+        return phase(change.item.action) == 2 ? -levels : levels;
+    };
+    const auto left = std::make_pair(phase(a.item.action), depth(a));
+    const auto right = std::make_pair(phase(b.item.action), depth(b));
+    return left == right ? a.item.path < b.item.path : left < right;
+}
+
+SnapshotRead hash_snapshot_file(int parent, const std::string &rel, const struct stat &before,
+                                const TempFile *temp) {
+    const auto *name = entry_name(rel);
+    const UniqueFd fd(openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    struct stat opened {};
+    if (!fd || fstat(fd.get(), &opened) != 0) {
+        return {{}, errno == ENOENT || errno == ENOTDIR || errno == ELOOP};
+    }
+    if (!same_contents(before, opened)) {
+        return {{}, true};
+    }
+    Glib::Checksum checksum(Glib::Checksum::CHECKSUM_SHA256);
+    std::array<char, 65536> buffer{};
+    auto remaining = before.st_size;
+    for (;;) {
+        ssize_t count = 0;
+        try {
+            count = read_chunk(fd.get(), buffer.data(), buffer.size(), rel);
+        } catch (const core::Error &) {
+            return {};
+        }
+        if (count == 0) {
+            break;
+        }
+        if (count > remaining) {
+            return {{}, true};
+        }
+        remaining -= count;
+        checksum.update(reinterpret_cast<const guchar *>(buffer.data()), count);
+        if (temp) {
+            write_chunk(*temp, buffer.data(), count);
+        }
+    }
+    struct stat after {};
+    struct stat named {};
+    if (remaining != 0 || fstat(fd.get(), &after) != 0 ||
+        fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) != 0 || !same_contents(before, after) ||
+        !same_contents(after, named)) {
+        return {{}, true};
+    }
+    std::string digest(32, '\0');
+    gsize size = digest.size();
+    checksum.get_digest(reinterpret_cast<guint8 *>(digest.data()), &size);
+    return {std::move(digest), false};
+}
+
 } // namespace
 
 namespace internal {
@@ -426,9 +743,16 @@ class Store::Impl {
         bool over_limit = false;
         transaction([&] {
             removed.clear();
-            exec(db_.get(), "UPDATE blobs SET ref_count=(SELECT count(*) FROM versions v "
-                            "WHERE v.sha256=blobs.sha256) WHERE ref_count!=(SELECT count(*) "
-                            "FROM versions v WHERE v.sha256=blobs.sha256)");
+            exec(db_.get(), R"sql(
+                WITH refs AS (
+                    SELECT sha256, count(*) AS n FROM (
+                        SELECT sha256 FROM versions
+                        UNION ALL
+                        SELECT sha256 FROM dir_snapshot_entries WHERE sha256 IS NOT NULL
+                    ) GROUP BY sha256
+                )
+                UPDATE blobs SET ref_count=coalesce((SELECT n FROM refs WHERE sha256=blobs.sha256),0)
+            )sql");
             over_limit = trim_versions();
             collect_unused(removed);
             trim_events();
@@ -471,7 +795,8 @@ class Store::Impl {
     }
 
     Capture capture(const std::string &path, Origin origin, const std::function<void()> &after_copy,
-                    bool defer_retry, std::optional<BaselineSource> baseline) {
+                    bool defer_retry, std::optional<CaptureSource> source,
+                    bool keep_duplicate = false) {
         const auto valid = core::validate_absolute(path);
         if (!valid) {
             throw valid.error();
@@ -486,11 +811,11 @@ class Store::Impl {
             throw no_space();
         }
 
-        auto capture = capture_once(path, origin, after_copy, baseline);
+        auto capture = capture_once(path, origin, after_copy, source, keep_duplicate);
         if (capture.changed && !defer_retry) {
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(options_.limits.capture_delay_ms));
-            capture = capture_once(path, origin, after_copy, baseline);
+            capture = capture_once(path, origin, after_copy, source, keep_duplicate);
         }
         return capture;
     }
@@ -830,6 +1155,518 @@ class Store::Impl {
         return {};
     }
 
+    DirSnapshot create_snapshot(const std::string &root, const std::string &label,
+                                const SnapshotStep &step) {
+        if (!valid_history_label(label)) {
+            throw core::make_error(ErrorCode::FAILED, "Invalid snapshot label");
+        }
+        DirSnapshot snapshot{0, checked_root(root), label, g_get_real_time()};
+        const SnapshotRoot opened(snapshot.root);
+        const auto stream = read_directory(opened.fd.get());
+        if (!stream) {
+            file_error("read snapshot root", snapshot.root);
+        }
+        if (over_limit_) {
+            throw no_space();
+        }
+        SnapshotEntries entries;
+        SnapshotProgress progress(step);
+        std::unordered_set<std::string> installed;
+        std::uint64_t new_bytes = 0;
+        std::vector<std::string> removed;
+        bool over_limit = false;
+        try {
+            if (!is_excluded(snapshot.root, options_.data_dir)) {
+                walk_snapshot(
+                    stream.get(), {}, 1, progress, [&](WalkEntry &found, std::size_t depth) {
+                        if (entries.size() >= options_.limits.snapshot_max_files) {
+                            throw core::make_error(ErrorCode::TOO_LARGE,
+                                                   "Snapshot entry limit exceeded");
+                        }
+                        SnapshotEntry entry;
+                        update_snapshot_entry(entry, found.info);
+                        const auto path = core::path_join(snapshot.root, found.rel);
+                        if (!is_excluded(path, options_.data_dir)) {
+                            if (entry.type == core::FileType::DIRECTORY) {
+                                entry.stored = open_children(found, opened.info.st_dev, depth);
+                            } else if (entry.type == core::FileType::REGULAR &&
+                                       found.info.st_dev == opened.info.st_dev) {
+                                save_snapshot_file(found, entry, installed, new_bytes);
+                            }
+                        }
+                        if (!entry.stored) {
+                            ++snapshot.not_stored;
+                        } else if (entry.type == core::FileType::DIRECTORY) {
+                            ++snapshot.dirs;
+                        } else {
+                            ++snapshot.files;
+                            snapshot.total_bytes += entry.size;
+                        }
+                        const bool descend =
+                            entry.stored && entry.type == core::FileType::DIRECTORY;
+                        entries.emplace(found.rel, std::move(entry));
+                        return descend;
+                    });
+            }
+            progress.check();
+            transaction([&] {
+                removed.clear();
+                insert_snapshot(snapshot, entries);
+                trim_snapshots(snapshot.root);
+                over_limit = trim_store();
+                collect_unused(removed);
+                if (fault_ == testing::FaultPoint::BEFORE_SNAPSHOT_COMMIT) {
+                    _exit(77);
+                }
+                if (fault_ == testing::FaultPoint::KILL_BEFORE_SNAPSHOT_COMMIT) {
+                    std::raise(SIGKILL);
+                    _exit(77);
+                }
+            });
+        } catch (...) {
+            for (const auto &hex : installed) {
+                const auto path = blob_path(hex);
+                if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+                    g_message("History could not remove an uncommitted snapshot blob");
+                }
+            }
+            throw;
+        }
+        over_limit_ = over_limit;
+        unlink_blobs(removed);
+        return snapshot;
+    }
+
+    std::vector<DirSnapshot> snapshots(const std::string &root) {
+        auto rows = sql("SELECT id,root,label,created_at_us,files,dirs,not_stored,total_bytes "
+                        "FROM dir_snapshots WHERE root=?1 ORDER BY created_at_us DESC,id DESC");
+        rows.bind(1, checked_root(root));
+        std::vector<DirSnapshot> result;
+        while (rows.row()) {
+            result.push_back(read_snapshot(rows));
+        }
+        return result;
+    }
+
+    core::Status delete_snapshot(DirSnapshotId id) {
+        std::vector<std::string> removed;
+        bool over_limit = false;
+        transaction([&] {
+            snapshot_root(id);
+            remove_snapshot(id);
+            removed.clear();
+            over_limit = trim_store();
+            collect_unused(removed);
+        });
+        over_limit_ = over_limit;
+        unlink_blobs(removed);
+        return {};
+    }
+
+    DirRestorePlan plan_restore(DirSnapshotId id, bool trash_extra, const SnapshotStep &step) {
+        DirRestorePlan plan;
+        plan.snapshot = id;
+        const auto root = snapshot_root(id);
+        const SnapshotRoot opened(root);
+        SnapshotProgress progress(step);
+        plan.unchanged =
+            compare_snapshot(id, root, opened, trash_extra, progress, [&](RestoreChange change) {
+                add_preview(plan, std::move(change.item));
+            });
+        std::sort(plan.items.begin(), plan.items.end(),
+                  [](const auto &a, const auto &b) { return a.path < b.path; });
+        return plan;
+    }
+
+    DirRestoreResult restore_snapshot(DirSnapshotId id, bool trash_extra, const SnapshotStep &step,
+                                      const std::function<void(Version)> &added) {
+        const auto root = snapshot_root(id);
+        const SnapshotRoot opened(root);
+        SnapshotProgress progress(step);
+        DirRestoreResult result;
+        std::vector<RestoreChange> changes;
+        try {
+            compare_snapshot(id, root, opened, trash_extra, progress, [&](RestoreChange change) {
+                if (change.item.action != DirRestoreAction::UNRESTORABLE) {
+                    changes.push_back(std::move(change));
+                }
+            });
+        } catch (const core::Error &error) {
+            if (error.code != ErrorCode::CANCELLED) {
+                throw;
+            }
+            result.interrupted = true;
+            return result;
+        }
+        std::sort(changes.begin(), changes.end(), restore_order);
+        for (const auto &change : changes) {
+            if (!progress.next()) {
+                result.interrupted = true;
+                break;
+            }
+            const auto status = this->result<void>(
+                [&] { return apply_snapshot_change(root, opened, change, added, result); });
+            if (!status) {
+                if (result.failed.size() == restore_failure_limit) {
+                    result.failed_more = true;
+                } else {
+                    result.failed.emplace_back(change.item.path, status.error());
+                }
+            }
+        }
+        return result;
+    }
+
+    static std::string checked_root(const std::string &root) {
+        if (const auto valid = core::validate_absolute(root); !valid) {
+            throw valid.error();
+        }
+        return core::canonicalize(root);
+    }
+
+    std::string snapshot_root(DirSnapshotId id) {
+        auto row = sql("SELECT root FROM dir_snapshots WHERE id=?1");
+        row.bind(1, id);
+        if (!row.row()) {
+            throw core::make_error(ErrorCode::NOT_FOUND, "Directory snapshot not found");
+        }
+        return checked_root(row.bytes(0));
+    }
+
+    static void update_snapshot_entry(SnapshotEntry &entry, const struct stat &info) {
+        entry.type = file_type(info.st_mode);
+        entry.size = entry.type == core::FileType::REGULAR ? info.st_size : 0;
+        entry.mtime = snapshot_mtime(info);
+        entry.mode = info.st_mode & 07777;
+    }
+
+    void save_snapshot_file(WalkEntry &found, SnapshotEntry &entry,
+                            std::unordered_set<std::string> &installed, std::uint64_t &new_bytes) {
+        const auto limit = std::min(options_.limits.max_file_bytes, max_content_bytes);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (entry.type != core::FileType::REGULAR || entry.size > limit) {
+                return;
+            }
+            const TempFile temp(tmp_ + "/snapshot-XXXXXX");
+            auto read = hash_snapshot_file(found.parent, found.rel, found.info, &temp);
+            if (!read.digest.empty()) {
+                const auto hex = hex_digest(read.digest);
+                if (const auto status = disk::symlink_status(blob_path(hex));
+                    !disk::exists(status)) {
+                    if (entry.size > options_.limits.snapshot_max_bytes - new_bytes) {
+                        throw core::make_error(ErrorCode::TOO_LARGE,
+                                               "Snapshot byte limit exceeded");
+                    }
+                    installed.insert(hex);
+                    install_blob(temp, hex);
+                    new_bytes += entry.size;
+                } else if (!disk::is_regular_file(status)) {
+                    throw core::make_error(ErrorCode::IO,
+                                           "History blob path is not a regular file");
+                }
+                entry.digest = std::move(read.digest);
+                entry.stored = true;
+                return;
+            }
+            if (!read.changed || attempt != 0) {
+                return;
+            }
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(options_.limits.capture_delay_ms));
+            struct stat current {};
+            if (fstatat(found.parent, entry_name(found.rel), &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+                current.st_dev != found.info.st_dev) {
+                return;
+            }
+            found.info = current;
+            update_snapshot_entry(entry, current);
+        }
+    }
+
+    void insert_snapshot(DirSnapshot &snapshot, const SnapshotEntries &entries) {
+        for (const auto &[rel, entry] : entries) {
+            if (!entry.digest.empty()) {
+                add_blob_ref(entry.digest, entry.size, snapshot.created_at_us);
+            }
+        }
+        auto insert =
+            sql("INSERT INTO dir_snapshots(root,label,created_at_us,files,dirs,not_stored,"
+                "total_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7)");
+        insert.bind(1, snapshot.root);
+        insert.bind(2, snapshot.label);
+        insert.bind(3, snapshot.created_at_us);
+        insert.bind(4, snapshot.files);
+        insert.bind(5, snapshot.dirs);
+        insert.bind(6, snapshot.not_stored);
+        insert.bind(7, static_cast<std::int64_t>(snapshot.total_bytes));
+        insert.run();
+        snapshot.id = sqlite3_last_insert_rowid(db_.get());
+        auto row = sql("INSERT INTO dir_snapshot_entries(snapshot_id,rel_path,type,size,mtime_ns,"
+                       "mode,stored,sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+        for (const auto &[rel, entry] : entries) {
+            row.bind(1, snapshot.id);
+            row.bind(2, rel);
+            row.bind(3, static_cast<int>(entry.type));
+            row.bind(4, static_cast<std::int64_t>(entry.size));
+            row.bind(5, entry.mtime);
+            row.bind(6, entry.mode);
+            row.bind(7, entry.stored);
+            if (entry.digest.empty()) {
+                row.bind_null(8);
+            } else {
+                row.bind(8, entry.digest);
+            }
+            row.run();
+            row.reset();
+        }
+    }
+
+    void remove_snapshot(DirSnapshotId id) {
+        auto refs = sql("SELECT sha256,count(*) FROM dir_snapshot_entries WHERE snapshot_id=?1 "
+                        "AND sha256 IS NOT NULL GROUP BY sha256");
+        refs.bind(1, id);
+        auto lower = sql("UPDATE blobs SET ref_count=ref_count-?2 WHERE sha256=?1");
+        while (refs.row()) {
+            lower.bind(1, refs.bytes(0));
+            lower.bind(2, refs.integer(1));
+            lower.run();
+            lower.reset();
+        }
+        auto entries = sql("DELETE FROM dir_snapshot_entries WHERE snapshot_id=?1");
+        entries.bind(1, id);
+        entries.run();
+        auto snapshot = sql("DELETE FROM dir_snapshots WHERE id=?1");
+        snapshot.bind(1, id);
+        snapshot.run();
+    }
+
+    void trim_snapshots(const std::string &root) {
+        auto rows = sql("SELECT id FROM dir_snapshots WHERE root=?1 "
+                        "ORDER BY created_at_us DESC,id DESC LIMIT -1 OFFSET ?2");
+        rows.bind(1, root);
+        rows.bind(2, std::max(1u, options_.limits.snapshots_per_root));
+        std::vector<DirSnapshotId> expired;
+        while (rows.row()) {
+            expired.push_back(rows.integer(0));
+        }
+        for (const auto id : expired) {
+            remove_snapshot(id);
+        }
+    }
+
+    SnapshotEntries snapshot_entries(DirSnapshotId id) {
+        auto rows = sql("SELECT rel_path,type,size,mtime_ns,mode,stored,sha256 "
+                        "FROM dir_snapshot_entries WHERE snapshot_id=?1 ORDER BY rel_path");
+        rows.bind(1, id);
+        SnapshotEntries result;
+        while (rows.row()) {
+            auto rel = rows.bytes(0);
+            if (rel.empty() || rel.front() == '/' || core::canonicalize('/' + rel) != '/' + rel ||
+                rel.find('\0') != std::string::npos) {
+                throw core::make_error(ErrorCode::INVALID_PATH, "Invalid snapshot entry path");
+            }
+            result.emplace(std::move(rel),
+                           SnapshotEntry{static_cast<core::FileType>(rows.integer(1)),
+                                         static_cast<std::uint64_t>(rows.integer(2)),
+                                         rows.integer(3),
+                                         static_cast<std::uint32_t>(rows.integer(4)),
+                                         rows.integer(5) != 0, rows.bytes(6)});
+        }
+        return result;
+    }
+
+    std::optional<RestoreChange> compare_entry(const std::string &root, const SnapshotRoot &opened,
+                                               const std::string &rel,
+                                               const SnapshotEntry &entry) const {
+        RestoreChange change{
+            {core::path_join(root, rel), DirRestoreAction::RESTORE, entry.type, 0, {}},
+            rel,
+            entry.digest,
+            entry.mode,
+            {}};
+        const auto unavailable = [&](const char *reason) {
+            change.item.action = DirRestoreAction::UNRESTORABLE;
+            change.item.reason = reason;
+        };
+        if (!entry.stored) {
+            unavailable("No saved content for this item");
+            return change;
+        }
+        if (entry.type == core::FileType::REGULAR &&
+            (entry.digest.size() != 32 || !blob_present(entry.digest))) {
+            unavailable("Saved content is missing");
+            return change;
+        }
+        const auto parent = open_descendant(opened.fd.get(), rel_parent(rel), opened.info.st_dev);
+        const bool exists = parent && fstatat(parent.get(), entry_name(rel), &change.observed,
+                                              AT_SYMLINK_NOFOLLOW) == 0;
+        if ((!exists && (errno == ENOTDIR || errno == EXDEV || errno == ELOOP)) ||
+            (exists && (file_type(change.observed.st_mode) != entry.type ||
+                        change.observed.st_dev != opened.info.st_dev))) {
+            unavailable("An item of a different type or filesystem blocks this path");
+            return change;
+        }
+        if (entry.type == core::FileType::DIRECTORY) {
+            if (exists) {
+                return std::nullopt;
+            }
+            change.item.action = DirRestoreAction::CREATE_DIR;
+        } else {
+            if (exists && static_cast<std::uint64_t>(change.observed.st_size) == entry.size &&
+                (change.observed.st_mode & 07777) == entry.mode &&
+                hash_snapshot_file(parent.get(), rel, change.observed, nullptr).digest ==
+                    entry.digest) {
+                return std::nullopt;
+            }
+            change.item.size = entry.size;
+        }
+        return change;
+    }
+
+    bool trashable_subtree(const std::string &root, WalkEntry &entry, dev_t device,
+                           std::size_t depth, SnapshotProgress &progress) const {
+        if (!open_children(entry, device, depth)) {
+            return false;
+        }
+        bool safe = true;
+        const bool complete = walk_snapshot(
+            entry.children.get(), entry.rel + '/', depth + 1, progress,
+            [&](WalkEntry &child, std::size_t level) {
+                if (child.info.st_dev != device ||
+                    is_excluded(core::path_join(root, child.rel), options_.data_dir)) {
+                    safe = false;
+                } else if (S_ISDIR(child.info.st_mode)) {
+                    if (open_children(child, device, level)) {
+                        return true;
+                    }
+                    safe = false;
+                }
+                return false;
+            });
+        return safe && complete;
+    }
+
+    template <typename Add>
+    std::uint32_t compare_snapshot(DirSnapshotId id, const std::string &root,
+                                   const SnapshotRoot &opened, bool trash_extra,
+                                   SnapshotProgress &progress, const Add &add) {
+        const auto stream = read_directory(opened.fd.get());
+        if (!stream) {
+            file_error("read snapshot root", root);
+        }
+        const auto entries = snapshot_entries(id);
+        std::uint32_t unchanged = 0;
+        for (const auto &[rel, entry] : entries) {
+            progress.check();
+            if (auto change = compare_entry(root, opened, rel, entry)) {
+                add(std::move(*change));
+            } else {
+                ++unchanged;
+            }
+        }
+        if (trash_extra && !is_excluded(root, options_.data_dir)) {
+            walk_snapshot(stream.get(), {}, 1, progress, [&](WalkEntry &entry, std::size_t depth) {
+                const auto known = entries.find(entry.rel);
+                const auto device = opened.info.st_dev;
+                if (known != entries.end()) {
+                    return known->second.stored &&
+                           known->second.type == core::FileType::DIRECTORY &&
+                           open_children(entry, device, depth);
+                }
+                const auto path = core::path_join(root, entry.rel);
+                if (entry.info.st_dev == device && !is_excluded(path, options_.data_dir) &&
+                    (!S_ISDIR(entry.info.st_mode) ||
+                     trashable_subtree(root, entry, device, depth, progress))) {
+                    add({{path,
+                          DirRestoreAction::TRASH_EXTRA,
+                          file_type(entry.info.st_mode),
+                          0,
+                          {}},
+                         std::move(entry.rel),
+                         {},
+                         0,
+                         entry.info});
+                }
+                return false;
+            });
+        }
+        return unchanged;
+    }
+
+    bool blob_present(const std::string &digest) const {
+        return disk::is_regular_file(disk::symlink_status(blob_path(hex_digest(digest))));
+    }
+
+    core::Status apply_snapshot_change(const std::string &root, const SnapshotRoot &opened,
+                                       const RestoreChange &change,
+                                       const std::function<void(Version)> &added,
+                                       DirRestoreResult &result) {
+        const auto &path = change.item.path;
+        const auto action = change.item.action;
+        const auto safe = core::check_protected(path, action == DirRestoreAction::TRASH_EXTRA
+                                                          ? core::PathOp::REMOVE
+                                                          : core::PathOp::WRITE);
+        if (!safe) {
+            return safe.error();
+        }
+        const auto parent_path = rel_parent(change.rel);
+        const auto *name = entry_name(change.rel);
+        const SnapshotRoot current(root);
+        if (!same_entry(opened.info, current.info)) {
+            return core::make_error(ErrorCode::CONFLICT, "Snapshot root changed during restore");
+        }
+        const auto parent = open_descendant(current.fd.get(), parent_path, current.info.st_dev);
+        if (!parent) {
+            return core::error_from_errno(errno, "open restore parent", path);
+        }
+        if (action == DirRestoreAction::CREATE_DIR) {
+            const auto made = fs::create_dir(
+                parent_path.empty() ? root : core::path_join(root, parent_path), name);
+            if (!made) {
+                return made.error();
+            }
+            ++result.created_dirs;
+            return {};
+        }
+        struct stat now {};
+        const bool exists = fstatat(parent.get(), name, &now, AT_SYMLINK_NOFOLLOW) == 0;
+        if (!exists && errno != ENOENT) {
+            return core::error_from_errno(errno, "check restore target", path);
+        }
+        if (action == DirRestoreAction::TRASH_EXTRA) {
+            if (!exists || !same_contents(change.observed, now)) {
+                return core::make_error(ErrorCode::CONFLICT, "Extra item changed during restore");
+            }
+            const auto trashed = fs::trash(path);
+            if (trashed) {
+                ++result.trashed;
+            }
+            return trashed;
+        }
+        std::optional<fs::FileStamp> expected;
+        if (exists) {
+            if (!S_ISREG(now.st_mode) || now.st_dev != current.info.st_dev) {
+                return core::make_error(ErrorCode::CONFLICT, "Restore target type changed");
+            }
+            auto saved = capture(path, Origin::PRE_RESTORE, {}, false,
+                                 CaptureSource{parent.get(), name, max_content_bytes}, true);
+            if (!saved.stamp) {
+                return core::make_error(ErrorCode::CONFLICT, "File changed during history capture");
+            }
+            expected = saved.stamp;
+            if (saved.version) {
+                added(std::move(*saved.version));
+            }
+        }
+        const auto written =
+            fs::install_file(path, blob_path(hex_digest(change.digest)), expected, change.mode);
+        if (!written) {
+            return written.error();
+        }
+        ++result.restored;
+        return {};
+    }
+
     struct VersionSource {
         std::string path;
         std::string blob;
@@ -928,7 +1765,10 @@ class Store::Impl {
             auto match = sql("SELECT at_us,id,from_path FROM renames WHERE to_path=?1 "
                              "AND (?2 OR is_dir=1) AND (?3 IS NULL OR at_us<?3) "
                              "ORDER BY at_us DESC,id DESC LIMIT 1");
+            auto departure = sql("SELECT at_us,id FROM renames WHERE from_path=?1 "
+                                 "AND (?2 OR is_dir=1) ORDER BY at_us DESC,id DESC LIMIT 1");
             std::pair<std::int64_t, std::int64_t> newest{};
+            std::optional<std::pair<std::int64_t, std::int64_t>> last_departure;
             std::string previous;
             auto candidate = step.path;
             for (;;) {
@@ -947,13 +1787,23 @@ class Store::Impl {
                     }
                 }
                 match.reset();
+                if (!step.before) {
+                    departure.bind(1, candidate);
+                    departure.bind(2, candidate == step.path);
+                    if (departure.row()) {
+                        const auto key = std::make_pair(departure.integer(0), departure.integer(1));
+                        last_departure = std::max(last_departure, std::optional{key});
+                    }
+                    departure.reset();
+                }
                 if (candidate == "/") {
                     break;
                 }
                 const auto slash = candidate.find_last_of('/');
                 candidate.resize(std::max<std::size_t>(1, slash));
             }
-            if (!core::validate_absolute(previous) ||
+            // An older arrival belongs to the name before its last departure.
+            if (last_departure >= std::optional{newest} || !core::validate_absolute(previous) ||
                 std::any_of(paths.begin(), paths.end(),
                             [&](const auto &seen) { return seen.path == previous; })) {
                 break;
@@ -1031,7 +1881,7 @@ class Store::Impl {
         }
         exec(db_.get(),
              "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY");
-        constexpr std::array migrations{&Impl::migrate_v1, &Impl::migrate_v2};
+        constexpr std::array migrations{&Impl::migrate_v1, &Impl::migrate_v2, &Impl::migrate_v3};
         for (auto step = version; step < static_cast<std::int64_t>(migrations.size()); ++step) {
             transaction([&] {
                 if (schema_version() == step) {
@@ -1045,7 +1895,7 @@ class Store::Impl {
         auto statement = sql("PRAGMA user_version");
         statement.row();
         const auto version = statement.integer(0);
-        if (version < 0 || version > 2) {
+        if (version < 0 || version > 3) {
             throw core::make_error(ErrorCode::NOT_SUPPORTED, "History database schema is newer");
         }
         return version;
@@ -1067,6 +1917,14 @@ class Store::Impl {
             _exit(77);
         }
         exec(db_.get(), "PRAGMA user_version=2");
+    }
+
+    void migrate_v3() {
+        exec(db_.get(), schema_v3);
+        if (fault_ == testing::FaultPoint::AFTER_SNAPSHOT_MIGRATION) {
+            _exit(77);
+        }
+        exec(db_.get(), "PRAGMA user_version=3");
     }
 
     std::string blob_path(const std::string &hex) const {
@@ -1265,9 +2123,9 @@ class Store::Impl {
 
     Capture capture_once(const std::string &path, Origin origin,
                          const std::function<void()> &after_copy,
-                         std::optional<BaselineSource> baseline) {
-        const UniqueFd source(openat(baseline ? baseline->parent_fd : AT_FDCWD,
-                                     baseline ? baseline->name : path.c_str(),
+                         std::optional<CaptureSource> location, bool keep_duplicate) {
+        const UniqueFd source(openat(location ? location->parent_fd : AT_FDCWD,
+                                     location ? location->name : path.c_str(),
                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
         if (!source) {
             if (origin != Origin::PRE_RESTORE &&
@@ -1282,9 +2140,9 @@ class Store::Impl {
             file_error("fstat capture source", path);
         }
         auto limit = std::min(options_.limits.max_file_bytes, max_content_bytes);
-        if (baseline) {
+        if (location && origin == Origin::BASELINE) {
             limit =
-                std::min({limit, options_.limits.baseline_max_file_bytes, baseline->bytes_left});
+                std::min({limit, options_.limits.baseline_max_file_bytes, location->bytes_left});
         }
         if (!S_ISREG(before.st_mode)) {
             if (origin == Origin::PRE_RESTORE) {
@@ -1345,7 +2203,7 @@ class Store::Impl {
         std::string digest(32, '\0');
         gsize digest_size = digest.size();
         checksum.get_digest(reinterpret_cast<guint8 *>(digest.data()), &digest_size);
-        {
+        if (!keep_duplicate) {
             auto latest =
                 sql("SELECT sha256 FROM versions WHERE path=?1 ORDER BY number DESC LIMIT 1");
             latest.bind(1, path);
@@ -1396,14 +2254,17 @@ class Store::Impl {
         }
     }
 
-    void insert_version(Version &version, const std::string &digest) {
+    void add_blob_ref(const std::string &digest, std::uint64_t size, std::int64_t created_at_us) {
         auto blob = sql("INSERT INTO blobs(sha256,size,ref_count,created_at_us) VALUES(?1,?2,1,?3) "
                         "ON CONFLICT(sha256) DO UPDATE SET ref_count=ref_count+1");
         blob.bind(1, digest);
-        blob.bind(2, static_cast<std::int64_t>(version.size));
-        blob.bind(3, version.captured_at_us);
+        blob.bind(2, static_cast<std::int64_t>(size));
+        blob.bind(3, created_at_us);
         blob.run();
+    }
 
+    void insert_version(Version &version, const std::string &digest) {
+        add_blob_ref(digest, version.size, version.captured_at_us);
         auto file = sql("INSERT INTO files(path,last_number) VALUES(?1,1) ON CONFLICT(path) "
                         "DO UPDATE SET last_number=last_number+1,deleted_at_us=NULL,moved_to=NULL "
                         "RETURNING last_number");
@@ -1558,6 +2419,10 @@ class Store::Impl {
                 auto versions = sql("DELETE FROM versions WHERE sha256=?1");
                 versions.bind(1, digest);
                 versions.run();
+                auto entries = sql("UPDATE dir_snapshot_entries SET sha256=NULL,stored=0 "
+                                   "WHERE sha256=?1");
+                entries.bind(1, digest);
+                entries.run();
                 auto blob = sql("DELETE FROM blobs WHERE sha256=?1");
                 blob.bind(1, digest);
                 blob.run();
@@ -1598,9 +2463,9 @@ core::Status Store::record(const std::vector<core::EventPtr> &events,
 }
 core::Result<Capture> Store::capture(const std::string &path, Origin origin,
                                      const std::function<void()> &after_copy, bool defer_retry,
-                                     std::optional<BaselineSource> baseline) {
+                                     std::optional<CaptureSource> source) {
     return impl_->result<Capture>(
-        [&] { return impl_->capture(path, origin, after_copy, defer_retry, baseline); });
+        [&] { return impl_->capture(path, origin, after_copy, defer_retry, source); });
 }
 core::Status Store::start_scan() {
     return impl_->result<void>([&]() -> core::Status {
@@ -1650,6 +2515,28 @@ core::Result<std::vector<Checkpoint>> Store::checkpoints(const std::string &root
 }
 core::Status Store::delete_checkpoint(CheckpointId id) {
     return impl_->result<void>([&] { return impl_->delete_checkpoint(id); });
+}
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): mirrors the snapshot API.
+core::Result<DirSnapshot> Store::create_snapshot(const std::string &root, const std::string &label,
+                                                 const SnapshotStep &step) {
+    return impl_->result<DirSnapshot>([&] { return impl_->create_snapshot(root, label, step); });
+}
+core::Result<std::vector<DirSnapshot>> Store::snapshots(const std::string &root) {
+    return impl_->result<std::vector<DirSnapshot>>([&] { return impl_->snapshots(root); });
+}
+core::Status Store::delete_snapshot(DirSnapshotId id) {
+    return impl_->result<void>([&] { return impl_->delete_snapshot(id); });
+}
+core::Result<DirRestorePlan> Store::plan_restore(DirSnapshotId id, bool trash_extra,
+                                                 const SnapshotStep &step) {
+    return impl_->result<DirRestorePlan>(
+        [&] { return impl_->plan_restore(id, trash_extra, step); });
+}
+core::Result<DirRestoreResult> Store::restore_snapshot(DirSnapshotId id, bool trash_extra,
+                                                       const SnapshotStep &step,
+                                                       const std::function<void(Version)> &added) {
+    return impl_->result<DirRestoreResult>(
+        [&] { return impl_->restore_snapshot(id, trash_extra, step, added); });
 }
 core::Status Store::close() {
     auto result = impl_->result<void>([&]() -> core::Status {

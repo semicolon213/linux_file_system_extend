@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -121,6 +122,11 @@ bool is_excluded(const std::string &path, const std::string &data_dir) {
            });
 }
 
+bool internal::valid_history_label(const std::string &label) {
+    return !label.empty() && label.size() <= 200 &&
+           g_utf8_validate(label.data(), static_cast<gssize>(label.size()), nullptr);
+}
+
 class History::Impl {
     using Work = std::function<void(Store &)>;
     struct Read {
@@ -129,7 +135,8 @@ class History::Impl {
     using Command = std::variant<Batch, Work, Read>;
     using Delivery = std::function<void(Impl &)>;
     using Slot = std::variant<HistorySlot, DeletedSlot, ContentSlot, RestoreSlot, TimelineSlot,
-                              CheckpointSlot, CheckpointListSlot, DoneSlot>;
+                              CheckpointSlot, CheckpointListSlot, DoneSlot, DirSnapshotSlot,
+                              DirSnapshotListSlot, DirRestorePlanSlot, DirRestoreSlot>;
     struct CaptureJob {
         std::string path;
         bool retry;
@@ -280,8 +287,7 @@ class History::Impl {
                 if (const auto valid = core::validate_absolute(root); !valid) {
                     return valid.error();
                 }
-                if (label.empty() || label.size() > 200 ||
-                    !g_utf8_validate(label.data(), static_cast<gssize>(label.size()), nullptr)) {
+                if (!internal::valid_history_label(label)) {
                     return core::make_error(ErrorCode::FAILED, "Invalid checkpoint label");
                 }
                 const auto path = core::canonicalize(root);
@@ -297,6 +303,65 @@ class History::Impl {
                 return store.create_checkpoint(path, label);
             },
             true);
+    }
+
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): matches the public snapshot API.
+    void create_snapshot(const std::string &root, const Glib::ustring &label,
+                         DirSnapshotSlot done) {
+        request(
+            std::move(done),
+            [this, root, label = label.raw()](Store &store) {
+                auto result = store.create_snapshot(root, label, snapshot_step());
+                if (result) {
+                    write_succeeded();
+                } else if (result.error().code == ErrorCode::NO_SPACE) {
+                    write_failed(result.error(), std::nullopt);
+                }
+                return result;
+            },
+            true);
+    }
+
+    void delete_snapshot(DirSnapshotId id, DoneSlot done) {
+        request(
+            std::move(done),
+            [this, id](Store &store) {
+                auto result = store.delete_snapshot(id);
+                if (result) {
+                    write_succeeded();
+                }
+                return result;
+            },
+            true);
+    }
+
+    void plan_snapshot(DirSnapshotId id, bool trash_extra, DirRestorePlanSlot done) {
+        request(
+            std::move(done),
+            [this, id, trash_extra](Store &store) {
+                return store.plan_restore(id, trash_extra, snapshot_step());
+            },
+            true);
+    }
+
+    void restore_snapshot(DirSnapshotId id, bool trash_extra, fs::Confirmation confirmation,
+                          DirRestoreSlot done) {
+        request(
+            std::move(done),
+            [this, id, trash_extra, confirmation](Store &store) -> core::Result<DirRestoreResult> {
+                if (confirmation != fs::Confirmation::CONFIRMED) {
+                    return core::make_error(ErrorCode::NOT_CONFIRMED,
+                                            "Restore requires confirmation");
+                }
+                auto result = store.restore_snapshot(
+                    id, trash_extra, snapshot_step(),
+                    [this](Version version) { emit_version(std::move(version)); });
+                if (result && !result.value().interrupted) {
+                    write_succeeded();
+                }
+                return result;
+            },
+            confirmation == fs::Confirmation::CONFIRMED);
     }
 
     void capture(const std::string &path, Origin origin, std::function<void()> after_copy) {
@@ -628,7 +693,7 @@ class History::Impl {
         }
         auto result =
             store_.capture(path, Origin::BASELINE, {}, false,
-                           internal::BaselineSource{parent, entry->d_name, scan.bytes_left});
+                           internal::CaptureSource{parent, entry->d_name, scan.bytes_left});
         if (result) {
             const auto &stamp = result.value().stamp;
             if (stamp) {
@@ -685,6 +750,30 @@ class History::Impl {
             commands_.pop_front();
         }
         work(store_);
+    }
+
+    internal::SnapshotStep snapshot_step() {
+        return [this](bool service_queue) {
+            std::deque<Command> ready;
+            if (service_queue) {
+                const std::lock_guard<std::mutex> lock(command_mutex_);
+                while (!stopping_ && !commands_.empty() &&
+                       !std::holds_alternative<Work>(commands_.front())) {
+                    ready.push_back(std::move(commands_.front()));
+                    commands_.pop_front();
+                }
+            }
+            for (auto &command : ready) {
+                if (auto *batch = std::get_if<Batch>(&command)) {
+                    run_batch(*batch);
+                    const std::lock_guard<std::mutex> lock(command_mutex_);
+                    pending_ -= batch->events.size();
+                } else if (!stopping_) {
+                    std::get<Read>(command).work(store_);
+                }
+            }
+            return !stopping_ && !disabled_;
+        };
     }
 
     void run_batch(const Batch &batch) {
@@ -843,7 +932,7 @@ class History::Impl {
 
     State state_ = State::READY;
     State worker_state_ = State::READY;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
     bool dispatching_ = false;
     bool recovered_ = false;
 };
@@ -919,6 +1008,29 @@ void History::delete_checkpoint_async(CheckpointId id, DoneSlot done) {
 void History::restore_to_async(VersionId id, const std::string &target,
                                fs::Confirmation confirmation, RestoreSlot done) {
     impl_->restore(id, confirmation, std::move(done), target);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): matches the public snapshot API.
+void History::create_dir_snapshot_async(const std::string &root, const Glib::ustring &label,
+                                        DirSnapshotSlot done) {
+    impl_->create_snapshot(root, label, std::move(done));
+}
+
+void History::list_dir_snapshots_async(const std::string &root, DirSnapshotListSlot done) {
+    impl_->request(std::move(done), [root](Store &store) { return store.snapshots(root); });
+}
+
+void History::delete_dir_snapshot_async(DirSnapshotId id, DoneSlot done) {
+    impl_->delete_snapshot(id, std::move(done));
+}
+
+void History::plan_dir_restore_async(DirSnapshotId id, bool trash_extra, DirRestorePlanSlot done) {
+    impl_->plan_snapshot(id, trash_extra, std::move(done));
+}
+
+void History::restore_dir_async(DirSnapshotId id, bool trash_extra, fs::Confirmation confirmation,
+                                DirRestoreSlot done) {
+    impl_->restore_snapshot(id, trash_extra, confirmation, std::move(done));
 }
 
 sigc::signal<void(const Version &)> &History::signal_version_added() {

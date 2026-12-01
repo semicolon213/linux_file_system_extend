@@ -10,6 +10,9 @@ enum class FaultPoint : std::uint8_t {
     AFTER_BLOB_RENAME,
     AFTER_COMMIT_BEFORE_UNLINK,
     AFTER_MIGRATION_BACKFILL,
+    AFTER_SNAPSHOT_MIGRATION,
+    BEFORE_SNAPSHOT_COMMIT,
+    KILL_BEFORE_SNAPSHOT_COMMIT,
 };
 
 void set_fault(History &history, FaultPoint point);
