@@ -13,6 +13,8 @@
 #include "nav/nav.hpp"
 #include "ui/change_panel.hpp"
 #include "ui/disk_view.hpp"
+#include "ui/git_view.hpp"
+#include "ui/preview.hpp"
 #include "ui/tray.hpp"
 
 #include <algorithm>
@@ -210,6 +212,16 @@ entry.fs-invalid, .fs-search-conditions entry.fs-invalid { border-color: @fs_ink
 .fs-change-confirm { border: 1px solid @fs_ink_2; border-radius: 4px; padding: 8px 12px; }
 .fs-change-diff { border: 1px solid @fs_line; border-radius: 4px; }
 .fs-change-diff text { background: @fs_bg; color: @fs_ink; }
+.fs-preview-mode { color: @fs_ink_2; }
+.fs-preview-image { background: #0c1016; border-radius: 4px; }
+.fs-preview-notice { font-size: 12px; color: @fs_dim; }
+.fs-hex-error { border-color: @fs_ink; }
+.fs-preview-csv header button { min-height: 24px; color: @fs_dim; }
+.fs-preview-csv.view { font-size: 13px; }
+.fs-preview-code { font-size: 12px; }
+.fs-quick-look button.fs-quick-close { min-width: 28px; }
+button.fs-git-branch { min-height: 26px; font-family: monospace; font-size: 12px; }
+.fs-git-project { min-height: 22px; color: @fs_dim; border: 1px solid @fs_line; border-radius: 4px; padding: 0 4px; font-size: 12px; }
 .fs-history-table.view { -GtkTreeView-vertical-separator: 2; }
 .fs-history-table header button { min-height: 24px; }
 .fs-change-panel button.suggested-action { background: @fs_sel; color: @fs_bg; }
@@ -596,6 +608,8 @@ class FileColumns final : public Gtk::TreeModel::ColumnRecord {
         add(deleted);
         add(tick_direction);
         add(tick_start);
+        add(git);
+        add(git_description);
     }
     Gtk::TreeModelColumn<Glib::ustring> name;
     Gtk::TreeModelColumn<std::string> path;
@@ -604,6 +618,7 @@ class FileColumns final : public Gtk::TreeModel::ColumnRecord {
     Gtk::TreeModelColumn<Glib::ustring> event;
     Gtk::TreeModelColumn<Glib::ustring> modified;
     Gtk::TreeModelColumn<Glib::ustring> mode;
+    Gtk::TreeModelColumn<Glib::ustring> git, git_description;
     Gtk::TreeModelColumn<bool> is_dir;
     Gtk::TreeModelColumn<bool> deleted;
     Gtk::TreeModelColumn<int> tick_direction;
@@ -694,6 +709,8 @@ class MainWindow::Impl : public sigc::trackable {
         std::optional<std::string> pending_selection;
         core::EventPtr pending_change;
         Gtk::TreeView *tree = nullptr;
+        Gtk::TreeViewColumn *git_column = nullptr;
+        Gtk::Label *git_heading = nullptr;
         Gtk::EventBox *empty_area = nullptr;
         std::unique_ptr<Gtk::Menu> menu;
         std::unique_ptr<Gtk::Menu> blank_menu;
@@ -702,6 +719,9 @@ class MainWindow::Impl : public sigc::trackable {
         Gtk::MenuItem *watch_action = nullptr;
         Gtk::MenuItem *checkpoint_action = nullptr;
         Gtk::MenuItem *blank_checkpoint_action = nullptr;
+        Gtk::MenuItem *git_log_action = nullptr;
+        Gtk::Menu *row_editors = nullptr;
+        Gtk::Menu *blank_editors = nullptr;
         sigc::connection selection_changed;
         sigc::connection scroll_restore;
         Gtk::Stack *state = nullptr;
@@ -713,6 +733,9 @@ class MainWindow::Impl : public sigc::trackable {
     Impl(MainWindow &window, const Glib::RefPtr<Gtk::Application> &application)
         : window_(window), application_(application), dash_(60) {
         install_style();
+        git_ = std::make_unique<GitView>(
+            window_, [this](const auto &message) { show_toast(message); },
+            [this] { refresh_git(); });
         build_window();
         connect_models();
         open_history();
@@ -764,6 +787,7 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         shutdown_ = true;
+        close_quick_look(false);
         root_->set_sensitive(false);
         tick_timer_.disconnect();
         metrics_timer_.disconnect();
@@ -789,6 +813,7 @@ class MainWindow::Impl : public sigc::trackable {
         watcher_events_.disconnect();
         watcher_state_.disconnect();
         watcher_.reset();
+        git_->stop();
         queue_.shutdown();
         searcher_.reset();
         disk_view_->close();
@@ -924,6 +949,7 @@ class MainWindow::Impl : public sigc::trackable {
         location_->add(*address_, "address");
         auto *header_location = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL);
         header_location->pack_start(*location_, true, true);
+        git_->build_header(*header_location);
         auto *create = Gtk::make_managed<Gtk::MenuButton>();
         auto *create_menu = Gtk::make_managed<Gtk::Menu>();
         add_class(*create_menu, "fs-file-menu");
@@ -1249,6 +1275,11 @@ class MainWindow::Impl : public sigc::trackable {
             *disk_analyzer_, [this] { leave_results(true); },
             sigc::mem_fun(*this, &Impl::open_disk_item));
         center_->add(*disk_view_, "disk");
+        center_->property_visible_child_name().signal_changed().connect([this] {
+            if (center_->get_visible_child_name() != "folders") {
+                close_quick_look(false);
+            }
+        });
         work->pack_start(*center_, true, true);
         panel_ = Gtk::make_managed<ChangePanel>(
             queue_,
@@ -1271,7 +1302,8 @@ class MainWindow::Impl : public sigc::trackable {
                 }
                 return events;
             },
-            sigc::mem_fun(*this, &Impl::watched_root));
+            sigc::mem_fun(*this, &Impl::watched_root),
+            [this](const std::string &path) { git_->open_log(path); });
         work->pack_end(*panel_, false, false);
         work->signal_size_allocate().connect([this](Gtk::Allocation &) {
             const int width = window_.get_allocated_width();
@@ -2266,6 +2298,8 @@ class MainWindow::Impl : public sigc::trackable {
     void open_trash() {
         leave_results();
         close_address();
+        close_quick_look(false);
+        git_->enter({});
         center_->set_visible_child("trash");
         location_->set_visible_child("trash");
         trash_error_->hide();
@@ -2765,6 +2799,7 @@ class MainWindow::Impl : public sigc::trackable {
         chart_ = Gtk::make_managed<CandleChart>(dash_);
         chart_page->pack_start(*chart_, true, true);
         bottom_stack_->add(*chart_page, "chart", "변경량 · 1분봉");
+        git_->build_log(*bottom_stack_, *bottom_switcher_);
         const char *preview = g_getenv("FILESCOPE_UI_PREVIEW");
         if (preview != nullptr && std::string(preview) == "chart") {
             window_.signal_map().connect([this] { bottom_stack_->set_visible_child("chart"); });
@@ -2850,6 +2885,7 @@ class MainWindow::Impl : public sigc::trackable {
         disk_free_->signal_clicked().connect(sigc::mem_fun(*this, &Impl::open_disk));
         bar->pack_start(*status_, false, false);
         bar->pack_start(*disk_free_, false, false);
+        git_->build_status(*bar);
         root_->pack_start(*bar, false, false);
     }
 
@@ -2926,6 +2962,7 @@ class MainWindow::Impl : public sigc::trackable {
         tab->tree->get_column(3)->set_fixed_width(96);
         tab->tree->get_column(4)->set_fixed_width(122);
         tab->tree->get_column(5)->set_fixed_width(104);
+        build_git_column(*tab);
         tab->tree->signal_row_activated().connect(
             sigc::bind(sigc::mem_fun(*this, &Impl::activate_file), tab.get()));
         tab->selection_changed =
@@ -3046,6 +3083,99 @@ class MainWindow::Impl : public sigc::trackable {
         return std::nullopt;
     }
 
+    void build_git_column(Tab &tab) {
+        auto *renderer = Gtk::make_managed<Gtk::CellRendererText>();
+        renderer->property_family() = "monospace";
+        renderer->property_size_points() = 12;
+        renderer->property_xalign() = 0.5;
+        tab.git_column = Gtk::make_managed<Gtk::TreeViewColumn>("Git", *renderer);
+        tab.git_column->add_attribute(renderer->property_markup(), file_columns_.git);
+        tab.git_column->set_sizing(Gtk::TREE_VIEW_COLUMN_FIXED);
+        tab.git_column->set_fixed_width(40);
+        tab.git_column->set_visible(false);
+        tab.git_heading = Gtk::make_managed<Gtk::Label>("Git");
+        tab.git_heading->set_tooltip_text("Git 상태");
+        tab.git_heading->show();
+        tab.git_column->set_widget(*tab.git_heading);
+        tab.tree->insert_column(*tab.git_column, 1);
+        tab.tree->set_has_tooltip(true);
+        tab.tree->signal_query_tooltip().connect(
+            [this, &tab](int x, int y, bool keyboard, const Glib::RefPtr<Gtk::Tooltip> &tip) {
+                Gtk::TreeViewColumn *column = nullptr;
+                Gtk::TreeModel::Path path;
+                if (keyboard) {
+                    tab.tree->get_cursor(path, column);
+                } else {
+                    int bx = 0;
+                    int by = 0;
+                    int cell_x = 0;
+                    int cell_y = 0;
+                    tab.tree->convert_widget_to_bin_window_coords(x, y, bx, by);
+                    tab.tree->get_path_at_pos(bx, by, path, column, cell_x, cell_y);
+                }
+                if (column != tab.git_column || path.empty()) {
+                    return false;
+                }
+                const auto row = tab.model->get_iter(path);
+                if (!row) {
+                    return false;
+                }
+                const Glib::ustring description = (*row)[file_columns_.git_description];
+                tip->set_text(description);
+                return !description.empty();
+            });
+    }
+
+    void refresh_git() {
+        auto *tab = current_tab();
+        if (!tab) {
+            return;
+        }
+        tab->git_column->set_visible(git_->detected());
+        tab->git_heading->set_tooltip_text(
+            git_->manual()
+                ? "다른 사용자의 저장소라 자동으로 읽지 않습니다. 브랜치 메뉴에서 새로 고침"
+                : "Git 상태");
+        panel_->set_git_available(git_->has_git() && git_->detected());
+        if (!git_->detected()) {
+            return;
+        }
+        auto *table = tab->tree->get_accessible()->gobj();
+        int index = 0;
+        for (auto &row : tab->model->children()) {
+            const auto cell = git_->cell(row[file_columns_.path], row[file_columns_.is_dir]);
+            const auto dim = cell.symbol == "?" || cell.symbol == "·";
+            const char *style = dim                  ? "foreground='#8a94a3' weight='normal'"
+                                : cell.symbol == "U" ? "foreground='#e6e9ee' weight='semibold'"
+                                                     : "foreground='#b9c1cc' weight='semibold'";
+            const Glib::ustring markup =
+                cell.symbol.empty() ? ""
+                                    : "<span " + std::string(style) + ">" +
+                                          (cell.symbol == "U" ? "⚠U" : cell.symbol) + "</span>";
+            if (row.get_value(file_columns_.git) != markup) {
+                row[file_columns_.git] = markup;
+            }
+            if (row.get_value(file_columns_.git_description) != cell.description) {
+                row[file_columns_.git_description] = cell.description;
+            }
+            if (ATK_IS_TABLE(table)) {
+                if (auto *accessible = atk_table_ref_at(ATK_TABLE(table), index, 1)) {
+                    atk_object_set_name(accessible, cell.description.c_str());
+                    g_object_unref(accessible);
+                }
+            }
+            ++index;
+        }
+    }
+
+    Gtk::Menu *append_editors(Gtk::Menu &menu) {
+        auto *item = Gtk::make_managed<Gtk::MenuItem>("편집기로 열기");
+        auto *editors = Gtk::make_managed<Gtk::Menu>();
+        item->set_submenu(*editors);
+        menu.append(*item);
+        return editors;
+    }
+
     void create_checkpoint(const std::string &folder) {
         if (!panel_toggle_->get_active()) {
             panel_toggle_->set_active(true);
@@ -3065,6 +3195,18 @@ class MainWindow::Impl : public sigc::trackable {
         tab.checkpoint_action->set_visible(folder.has_value());
         tab.checkpoint_action->set_sensitive(folder && watched_root(*folder).has_value());
         tab.blank_checkpoint_action->set_sensitive(watched_root(tab.history.current()).has_value());
+        const auto paths = selected_paths();
+        const bool one = on_row && paths.size() == 1;
+        tab.git_log_action->set_visible(one && !folder && git_->contains(paths.front()));
+        tab.git_log_action->set_sensitive(git_->has_git());
+        if (on_row) {
+            tab.row_editors->get_attach_widget()->set_sensitive(one);
+            if (one) {
+                git_->fill_editors(*tab.row_editors, paths.front());
+            }
+        } else {
+            git_->fill_editors(*tab.blank_editors, tab.history.current());
+        }
         if (event != nullptr) {
             menu.popup_at_pointer(event);
         } else {
@@ -3092,6 +3234,13 @@ class MainWindow::Impl : public sigc::trackable {
                 edit_text(paths.front());
             }
         });
+        tab.row_editors = append_editors(menu);
+        tab.git_log_action = &append_menu_action(menu, "Git 로그", [this] {
+            const auto paths = selected_paths();
+            if (paths.size() == 1) {
+                git_->open_log(paths.front());
+            }
+        });
         append_menu_action(menu, "이름 변경", sigc::mem_fun(*this, &Impl::rename_selected), "F2");
         append_menu_action(menu, "복사", [this] { copy_selection(false); }, "<Control>c");
         append_menu_action(menu, "잘라내기", [this] { copy_selection(true); }, "<Control>x");
@@ -3112,6 +3261,7 @@ class MainWindow::Impl : public sigc::trackable {
         tab.blank_menu = std::make_unique<Gtk::Menu>();
         auto &blank = *tab.blank_menu;
         add_class(blank, "fs-file-menu");
+        tab.blank_editors = append_editors(blank);
         append_create_actions(blank);
         tab.blank_paste = &append_menu_action(blank, "붙여넣기", paste, "<Control>v");
         tab.watch_action = &append_menu_action(blank, "이 폴더 감시 시작",
@@ -3166,6 +3316,7 @@ class MainWindow::Impl : public sigc::trackable {
 
     void switch_tab(Gtk::Widget *, guint page) {
         if (page < tabs_.size()) {
+            close_quick_look(false);
             update_list_monitor(*tabs_[page]);
             search_->set_text("");
             set_session_folder(tabs_[page]->history.current());
@@ -3223,6 +3374,7 @@ class MainWindow::Impl : public sigc::trackable {
         list_monitor_changed_ = list_monitor_->signal_changed().connect(
             [this](const Glib::RefPtr<Gio::File> &, const Glib::RefPtr<Gio::File> &,
                    Gio::FileMonitorEvent) {
+                git_->refresh_later();
                 if (!list_refresh_timer_.connected()) {
                     list_refresh_timer_ = Glib::signal_timeout().connect(
                         [this] {
@@ -3246,6 +3398,7 @@ class MainWindow::Impl : public sigc::trackable {
     void load_tab(Tab &tab, bool background = false) {
         tab.scroll_restore.disconnect();
         if (tab.pending_history && current_tab() == &tab) {
+            close_quick_look(false);
             stop_list_monitor();
         }
         if (tab.cancellable) {
@@ -3387,6 +3540,7 @@ class MainWindow::Impl : public sigc::trackable {
                 update_watch_band();
             }
             update_list_monitor(*tab);
+            refresh_git();
             update_status();
             if (!search_->get_text().empty() && center_->get_visible_child_name() == "folders") {
                 start_search();
@@ -3428,6 +3582,7 @@ class MainWindow::Impl : public sigc::trackable {
 
     void update_navigation(Tab &tab) {
         if (current_tab() == &tab) {
+            git_->enter(tab.history.current());
             set_session_folder(tab.history.current());
             const auto usage = disk::usage(tab.history.current());
             disk_free_->set_label("디스크 사용 가능 " +
@@ -3579,8 +3734,12 @@ class MainWindow::Impl : public sigc::trackable {
             navigate(selected, true);
             return;
         }
+        open_default(selected);
+    }
+
+    void open_default(const std::string &path) {
         try {
-            Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(selected));
+            Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(path));
         } catch (const Glib::Error &error) {
             show_band(error.code() == G_IO_ERROR_NOT_SUPPORTED ? "⚠ 기본 앱이 없습니다"
                                                                : "⚠ 파일을 열 수 없습니다",
@@ -3614,6 +3773,11 @@ class MainWindow::Impl : public sigc::trackable {
         if (shutdown_ || center_->get_visible_child_name() != "folders") {
             return;
         }
+        if (quick_look_ && quick_look_->is_visible()) {
+            quick_update_.disconnect();
+            quick_update_ =
+                Glib::signal_idle().connect(sigc::mem_fun(*this, &Impl::update_quick_look));
+        }
         const auto rows = tab.tree->get_selection()->get_selected_rows();
         if (rows.size() != 1) {
             panel_->set_target(rows.empty()
@@ -3630,7 +3794,136 @@ class MainWindow::Impl : public sigc::trackable {
         }
     }
 
+    void close_quick_look(bool focus) {
+        quick_update_.disconnect();
+        if (!quick_look_ || !quick_look_->is_visible()) {
+            return;
+        }
+        quick_preview_->clear();
+        quick_look_->hide();
+        quick_path_.clear();
+        if (focus) {
+            window_.present();
+            if (auto *tab = current_tab()) {
+                tab->tree->grab_focus();
+            }
+        }
+    }
+
+    bool update_quick_look() {
+        auto *tab = current_tab();
+        if (!tab || center_->get_visible_child_name() != "folders") {
+            close_quick_look(false);
+            return false;
+        }
+        const auto rows = tab->tree->get_selection()->get_selected_rows();
+        if (rows.empty()) {
+            close_quick_look(true);
+            return false;
+        }
+        Gtk::TreeModel::Path cursor;
+        Gtk::TreeViewColumn *column = nullptr;
+        if (rows.size() > 1) {
+            tab->tree->get_cursor(cursor, column);
+        }
+        if (cursor.empty()) {
+            cursor = rows.front();
+        }
+        const auto row = tab->model->get_iter(cursor);
+        if (!row) {
+            close_quick_look(true);
+            return false;
+        }
+        const std::string path = (*row)[file_columns_.path];
+        const bool deleted = (*row)[file_columns_.deleted];
+        const auto name = display_path(basename(path));
+        quick_look_->set_title("Quick Look — " + name);
+        quick_name_->set_text(name);
+        quick_position_->set_text(std::to_string(cursor[0] + 1) + " / " +
+                                  std::to_string(tab->model->children().size()));
+        quick_open_->set_sensitive(!deleted);
+        if (path != quick_path_ || deleted != quick_deleted_) {
+            quick_path_ = path;
+            quick_deleted_ = deleted;
+            quick_preview_->show_file(path, (*row)[file_columns_.is_dir], deleted);
+        }
+        return false;
+    }
+
+    void open_quick_look() {
+        if (!quick_look_) {
+            quick_look_ = std::make_unique<Gtk::Window>();
+            quick_look_->set_transient_for(window_);
+            quick_look_->set_default_size(720, 540);
+            quick_look_->set_size_request(480, 360);
+            quick_look_->set_position(Gtk::WIN_POS_CENTER_ON_PARENT);
+            quick_look_->set_focus_on_map(false);
+            add_class(*quick_look_, "fs-summary");
+            add_class(*quick_look_, "fs-quick-look");
+            auto *header = Gtk::make_managed<Gtk::HeaderBar>();
+            auto *title = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+            quick_name_ = Gtk::make_managed<Gtk::Label>();
+            quick_name_->set_ellipsize(Pango::ELLIPSIZE_END);
+            quick_position_ = Gtk::make_managed<Gtk::Label>();
+            add_class(*quick_position_, "fs-change-path");
+            title->pack_start(*quick_name_);
+            title->pack_start(*quick_position_, false, false);
+            header->set_custom_title(*title);
+            quick_open_ = Gtk::make_managed<Gtk::Button>("기본 프로그램으로 열기");
+            auto *close = Gtk::make_managed<Gtk::Button>("닫기");
+            add_class(*close, "fs-quick-close");
+            set_accessible(*close, "Quick Look 닫기");
+            quick_open_->signal_clicked().connect([this] { open_default(quick_path_); });
+            close->signal_clicked().connect([this] { close_quick_look(true); });
+            header->pack_end(*close);
+            header->pack_end(*quick_open_);
+            quick_look_->set_titlebar(*header);
+            header->show_all();
+            quick_preview_ = Gtk::make_managed<Preview>([this] { open_default(quick_path_); });
+            add_class(*quick_preview_, "fs-change-body");
+            quick_look_->add(*quick_preview_);
+            quick_preview_->show();
+            quick_look_->signal_delete_event().connect([this](GdkEventAny *) {
+                close_quick_look(true);
+                return true;
+            });
+            quick_look_->signal_key_press_event().connect(
+                [this](GdkEventKey *event) {
+                    if (event->keyval == GDK_KEY_Escape || event->keyval == GDK_KEY_space) {
+                        close_quick_look(true);
+                        return true;
+                    }
+                    auto *tab = current_tab();
+                    if (tab && (event->keyval == GDK_KEY_Up || event->keyval == GDK_KEY_Down)) {
+                        Gtk::TreeModel::Path path;
+                        Gtk::TreeViewColumn *column = nullptr;
+                        tab->tree->get_cursor(path, column);
+                        if (!path.empty()) {
+                            const auto next = path[0] + (event->keyval == GDK_KEY_Up ? -1 : 1);
+                            if (next >= 0 &&
+                                static_cast<std::size_t>(next) < tab->model->children().size()) {
+                                path[0] = next;
+                                tab->tree->set_cursor(path);
+                                tab->tree->scroll_to_row(path);
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                },
+                false);
+        }
+        if (auto *tab = current_tab(); tab && tab->tree->get_selection()->count_selected_rows()) {
+            quick_look_->show();
+            update_quick_look();
+        }
+    }
+
     bool on_key(GdkEventKey *event) {
+        if (event->keyval == GDK_KEY_Escape && quick_look_ && quick_look_->is_visible()) {
+            close_quick_look(true);
+            return true;
+        }
         if (center_->get_visible_child_name() == "disk" &&
             location_->get_visible_child_name() != "address" && disk_view_->handle_key(event)) {
             return true;
@@ -3746,14 +4039,41 @@ class MainWindow::Impl : public sigc::trackable {
         }
         if (focus != nullptr && focus->is_ancestor(*bottom_switcher_) &&
             (event->keyval == GDK_KEY_Left || event->keyval == GDK_KEY_Right)) {
-            bottom_stack_->set_visible_child(event->keyval == GDK_KEY_Left ? "log" : "chart");
+            const auto children = bottom_switcher_->get_children();
+            auto button = std::find(children.begin(), children.end(), focus);
+            if (button != children.end()) {
+                const int step = event->keyval == GDK_KEY_Left ? -1 : 1;
+                auto next = static_cast<int>(button - children.begin()) + step;
+                while (next >= 0 && next < static_cast<int>(children.size())) {
+                    if (children[next]->is_visible() && children[next]->is_sensitive()) {
+                        children[next]->grab_focus();
+                        static_cast<Gtk::Button *>(children[next])->clicked();
+                        break;
+                    }
+                    next += step;
+                }
+            }
             return true;
+        }
+        if (focus && bottom_stack_->get_visible_child_name() == "git" &&
+            focus->is_ancestor(*bottom_stack_->get_visible_child())) {
+            return false;
         }
         if (dynamic_cast<Gtk::Editable *>(focus) != nullptr) {
             return false;
         }
         if (center_->get_visible_child_name() != "folders") {
             return false;
+        }
+        if (!control && !alt && !shift && event->keyval == GDK_KEY_space) {
+            if (auto *tab = current_tab(); tab && focus == tab->tree) {
+                if (quick_look_ && quick_look_->is_visible()) {
+                    close_quick_look(true);
+                } else {
+                    open_quick_look();
+                }
+                return true;
+            }
         }
         if (event->keyval == GDK_KEY_Menu || (shift && event->keyval == GDK_KEY_F10)) {
             auto *tab = current_tab();
@@ -4257,6 +4577,10 @@ class MainWindow::Impl : public sigc::trackable {
             rebuild_log();
         }
         panel_->update_events(visible_events);
+        git_->events(visible_events);
+        if (quick_look_ && quick_look_->is_visible()) {
+            update_quick_look();
+        }
         update_counts();
         update_metrics();
         update_tray();
@@ -4464,7 +4788,8 @@ class MainWindow::Impl : public sigc::trackable {
         auto *object = accessible->gobj();
         if (ATK_IS_TABLE(object)) {
             const auto path = Gtk::TreeModel::Path(row);
-            if (auto *cell = atk_table_ref_at(ATK_TABLE(object), path[0], 2)) {
+            if (auto *cell = atk_table_ref_at(ATK_TABLE(object), path[0],
+                                              tab.git_column->get_visible() ? 3 : 2)) {
                 atk_object_set_name(cell, "변동 알 수 없음");
                 g_object_unref(cell);
             }
@@ -4951,6 +5276,15 @@ class MainWindow::Impl : public sigc::trackable {
     MainWindow &window_;
     Glib::RefPtr<Gtk::Application> application_;
     bool shutdown_ = false;
+    std::unique_ptr<GitView> git_;
+    std::unique_ptr<Gtk::Window> quick_look_;
+    Preview *quick_preview_ = nullptr;
+    Gtk::Label *quick_name_ = nullptr;
+    Gtk::Label *quick_position_ = nullptr;
+    Gtk::Button *quick_open_ = nullptr;
+    sigc::connection quick_update_;
+    std::string quick_path_;
+    bool quick_deleted_ = false;
     Gtk::Box *root_ = nullptr;
     Gtk::HeaderBar *header_ = nullptr;
     Gtk::Button *back_ = nullptr;

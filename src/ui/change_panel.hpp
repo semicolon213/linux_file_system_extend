@@ -35,13 +35,15 @@ class ChangePanel final : public Gtk::Box {
     using Notify = std::function<void(const std::string &, bool)>;
     using FolderEvents = std::function<std::vector<core::EventPtr>(const std::string &)>;
     using WatchRoot = std::function<std::optional<std::string>(const std::string &)>;
+    using OpenGitLog = std::function<void(const std::string &)>;
     ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-                WatchRoot watch_root);
+                WatchRoot watch_root, OpenGitLog open_git_log);
     ~ChangePanel() override;
 
     void set_history(his::History *history, const std::string &reason = {});
     void set_target(Target target);
     void set_enabled(bool enabled);
+    void set_git_available(bool available);
     void update_events(const std::vector<core::EventPtr> &events);
     void version_added(const his::Version &version);
     bool cancel_confirmation();

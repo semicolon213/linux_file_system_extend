@@ -1,4 +1,5 @@
 #include "ui/change_panel.hpp"
+#include "ui/preview.hpp"
 
 #include <gdk/gdkkeysyms.h>
 #include <giomm/appinfo.h>
@@ -405,9 +406,10 @@ std::string deletion_error(const core::Error &error) {
 class ChangePanel::Impl : public sigc::trackable {
   public:
     Impl(Gtk::Box &owner, job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-         WatchRoot watch_root)
+         WatchRoot watch_root, OpenGitLog open_git_log)
         : owner_(owner), queue_(queue), notify_(std::move(notify)),
-          folder_events_(std::move(folder_events)), watch_root_(std::move(watch_root)) {
+          folder_events_(std::move(folder_events)), watch_root_(std::move(watch_root)),
+          open_git_log_(std::move(open_git_log)) {
         owner_.get_accessible()->set_name("변경 내용");
         owner_.get_style_context()->add_class("fs-change-panel");
 
@@ -444,10 +446,15 @@ class ChangePanel::Impl : public sigc::trackable {
             target.observed_at_us <= target_.observed_at_us) {
             return;
         }
-        if (showing_text() && !text_editing_ && target.path != text_path_) {
-            close_text();
-        }
+        const bool follow_preview = showing_text() && !text_editing_ && preview_mode_;
         target_ = std::move(target);
+        if (showing_text() && !text_editing_) {
+            if (follow_preview && !target_.path.empty()) {
+                show_preview();
+            } else if (target_.path != text_path_) {
+                close_text();
+            }
+        }
         selected_ = 0;
         compare_at_.reset();
         checkpoint_.reset();
@@ -461,6 +468,12 @@ class ChangePanel::Impl : public sigc::trackable {
         enabled_ = enabled;
         owner_.set_visible(enabled_);
         refresh();
+    }
+
+    void set_git_available(bool available) {
+        if (std::exchange(git_available_, available) != available) {
+            refresh();
+        }
     }
 
     void update_events(const std::vector<core::EventPtr> &events) {
@@ -538,6 +551,9 @@ class ChangePanel::Impl : public sigc::trackable {
         if (text_editing_ || path.empty()) {
             return;
         }
+        preview_mode_ = false;
+        preview_->clear();
+        preview_->hide();
         text_path_ = path;
         read_text(edit);
     }
@@ -615,12 +631,43 @@ class ChangePanel::Impl : public sigc::trackable {
     }
 
     void shutdown() {
+        if (!life_) {
+            return;
+        }
+        preview_->clear();
         life_.reset();
         cancel();
     }
 
   private:
     bool showing_text() const { return views_->get_visible_child_name() == "text"; }
+
+    void open_default() {
+        try {
+            Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(text_path_));
+        } catch (const Glib::Error &) {
+            notify_("⚠ 파일을 열 수 없습니다", false);
+        }
+    }
+
+    void show_preview() {
+        if (text_job_) {
+            queue_.cancel(*text_job_);
+            text_job_.reset();
+        }
+        preview_mode_ = true;
+        text_path_ = target_.path;
+        text_file_.reset();
+        update_text_mode();
+        text_mode_->hide();
+        text_open_->hide();
+        text_scroll_->hide();
+        text_name_->set_text(display_path(Glib::path_get_basename(text_path_)));
+        text_location_->set_text(display_path(text_path_));
+        views_->set_visible_child("text");
+        preview_->show();
+        preview_->show_file(text_path_, target_.directory, target_.deleted);
+    }
 
     void build_text() {
         auto *page = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 8);
@@ -652,13 +699,7 @@ class ChangePanel::Impl : public sigc::trackable {
                 update_text_mode();
             }
         });
-        text_open_ = &append_button(*actions, "기본 프로그램으로 열기", [this] {
-            try {
-                Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(text_path_));
-            } catch (const Glib::Error &) {
-                notify_("⚠ 파일을 열 수 없습니다", false);
-            }
-        });
+        text_open_ = &append_button(*actions, "기본 프로그램으로 열기", [this] { open_default(); });
         text_confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
         text_confirmation_->get_style_context()->add_class("fs-change-confirm");
         page->pack_start(*text_confirmation_, false, false);
@@ -669,8 +710,7 @@ class ChangePanel::Impl : public sigc::trackable {
         text_editor_->get_style_context()->add_class("fs-change-diff");
         text_editor_->set_monospace(true);
         text_editor_->set_editable(false);
-        text_editor_->set_border_window_size(Gtk::TEXT_WINDOW_LEFT, 38);
-        text_editor_->signal_draw().connect(sigc::mem_fun(*this, &Impl::draw_line_numbers), true);
+        enable_preview_line_numbers(*text_editor_);
         text_editor_->get_buffer()->signal_modified_changed().connect([this] {
             if (showing_text() && text_editing_) {
                 update_text_mode();
@@ -678,6 +718,13 @@ class ChangePanel::Impl : public sigc::trackable {
         });
         text_scroll_->add(*text_editor_);
         page->pack_start(*text_scroll_, true, true);
+        preview_ = Gtk::make_managed<Preview>([this] { open_default(); },
+                                              [this] {
+                                                  preview_->hide();
+                                                  read_text(false);
+                                              });
+        preview_->set_no_show_all(true);
+        page->pack_start(*preview_);
         views_->add(*page, "text");
         page->show_all();
         for (auto *widget :
@@ -687,48 +734,8 @@ class ChangePanel::Impl : public sigc::trackable {
         }
     }
 
-    bool draw_line_numbers(const Cairo::RefPtr<Cairo::Context> &cr) {
-        const auto gutter = text_editor_->get_window(Gtk::TEXT_WINDOW_LEFT);
-        if (!gutter || !gtk_cairo_should_draw_window(cr->cobj(), gutter->gobj())) {
-            return false;
-        }
-        cr->save();
-        gtk_cairo_transform_to_window(cr->cobj(), GTK_WIDGET(text_editor_->gobj()), gutter->gobj());
-        const auto style = text_editor_->get_style_context();
-        Gdk::RGBA color;
-        if (style->lookup_color("fs_bg", color)) {
-            cr->set_source_rgba(color.get_red(), color.get_green(), color.get_blue(),
-                                color.get_alpha());
-            cr->rectangle(0, 0, 38, text_editor_->get_allocated_height());
-            cr->fill();
-        }
-        if (!style->lookup_color("fs_dim", color)) {
-            color = style->get_color(Gtk::STATE_FLAG_NORMAL);
-        }
-        cr->set_source_rgba(color.get_red(), color.get_green(), color.get_blue(),
-                            color.get_alpha());
-        Gdk::Rectangle visible;
-        text_editor_->get_visible_rect(visible);
-        Gtk::TextBuffer::iterator line;
-        int y = 0;
-        text_editor_->get_line_at_y(line, visible.get_y(), y);
-        auto layout = text_editor_->create_pango_layout("");
-        do {
-            const auto value = std::to_string(line.get_line() + 1);
-            layout->set_text(value);
-            int width = 0, height = 0;
-            layout->get_pixel_size(width, height);
-            int line_height = 0, window_x = 0, window_y = 0;
-            text_editor_->get_line_yrange(line, y, line_height);
-            text_editor_->buffer_to_window_coords(Gtk::TEXT_WINDOW_LEFT, 0, y, window_x, window_y);
-            cr->move_to(34 - width, window_y + (line_height - height) / 2.0);
-            layout->show_in_cairo_context(cr);
-        } while (y < visible.get_y() + visible.get_height() && line.forward_line());
-        cr->restore();
-        return false;
-    }
-
     void read_text(bool edit) {
+        text_mode_->show();
         close_text_conflict();
         if (!text_editing_) {
             text_file_.reset();
@@ -801,6 +808,9 @@ class ChangePanel::Impl : public sigc::trackable {
             queue_.cancel(*text_job_);
             text_job_.reset();
         }
+        preview_->clear();
+        preview_->hide();
+        preview_mode_ = false;
         close_text_conflict();
         views_->set_visible_child("changes");
     }
@@ -838,7 +848,7 @@ class ChangePanel::Impl : public sigc::trackable {
                 (text_editor_->get_buffer()->get_modified() ? "● 저장 안 됨 · " : "편집 중 · ") +
                 text_facts(*stamp));
         } else {
-            text_mode_->set_text("읽기 전용 · UTF-8 · " +
+            text_mode_->set_text("텍스트 · 읽기 전용 · UTF-8 · " +
                                  std::to_string(text_editor_->get_buffer()->get_line_count()) +
                                  "줄 · " + format_bytes(stamp->size));
         }
@@ -1020,7 +1030,7 @@ class ChangePanel::Impl : public sigc::trackable {
             append_label(*head_, display_path(Glib::path_get_basename(target_.path)),
                          "fs-empty-title");
             append_label(*head_, display_path(target_.path), "fs-change-path");
-            if (!target_.directory && !target_.deleted) {
+            if (!target_.deleted) {
                 auto *modes = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
                 head_->pack_start(*modes, false, false);
                 auto *current = Gtk::make_managed<Gtk::ToggleButton>("변경 내용");
@@ -1028,7 +1038,10 @@ class ChangePanel::Impl : public sigc::trackable {
                 current->signal_toggled().connect([current] { current->set_active(true); });
                 modes->pack_start(*current, false, false);
                 current->show();
-                append_button(*modes, "미리보기", [this] { open_text(target_.path, false); });
+                append_button(*modes, "미리보기", [this] { show_preview(); });
+                if (git_available_ && !target_.directory) {
+                    append_button(*modes, "Git 로그", [this] { open_git_log_(target_.path); });
+                }
                 modes->show();
             }
         }
@@ -2323,6 +2336,8 @@ class ChangePanel::Impl : public sigc::trackable {
     Gtk::Stack *views_ = nullptr;
     Gtk::TextView *text_editor_ = nullptr;
     Gtk::ScrolledWindow *text_scroll_ = nullptr;
+    Preview *preview_ = nullptr;
+    bool preview_mode_ = false;
     Gtk::Box *text_confirmation_ = nullptr;
     Gtk::Label *text_conflict_base_ = nullptr, *text_conflict_disk_ = nullptr;
     Gtk::Label *text_mode_ = nullptr, *text_name_ = nullptr, *text_location_ = nullptr;
@@ -2342,6 +2357,8 @@ class ChangePanel::Impl : public sigc::trackable {
     Notify notify_;
     FolderEvents folder_events_;
     WatchRoot watch_root_;
+    OpenGitLog open_git_log_;
+    bool git_available_ = false;
     his::History *history_ = nullptr;
     Target target_;
     his::FileHistory file_;
@@ -2382,10 +2399,10 @@ class ChangePanel::Impl : public sigc::trackable {
 };
 
 ChangePanel::ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-                         WatchRoot watch_root)
+                         WatchRoot watch_root, OpenGitLog open_git_log)
     : Gtk::Box(Gtk::ORIENTATION_VERTICAL),
       impl_(std::make_unique<Impl>(*this, queue, std::move(notify), std::move(folder_events),
-                                   std::move(watch_root))) {
+                                   std::move(watch_root), std::move(open_git_log))) {
     set_no_show_all(true);
     for (auto *child : get_children()) {
         child->show_all();
@@ -2399,6 +2416,8 @@ void ChangePanel::set_history(his::History *history, const std::string &reason) 
 }
 
 void ChangePanel::set_target(Target target) { impl_->set_target(std::move(target)); }
+
+void ChangePanel::set_git_available(bool available) { impl_->set_git_available(available); }
 
 void ChangePanel::set_enabled(bool enabled) { impl_->set_enabled(enabled); }
 
