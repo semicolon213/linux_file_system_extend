@@ -2,7 +2,7 @@
 
 Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 사유, QA 증거를 기록한다. 작업 상세 상태는 harness/TASKS.md 상태 요약.
 
-## 1. 현재 상태 (2026-11-30)
+## 1. 현재 상태 (2026-12-01)
 
 | 단계 | 상태 |
 |---|---|
@@ -14,7 +14,9 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 | R2 작업 | R2-T00~T11·F01 R2 묶음 QA PASS(3e49268). R2-F02(N1) 병합·해소 확인. 수동 점검 1차 결함 R2-F03~F05 병합(d52523e, VERIFY). APPROVED는 사용자 실제 Ubuntu 수동 점검(docs/qa/r2-qa-report.md 끝 1~30항목) 뒤 |
 | R3 계약 | 승인 (2026-11-30, Coordinator, 사용자 결정 "R3 범위"): PRD §3, ARCHITECTURE R3 모듈(disk·pre·dev)·§6, DESIGN R3 추가·§12~§14·DB §9 v2, ADR-0010, TESTING §9, TASKS R3-T00~T12 |
 | R3 작업 | R3-T00~T08 READY(T05는 T00 뒤, T06~T08은 T01 뒤). R3-T09~T11 WAITING(루트 DESIGN.md R3 화면 시안 승인 필요). R3-T12 BACKLOG(선택) |
-| R4~ | PLANNED (자동화 AUTO, 백업 BACK 포함) |
+| R4 계약 | 승인 (2026-12-01, Coordinator, 사용자 추천안 위임 "R4 범위"): PRD §3, ARCHITECTURE(automation·arc·search SQLite·선택 의존성), DESIGN R4 추가·§15·§16·DB §10 v3·§11 index.db, ADR-0011, TESTING §10, TASKS R4-T00~T13, 루트 DESIGN.md R4 화면(추천안 채택) |
+| R4 작업 | R4-A: R4-T00~T05 READY(T01·T05는 T00 뒤 병합), R4-T06·T07 BLOCKED(선행 모듈). R4-B: R4-T10~T13 BLOCKED(사용자 패키지 설치). R3-T12는 R4-B로 대체 |
+| R5~ | PLANNED (백업 BACK, 나머지 AUTO, 압축 해제·생성, GStreamer) |
 
 ### 이력
 
@@ -47,6 +49,7 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 - 2026-11-27: F03~F05 묶음 QA FAIL(Major: 미감시 폴더 외부 변경 때마다 스크롤이 맨 위로 튐; Minor: 하위 폴더에서 감시 중지 시 상위 루트 전체 해제(사용자 결정 대기), 일시 정지 폴더 자동 갱신 없음(보류)). R2-F06(3177336, db18279) 병합: 스크롤·커서·선택 보존. 첫 병합 뒤 ui-interaction의 휴지통 실패 테스트가 실패했는데, 원인은 띠가 다 펼쳐지기 전 클릭(테스트 타이밍, 12회 중 7회)이어서 대기를 추가했다. 병합 후 verify 0, ui-interaction 3/3 0. F06 기준 QA 재요청 예정.
 - 2026-12-01: R2-F07(7f235be, 하위 폴더 감시 중지 확인 창) 병합. R3-T00~T08 병합(75dd939, 3787a2f, f0d5fda, d1ebd2b, da436bc, 2975fde, a82c0a7, 04f2be0, 1227c6e). 계약 정정: g_pattern_spec_match, 검색 내용 상한 4 MiB 고정, 타임라인 (시각, TimelineId) 커서, dev는 GSubprocess 대신 posix_spawnp(GLib 자식 감시 TSan 경합). 18f059b 묶음 게이트: verify·integration·stress·benchmark 0, tsan 10/10, ui-interaction 실패(queued-cancel 선택이 미감시 폴더 백그라운드 재적재와 겹쳐 풀림, R3-F01로 T09 뒤 수정). /run/user tmpfs(791M)가 작업자 잔여물로 차서 게이트가 실패한 적 있음, 정리함. R3-T09 착수.
 - 2026-11-30: R3 범위 사용자 결정(권장안 채택, §3 결정 기록 "R3 범위"). R3 계약 확정: PRD §3, ARCHITECTURE(disk·pre·dev 모듈·빌드 타깃·스레드·§6 의존성), DESIGN(인터페이스 §7~§11 R3 추가, §12 disk·§13 pre·§14 dev, 이벤트 §10, 스레드·메모리·데이터 모델 R3, DB §9 v2), ADR-0010, TESTING §9, ENGINEERING 의존성(libgit2 → git CLI). 작업 R3-T00~T12 등록. R2 QA N2는 R3-T00으로 수용. R3 화면은 루트 DESIGN.md 시안이 없어 R3-T09~T11은 WAITING.
+- 2026-12-01: R4 범위 사용자 결정(마감 2026-12-08까지 계속, 결정을 추천안에 위임, §3 결정 기록 "R4 범위"). R4 계약 확정: PRD §3, ARCHITECTURE(automation·arc(선택) 모듈, search의 SQLite 허용, 선택 의존성 INTERFACE 타깃, 스레드, §6), DESIGN(인터페이스 §7·§8·§10·§11·§12 R4 추가, §15 automation, §16 arc, 이벤트 §10, 스레드·메모리·데이터 모델 R4, DB §10 v3·§11 index.db), ADR-0011, TESTING §10, ENGINEERING 의존성, TASKS R4-T00~T13, 루트 DESIGN.md R4 화면(Coordinator가 사용자 위임으로 추천안 채택). R4-A 모듈 작업 R4-T00~T05 READY, ui R4-T06·T07 BLOCKED(선행 모듈), R4-B R4-T10~T13 BLOCKED(패키지 설치). R3-T12는 R4-B로 대체.
 
 ## 2. 요구사항 추적표
 
@@ -184,14 +187,38 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 | DEV-013 | R3-T08, R3-T11 | TC-DEV-013: 프로젝트 표지 표 | PLANNED |
 | R3 빌드·의존 규칙 | R3-T01 | disk·pre·dev 금지 include, 셸 실행·libgit2 금지 검사 | PLANNED |
 
-### R3 이후 (참고)
+### R4 (2026-12-01 사용자 추천안 위임)
 
 | 요구사항 | 작업 | 테스트 계획 | 상태 |
 |---|---|---|---|
-| PRE-014, PRE-002, docx·odt 내부 비교 | R3-T12 (선택, BACKLOG) | 패키지 설치·계약 작성 뒤 정함 | PLANNED |
-| DEV-001~003(VTE), PRE-005(Poppler), PRE-012/013(GStreamer), SRC-013~015, HIS-013/014, TRASH-009/010/012, 그 밖의 P1·P2 | R4 이후 | R3 결정으로 미룸 | PLANNED |
-| AUTO, BACK | R4 | R3 결정으로 R4로 옮김 | PLANNED |
-| ARC-016 | ARC-safe | 경로 탈출·링크 차단 | PLANNED |
+| SRC-013 | R4-T01, R4-T06 | TC-SRC-013: index.db 이름 색인, casefold 일치, R3 Searcher와 같은 결과, 한도 LIMITED | PLANNED |
+| SRC-014 | R4-T01, R4-T06 | TC-SRC-014: FTS5 trigram 본문(한글 부분 일치, 대소문자 무시, 3글자 미만 FAILED, 연산자 문자 무해) | PLANNED |
+| SRC-015 | R4-T01, R4-T06 | TC-SRC-015: 실제 Watcher 이벤트 2초 안 반영, OVERFLOW·감시 중지 STALE → 재탐색, 반영 대기 표시 | PLANNED |
+| HIS-013 | R4-T02, R4-T06 | TC-HIS-013: 디렉터리 스냅샷(블롭 공유, 보관 안 됨 항목, 한도 TOO_LARGE, 루트당 20), v2→v3 migration | PLANNED |
+| HIS-014 | R4-T02, R4-T06 | TC-HIS-014: 계획(dry-run) → CONFIRMED 복원, PRE_RESTORE, 추가 항목은 휴지통만, 보관 안 됨 항목 불변 성질 | PLANNED |
+| TRASH-009 | R4-T03, R4-T06 | TC-TRASH-009: 나이 기준 자동 정리, 기본 꺼짐, 켤 때 확인, CONFIRMED | PLANNED |
+| TRASH-010 | R4-T03, R4-T06 | TC-TRASH-010: 용량 한도 오래된 것부터, 디렉터리 크기 합 | PLANNED |
+| TRASH-012 | R4-T03, R4-T06 | TC-TRASH-012: 보호 목록(trash.ini, id + 삭제 시각), 정리·비우기에서 제외 | PLANNED |
+| DISK-002 | R4-T04, R4-T07 | TC-DISK-002: mountinfo 골든 파싱, `/` statvfs 일치, REMOTE statvfs 안 함 | PLANNED |
+| DISK-012 | R4-T04, R4-T07 | TC-DISK-012: 크기 → 앞 64KiB → 전체 SHA-256, 하드 링크 제외, 바뀐 파일 제외, 휴지통 보내기는 묶음당 하나 남김 | PLANNED |
+| AUTO-004 | R4-T05, R4-T07 | TC-AUTO-004: 확장자 규칙 계획(첫 규칙 우선, 숨김·비정규·대상 안 건너뜀), 계획은 파일 불변 | PLANNED |
+| AUTO-008 | R4-T05, R4-T07 | TC-AUTO-008: fs::move 제출, 충돌 SKIP·KEEP_BOTH만, 영구 삭제 없음, 5000개 제한 | PLANNED |
+| R4-A 빌드·의존 규칙 | R4-T00 | search SQLite 허용, automation 금지 의존 | PLANNED |
+| PRE-014 | R4-T11, R4-T12 (R4-B) | TC-PRE-014: libarchive 목록·항목 메모리 읽기(4MiB), 위험 항목 표시·읽기 거부 | PLANNED (패키지 설치 대기) |
+| ARC-016 | R4-T11, R4-T12 (R4-B) | TC-ARC-016: 이름 검사(절대·`..`·NUL·백슬래시), 링크·장치 항목 unsafe. 디스크 추출은 R4에 없어 경로 검사 부분만 | PLANNED (패키지 설치 대기) |
+| docx·odt 내부 텍스트 비교 (HIS-008 확장) | R4-T11, R4-T12 (R4-B) | arc::document_paragraphs 골든, 패널 문단 줄 Diff | PLANNED (패키지 설치 대기) |
+| PRE-002 | R4-T12 (R4-B) | TC-PRE-002: GtkSourceView 언어 추측 강조, R2 편집·저장 규칙 유지 | PLANNED (패키지 설치 대기) |
+| PRE-005 | R4-T12 (R4-B) | TC-PRE-005: Poppler 페이지 그리기·이동, 64MiB 한도, 암호 문서 문구 | PLANNED (패키지 설치 대기) |
+| DEV-001 | R4-T13 (R4-B) | TC-DEV-001: VTE 터미널 탭, 로그인 셸 argv | PLANNED (패키지 설치 대기) |
+| DEV-002 | R4-T13 (R4-B) | TC-DEV-002: 새 탭 작업 디렉터리, OSC 7 이동 제안·따라가기, 셸 입력 주입 없음 | PLANNED (패키지 설치 대기) |
+| DEV-003 | R4-T13 (R4-B) | TC-DEV-003: 탭 8개, 탭 닫으면 셸 종료, 창 종료 시 자식 없음 | PLANNED (패키지 설치 대기) |
+| R4-B 선택 의존성 빌드 | R4-T10 | `make verify`·`make minimal` 두 구성, 선택 헤더 규칙 | PLANNED (패키지 설치 대기) |
+
+### R4 이후 (참고)
+
+| 요구사항 | 작업 | 테스트 계획 | 상태 |
+|---|---|---|---|
+| BACK 전부, AUTO의 나머지(001~003, 005~007, 009~018), ARC의 나머지(추출·생성), PRE-012/013(GStreamer), docx·odt 첨부 이미지 비교, 그 밖의 P1·P2 | R5 이후 | R4 결정으로 미룸 | PLANNED |
 
 추가 열(구현 SHA, 테스트 경로, 증거 경로, QA 판정)은 통합 시 Integration이 채운다. UI P0와 CFG-001 행은 U-9 결정 범위로 R1-T06 수용 조건에서 추적한다. 변동 열(U-4)은 MON-017 행과 R1-T06 수용 조건에서 추적한다.
 
@@ -299,3 +326,22 @@ Coordinator가 갱신한다. 작업별 ID, 담당, 기준 SHA, 상태, 차단 �
 | E-16 | 신뢰하지 않는 저장소의 `.gitattributes` filter 드라이버는 `git status`가 실행할 수 있다(`core.fsmonitor`는 끄지만 filter는 이름을 몰라 끌 수 없음) | 자동 상태 조회는 현재 uid 소유 저장소만(ui §7 R3). 사용 중 문제가 보이면 자동 조회를 끄는 설정을 R4에서 검토 |
 | E-17 | 할당 크기(st_blocks)는 btrfs 압축·reflink 공유 블록을 반영하지 못한다 | 실제 Ubuntu ext4·btrfs에서 `du`와 비교해 차이를 기록, 화면 문구 필요 여부 결정 |
 | E-18 | R3 상한(검색 내용 4MiB, disk 노드 2만·깊이 256, CSV 1만 행, 이미지 32MiB·8192px, git 10초·16MiB, 타임라인 5000, renames 5만)은 측정 전 가정 | R3-T02·T05·T06 G8 기록과 실제 홈 폴더 수동 점검 뒤 조정, DESIGN 메모리 §4 갱신 |
+
+### 결정 기록 (2026-12-01, 사용자): R4 범위
+
+- 사용자가 마감(2026-12-08)까지 R3 뒤에 기능을 계속 더하기로 하고 결정을 추천안에 맡겼다. Coordinator가 아래 추천안을 채택했다(ADR-0011).
+  - R4-A(새 패키지 없음, 바로 착수): 색인 SRC-013/014/015(별도 index.db, FTS5 trigram. FTS5는 시스템 SQLite 3.45.1에서 확인), 디렉터리 스냅샷·복원 HIS-013/014(DB v3), 휴지통 TRASH-009/010/012(자동 정리, 용량 제한, 보호 파일), 디스크 DISK-002(mountinfo + statvfs)/012(크기 → 앞 64KiB → 전체 SHA-256, 해시는 his와 같은 `Glib::Checksum`), 자동화 AUTO-004/008.
+  - AUTO 선택 근거: 최대 두 개 중 기존 모듈을 그대로 쓰는 것만 골랐다. AUTO-004(확장자 조건)는 search·disk의 확장자 규칙과 같고, AUTO-008(이동)은 fs::move(충돌 정책·재검증·job 진행·취소)를 그대로 쓴다. 누를 때만 도는 한 번 실행이라 트리거(AUTO-002/003)·순환 방지(AUTO-017)·규칙 저장(AUTO-001)이 필요 없고, 공통 계약(기본 비활성, dry-run, 반복 제한, 작업별 승인, 자동 영구 삭제 금지)을 계획 미리보기와 이동만으로 지킨다. 모듈 이름은 `automation`(`auto`는 C++ 예약어).
+  - R4-B(선택 의존성, 사용자 설치 뒤): libarchive(PRE-014, docx·odt 문단 비교, ARC-016 이름 검사), GtkSourceView 4(PRE-002), poppler-glib(PRE-005), VTE 2.91(DEV-001~003). 모두 CMake에서 선택(`pkg_check_modules QUIET` + `FILESCOPE_HAVE_<X>`), 없으면 빌드·게이트 통과하고 기능은 숨김. 설치 명령(Ubuntu 24.04): `sudo apt install libarchive-dev libgtksourceview-4-dev libpoppler-glib-dev libvte-2.91-dev`(후보 3.7.2, 4.8.4, 24.02, 0.76.0).
+  - 미룸: BACK 전부, 나머지 AUTO, 압축 해제·생성, GStreamer, docx·odt 첨부 이미지 비교.
+- R4 화면: 루트 DESIGN.md "R4 화면" 절을 Coordinator가 사용자 위임으로 추천안 채택(2026-12-01). 새 색 토큰 없음.
+- 작업 분해: R4-T00 빌드 기반, T01 search 색인, T02 his 스냅샷(v3), T03 trash 정책, T04 disk 파티션·중복, T05 automation(모듈 작업 여섯은 파일이 겹치지 않아 병렬), T06·T07 ui(순서대로), R4-B는 T10 빌드 기반 → T11 arc → T12 ui 미리보기 → T13 ui 터미널. R3-T12는 R4-B로 대체.
+- 계약 반영(Coordinator): ADR-0011(승인), ARCHITECTURE §1~§3·§5·§6·§7, DESIGN R4 추가·§15·§16·DB §10·§11, TESTING §10, TASKS R4 절, PRD §3, ENGINEERING 의존성.
+
+### 기술 확인 (R4)
+
+| ID | 내용 | 닫는 방법 |
+|---|---|---|
+| E-19 | R4 상한(색인 본문 파일 1MiB·합계 512MiB·50만 항목, 스냅샷 2만 항목·256MiB·루트당 20, 휴지통 용량 기본 5GiB, 중복 묶음 1000, 아카이브 2GiB·항목 4MiB, PDF 64MiB)과 trigram 색인 크기는 측정 전 가정 | R4-T01·T02·T04 G8 기록과 실제 홈 폴더 수동 점검 뒤 조정, DESIGN 메모리 §4 갱신 |
+| E-20 | DEV-002 터미널 → 탐색기 연동은 셸이 OSC 7을 보내야 한다(Ubuntu bash는 `/etc/profile.d/vte-2.91.sh`, zsh·fish는 설정에 따라 다름) | R4-T13 실제 Ubuntu 수동 검증. 보내지 않는 셸이면 [여기로 이동]이 나타나지 않을 뿐 나머지는 동작 |
+| E-21 | VTE·Poppler 내부 스레드와 할당이 TSan·LSan에 보고될 수 있다(R1 E-10과 같은 종류) | R4-T12·T13에서 억제 없이 재현해 라이브러리 내부인지 판정, 억제는 라이브러리 이름 단위로 Coordinator 승인 |

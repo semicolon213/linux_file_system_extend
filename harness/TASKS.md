@@ -15,7 +15,7 @@
 - 커밋 메시지에 `Co-Authored-By` 줄을 넣지 않는다.
 - C 구현 참고: 이전 C 코드는 커밋 `b0da73b`에 있다(`git show b0da73b:src/job/fs_job.c` 등). 동작 참고용이며 계약은 docs/DESIGN.md C++ 판이 정본이다. 옛 C 이름 대응은 DESIGN 인터페이스 §0 표.
 
-## 상태 요약 (2026-11-30)
+## 상태 요약 (2026-12-01)
 
 | 작업 | 상태 | 선행 |
 |---|---|---|
@@ -57,7 +57,19 @@
 | R3-T09 ui 검색·휴지통·이력 화면 | READY | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T10 ui 디스크 화면 | READY | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T11 ui 미리보기·개발 도구 화면 | READY | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
-| R3-T12 libarchive·GtkSourceView (선택) | BACKLOG | 사용자 결정·패키지 설치, ARCHITECTURE §6·ADR 보완 |
+| R3-T12 libarchive·GtkSourceView (선택) | 대체됨 → R4-B (R4-T10~T12) | - |
+| R4-T00 R4-A 빌드 기반 (automation 모듈, search SQLite 허용) | READY | R4 계약 (2026-12-01) |
+| R4-T01 search 색인·FTS5·이벤트 동기화 | READY (병합은 R4-T00 뒤) | R4 계약 |
+| R4-T02 his 디렉터리 스냅샷·복원 (DB v3) | READY | R4 계약 |
+| R4-T03 trash 자동 정리·용량 제한·보호 | READY | R4 계약 |
+| R4-T04 disk 파티션·중복 | READY | R4 계약 |
+| R4-T05 automation 정리 규칙 | READY (병합은 R4-T00 뒤) | R4 계약 |
+| R4-T06 ui 색인 검색·스냅샷·휴지통 정책 화면 | BLOCKED (선행 모듈) | R4-T01, R4-T02, R4-T03, R3-T11 병합, R4 화면 시안(2026-12-01 추천안 채택, 이 계약 커밋) |
+| R4-T07 ui 파티션·중복·정리 규칙 화면 | BLOCKED (선행 모듈) | R4-T04, R4-T05, R4-T06, R4 화면 시안(2026-12-01 추천안 채택) |
+| R4-T10 R4-B 선택 의존성 빌드 기반 | BLOCKED (패키지 설치) | 사용자 apt 설치 확인 |
+| R4-T11 arc (libarchive) | BLOCKED (패키지 설치) | R4-T10 |
+| R4-T12 ui 압축 탐색·문서 비교·코드 강조·PDF | BLOCKED (패키지 설치) | R4-T10, R4-T11, R4-T07 |
+| R4-T13 ui 내장 터미널 | BLOCKED (패키지 설치) | R4-T10, R4-T12 |
 
 의존 순서: R0-002 → R1-T01 → {R1-T02, R1-T04, R1-T05, R1-T07 병렬} → R1-T03(T02 필요) → R1-T06. 독립 QA는 R1 전체를 묶어 한 번 한다(R0-002 포함, PROGRESS 미결 사항 E-6).
 
@@ -68,6 +80,10 @@ R2 의존 순서: {R2-T00, R2-T01 병렬} → {R2-T02(T00 뒤), R2-T03, R2-T04, 
 R3 의존 순서: {R3-T00, R3-T01, R3-T02, R3-T03, R3-T04 병렬} → {R3-T05(T00 뒤), R3-T06, R3-T07, R3-T08(T01 뒤) 병렬} → R3 화면 시안 승인 → R3-T09 → R3-T10 → R3-T11. R3-T12는 선택 과제로 따로 정한다. ui 작업 셋은 같은 ui 파일을 쓰므로 순서대로 한다. 독립 QA는 R3 전체를 묶어 한 번 한다. 새 시스템 패키지는 없다. WAITING은 선행 디자인을 기다리는 BLOCKED와 같은 뜻이며 시안 승인 뒤 Coordinator가 READY로 올린다.
 
 R3 파일 소유권: 루트 빌드 파일·check-architecture.sh·tests/test_architecture.cpp·tests/integration/CMakeLists.txt는 R3-T01, `src/his/**`는 R3-T00 → R3-T05, `src/fs/**`는 R3-T03(`keep_both_name` 공개만), `src/search/**`는 R3-T02, `src/trash/**`는 R3-T03, `src/diff/**`는 R3-T04, `src/disk/**`는 R3-T06, `src/pre/**`는 R3-T07, `src/dev/**`는 R3-T08, `src/ui/**`·`src/main.cpp`·`tests/ui/**`·`scripts/e2e-*.sh`는 R3-T09 → R3-T10 → R3-T11. 모듈 테스트 디렉터리와 `tests/integration/test_<m>_*.cpp`는 해당 모듈 작업이 갖는다.
+
+R4 의존 순서: {R4-T00, R4-T01, R4-T02, R4-T03, R4-T04, R4-T05 병렬 착수, R4-T01·T05는 R4-T00 병합 뒤 병합} → R4-T06(T01·T02·T03 뒤) → R4-T07(T04·T05·T06 뒤). R4-B: 사용자 패키지 설치 → R4-T10 → R4-T11 → R4-T12(T07 뒤) → R4-T13. ui 작업 넷(T06, T07, T12, T13)은 같은 ui 파일을 쓰므로 순서대로 한다. 독립 QA는 R4-A 전체를 묶어 한 번, R4-B 전체를 묶어 한 번 한다(R4-B가 마감 안에 못 끝나면 R4-A만). 선택 패키지(Ubuntu 24.04): `sudo apt install libarchive-dev libgtksourceview-4-dev libpoppler-glib-dev libvte-2.91-dev`. 설치를 사용자가 확인하면 Coordinator가 `pkg-config --modversion libarchive gtksourceview-4 poppler-glib vte-2.91`로 확인하고 R4-T10을 READY로 올린다.
+
+R4 파일 소유권: 루트 `CMakeLists.txt`·check-architecture.sh·tests/test_architecture.cpp·tests/integration/CMakeLists.txt는 R4-T00 → R4-T10(`CMakePresets.json`·`Makefile`은 R4-T10만), `src/search/**`는 R4-T01, `src/his/**`는 R4-T02, `src/trash/**`는 R4-T03, `src/disk/**`는 R4-T04, `src/automation/**`는 R4-T05, `src/arc/**`는 R4-T11, `src/ui/**`·`src/main.cpp`·`tests/ui/**`·`scripts/e2e-*.sh`는 R4-T06 → R4-T07 → R4-T12 → R4-T13. 모듈 테스트 디렉터리와 `tests/integration/test_<m>_*.cpp`는 해당 모듈 작업이 갖는다. R4-A 모듈 작업 여섯은 서로 파일이 겹치지 않는다(fs·job·core 공개 헤더는 R4에서 아무도 바꾸지 않는다. 바꿔야 하면 Coordinator에 보고).
 
 ## R0-001 빌드·테스트 하네스 (C, 대체됨)
 
@@ -962,8 +978,286 @@ R3 파일 소유권: 루트 빌드 파일·check-architecture.sh·tests/test_arc
 ## R3-T12 libarchive·GtkSourceView (선택)
 
 - Task ID / 요구사항 ID: R3-T12 / PRE-014(압축 탐색), docx·odt 내부 텍스트 비교(HIS-008 확장), PRE-002(코드 강조)
-- 상태: BACKLOG (선택 과제)
+- 상태: 대체됨 → R4-B(R4-T10~T12, 2026-12-01 R4 계약). 아래는 기록용이다
 - 목표: R3 기본 범위가 끝나고 여유가 있을 때만 한다. 착수 전에 (1) 사용자 결정과 WSL Ubuntu-24.04·22.04의 libarchive-dev, libgtksourceview-4-dev 설치 확인, (2) Coordinator가 ARCHITECTURE §1·§3·§6, DESIGN 인터페이스(아카이브 목록·읽기 API, SRS ARC 공통 계약의 경로 탈출 차단), ADR(새 ADR 또는 ADR-0010 보완), TESTING을 먼저 쓴다. 그 전에는 READY로 올리지 않는다.
 - 제외 범위: 압축 해제·생성(ARC 기능), 아카이브 쓰기.
 - 허용 파일 / 수용 조건 / 게이트: 계약 작성 때 정한다.
 - 예상 위험 / 차단 조건: 새 패키지라 R3 "새 패키지 없음" 결정의 예외다. 악성 아카이브(E08) 검증이 필수다.
+
+## R4 공통 (2026-12-01)
+
+- 범위는 사용자 결정(추천안 위임, PROGRESS 결정 기록 "R4 범위")과 docs/PRD.md §3. R4-A는 새 패키지 없음, R4-B는 선택 의존성(사용자 설치 뒤)이다. 계약은 DESIGN 인터페이스 §7·§8·§10·§11·§12 "R4 추가", §15 automation·§16 arc, 이벤트 §10 R4 항목, 스레드·메모리·데이터 모델 R4 항목, DB §10 v3·§11 index.db, ADR-0011, 테스트 규칙은 TESTING §10.
+- 모든 파일 테스트는 임시 디렉터리 안, HOME·XDG_*는 임시 경로. his·search 테스트는 `data_dir`도 임시 경로. 휴지통이 걸리는 테스트(스냅샷 복원의 추가 항목, 중복 휴지통, trash 정책)는 XDG_DATA_HOME을 임시 경로로 둔다.
+- R4 화면 시안: 루트 DESIGN.md "R4 화면" 절(2026-12-01 Coordinator가 사용자 위임으로 추천안 채택, 이 계약 커밋). ui 작업은 선행 모듈 작업이 병합되면 READY로 올린다. 시안과 동작 계약이 다르면 구현을 멈추고 Coordinator에 보고한다. 에이전트는 루트 DESIGN.md, PRODUCT.md, `.impeccable/`, `docs/design/prototype/`을 수정하지 않는다.
+- R4-B 작업은 선택 패키지가 없는 구성(`make minimal`)과 있는 구성(`make verify`) 둘 다 0이어야 완료다(TESTING §10). 게이트 표기는 R3 공통과 같다. 병합 전 `make verify`.
+
+## R4-T00 R4-A 빌드 기반
+
+- Task ID / 요구사항 ID: R4-T00 / R4 모듈 빌드·의존 검사 (ARCHITECTURE §1·§3·§6, ADR-0011 결정 2·6)
+- 상태: READY
+- 목표: 루트 CMake의 src·tests 모듈 목록에 `automation`을 더한다(`... disk pre dev automation ui`, 디렉터리가 있을 때만 add_subdirectory 유지). 새 `pkg_check_modules`는 없다. check-architecture.sh의 SQLite 규칙을 "src/his와 src/search만"으로 넓히고, ARCHITECTURE §1의 automation 행(금지: GTK, sigc++ 신호, mon, nav, dash, his, diff, search, trash, disk, pre, dev, arc, ui, SQLite)을 더하고, 기존 모듈 행의 금지 목록에 `automation/`, `arc/`를 더한다(ui만 허용). arc 행(R4-B)은 R4-T10이 더한다.
+- 제외 범위: 모듈 구현, 각 모듈 CMakeLists.txt(모듈 작업 소유), 선택 의존성(R4-T10), ui 링크.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R4 계약 커밋
+- 선행 작업: R4 계약 (완료)
+- 허용 파일: `CMakeLists.txt`(루트), `scripts/check-architecture.sh`, `tests/test_architecture.cpp`, `tests/integration/CMakeLists.txt`(필요할 때만)
+- 변경 금지: `src/**`, 모듈 테스트, `tests/support/**`, `Makefile`, `CMakePresets.json`, docs, harness, 디자인 파일
+- 참조 계약: ARCHITECTURE §1~§4·§6, ADR-0004, ADR-0010, ADR-0011, TESTING §10
+- 수용 조건 (Given/When/Then):
+  - Given 현재 트리(automation 디렉터리 없음), When `make build test architecture`, Then 0이고 기존 테스트 전부 통과.
+  - Given 임시 사본에서 src/search가 `sqlite3.h` include, When check-architecture.sh, Then 0. src/disk·src/trash·src/automation이 `sqlite3.h` → 각각 비0.
+  - 임시 사본의 src/automation이 `gtkmm.h`, `search/search.hpp`, `his/his.hpp`, `mon/mon.hpp` include → 각각 비0. src/automation의 `fs/fs.hpp`·`job/job.hpp` → 0. src/his·src/search가 `automation/automation.hpp` 또는 `arc/arc.hpp` → 비0. src/ui의 `automation/automation.hpp` → 0(test_architecture.cpp 사례로 추가).
+  - 임시 사본에 최소 `src/automation/CMakeLists.txt`(`filescope_automation` 정적 라이브러리, 빈 cpp)를 두면 configure가 그 모듈을 포함한다.
+- 필수 테스트 / 게이트: G1, G2, G4, G5, `make verify`
+- 예상 위험 / 차단 조건: R3 셸 실행 금지 규칙과 겹치는 부분은 바꾸지 않는다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T01 search 색인·FTS5·이벤트 동기화
+
+- Task ID / 요구사항 ID: R4-T01 / SRC-013, SRC-014, SRC-015, SRS 검색 공통 계약(인덱스 지연 표시)
+- 상태: READY (병합은 R4-T00 뒤. SQLite include가 R4-T00 규칙 전에는 architecture 검사에 걸린다)
+- 목표: DESIGN 인터페이스 §10 "R4 추가"의 `search::Index`(열기·스키마·FTS5 trigram 확인, 색인 스레드, add_root·remove_root·roots·set_watched·apply_events·query_async, signal_root_changed, shutdown)와 `is_index_excluded`, DB §11 index.db를 구현한다. `src/search/CMakeLists.txt`에 `PkgConfig::SQLITE3` 링크. 기존 `Searcher` 동작은 그대로.
+- 제외 범위: 감시 루트 자동 색인(사용자가 켠 루트만), 색인 질의의 정규식·glob, 일치 줄·문맥(SRC-017), 조건 저장(SRC-016), 화면(R4-T06).
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R4 계약 커밋
+- 선행 작업: R4 계약 (완료). 병합은 R4-T00 뒤
+- 허용 파일: `src/search/**`(search.hpp 공개 선언은 DESIGN §10 R4 추가 그대로, `search_testing.hpp` 입구 추가 허용), `tests/search/**`, `tests/integration/test_search_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈(his 포함), docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §10(R2·R3·R4 추가), 이벤트 §10(R4), 스레드 §1~§5(R4), 메모리 §4(R4), DB §1·§2·§3(접두사 범위)·§8·§11, ADR-0010 결정 4, ADR-0011 결정 2, SRS 검색 공통 계약, TESTING §10
+- 수용 조건 (Given/When/Then): data_dir·HOME·XDG는 임시 경로, LC_ALL=C.UTF-8.
+  - 열기: 새 data_dir → index.db 0600, 디렉터리 0700, user_version 1, 표 셋. 손상 fixture(앞 100바이트 덮어씀)·user_version 2 fixture → 지우고 새로 만들어 성공(roots 비어 있음). `search_testing.hpp` 실패 주입으로 FTS5 생성 실패 → NOT_SUPPORTED, index.db 남지 않음.
+  - SRC-013: 루트 아래 파일 1천 개(이름 `report-<n>.md`·`메모-<n>.txt` 섞음, 숨김 디렉터리 하나)를 add_root → READY 신호 뒤 query(text "REPORT-1") → 이름에 casefold 일치하는 파일만, show_hidden=false면 숨김 아래 없음. 확장자·크기·날짜 조건이 R3 Searcher와 같은 결과(같은 fixture, 같은 조건으로 두 경로 비교). max_results 10 → 10개와 truncated.
+  - SRC-014: "파일시스템 확장 과제"가 든 UTF-8 파일, NUL 포함 파일, 비 UTF-8 파일, 1MiB 초과 파일 → content "시스템" → 첫 파일만. content "Hello"는 "say HELLO"를 찾음(대소문자 무시). content "ab"(2글자) → FAILED. 큰따옴표·별표·OR처럼 FTS 연산자 문자가 든 질의 → 크래시·SQL 오류 없이 그 글자열을 부분 문자열로 찾음.
+  - SRC-015: 실제 `mon::Watcher`를 ui 순서(record_events와 같은 자리)로 잇고 → 새 파일 만들기·내용 수정·이름 변경·삭제·디렉터리 `mv` 뒤 각각 2초 안에 질의 결과가 맞음(이전 이름 없음, 새 이름 있음, 바뀐 내용으로 찾힘). 합성 OVERFLOW(mon_testing) → 루트 STALE, RESYNC_DONE 뒤 재탐색으로 READY, 그 사이 바뀐 파일이 반영됨. set_watched(false) → STALE, 감시 없이 바꾼 파일은 set_watched(true) 재탐색 뒤 반영(크기·mtime 같은 파일은 본문을 다시 읽지 않음: 테스트 입구 카운터).
+  - 지연 표시: 이벤트 직후(sync_delay 안) 질의 → pending ≥ 1, stale은 루트 상태를 따름.
+  - 겹침: 색인 루트 R의 하위 R/a를 add_root → EXISTS. remove_root(R) → 그 루트 항목 0, 질의 FAILED(루트 밖).
+  - 제외: `.git/`, `node_modules/`, `.env`, `id_rsa`, data_dir 아래 파일은 색인 항목이 없다. `is_index_excluded`가 DB §8 표 사례에서 his 테스트와 같은 결과(같은 사례 목록을 두 테스트에 둔다).
+  - 한도: 테스트 입구로 max_docs 100 → 101번째부터 색인 안 함, 루트 LIMITED. max_total_body_bytes 작게 → 그 뒤 파일은 이름으로만 찾힘, LIMITED.
+  - 수명 (E10): 1만 파일 순회 중 질의·apply_events·remove_root를 섞다가 shutdown → 반환 후 슬롯·신호 없음, ASan·TSan 오류 없음.
+  - R2·R3 search 테스트 전부 통과.
+- 필수 테스트 / 게이트: G1~G6, G8(1만·10만 파일 첫 색인 시간, index.db 크기, 이름·본문 질의 시간 기록)
+- 예상 위험 / 차단 조건: trigram 색인은 본문의 몇 배 크기가 될 수 있다(G8 기록, E-19). SQLite 접기와 `Glib::ustring::casefold` 차이는 판정하지 않는다(DESIGN §10 R4). WSL /tmp는 ext4라 실제 Ubuntu와 같다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T02 his 디렉터리 스냅샷·복원 (DB v3)
+
+- Task ID / 요구사항 ID: R4-T02 / HIS-013, HIS-014, NFR-014(migration·스냅샷 중 강제 종료)
+- 상태: READY
+- 목표: DB §10 스키마 v3 migration, DESIGN 인터페이스 §8 "R4 추가"의 Limits 필드, create/list/delete_dir_snapshot_async, plan_dir_restore_async, restore_dir_async, DB §6·§7 R4 항목(스냅샷 정리, ref_count 재계산에 스냅샷 항목 포함, 블롭 사라짐 처리)을 구현한다.
+- 제외 범위: 스냅샷 자동 생성·예약, 링크·권한·소유자 복원, 스냅샷끼리 비교 화면, 화면(R4-T06).
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R4 계약 커밋
+- 선행 작업: R4 계약 (완료)
+- 허용 파일: `src/his/**`, `tests/his/**`, `tests/integration/test_his_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈(fs 공개 헤더 포함), docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §3(install_file, create_dir, trash)·§8(R2·R3·R4 추가), 이벤트 §10, 스레드 §1~§5, 메모리 §4(R4), DB §3~§10, ADR-0009, ADR-0010 결정 4, ADR-0011 결정 3, SRS 이력 공통 계약, TESTING §8·§9·§10
+- 수용 조건 (Given/When/Then): HOME·XDG_DATA_HOME·data_dir는 임시 경로.
+  - migration: TESTING §10 v2→v3 항목 전부(v2 fixture, 기존 행 불변, v4 거부, 트랜잭션 중 `_exit` 뒤 재시도). 새 DB는 v0→v1→v2→v3를 거쳐 user_version 3.
+  - HIS-013: Given root/a.txt "1", root/d/b.txt "2", root/empty/, root/.git/config, root/.env, 9MiB 파일, 링크, When create_dir_snapshot_async(root, "전"), Then files 2(a·b), dirs 2(d, empty), not_stored 4(.git 디렉터리, .env, 9MiB, 링크), 블롭은 a·b 내용 둘, list에 1개. label 빈 문자열·201바이트·비 UTF-8 → FAILED. 같은 root 21번째 → 가장 오래된 것 삭제, 그 블롭 ref_count 감소.
+  - 한도: 테스트 입구로 snapshot_max_files 3 → TOO_LARGE, 스냅샷 행 없음, 이번에 새로 쓴 블롭 파일 없음(이미 있던 블롭은 그대로).
+  - HIS-014 계획: 스냅샷 뒤 a.txt를 "x"로 바꾸고, d/b.txt 지우고, empty/ 지우고, new.txt 만들고, extra/ 디렉터리(파일 2개) 만들고, .env 지움 → plan(trash_extra=false): RESTORE a.txt·d/b.txt, CREATE_DIR empty, TRASH_EXTRA 없음, .env는 UNRESTORABLE. plan(trash_extra=true): 위 + TRASH_EXTRA new.txt, extra(디렉터리 하나로), .git·9MiB 파일·링크는 어디에도 TRASH_EXTRA가 아님. 계획은 파일을 바꾸지 않는다(전후 트리 바이트 비교).
+  - HIS-014 실행: restore_dir_async(NONE) → NOT_CONFIRMED, 트리 불변. CONFIRMED(trash_extra=true) → a.txt "1"(그 전 "x"는 PRE_RESTORE 버전으로 남음), d/b.txt "2", empty/ 있음, new.txt·extra/는 임시 휴지통에 있음(영구 삭제 없음), restored 2·created_dirs 1·trashed 2. 지금 a.txt 자리가 디렉터리로 바뀐 경우 → UNRESTORABLE, 그 디렉터리 불변.
+  - 실패 계속: 권한 000 디렉터리 안 파일 복원 실패(root면 skip) → failed 1, 나머지 복원. 보호 경로 root(`/usr`) → 계획은 되지만 실행 항목이 PROTECTED_PATH로 failed, 쓰기 시도 없음.
+  - 성질: 무작위 트리 변형 50회에서 stored = 0 항목과 그 아래 경로는 어떤 계획에서도 TRASH_EXTRA가 아니다. 복원 실행 뒤 다시 계획하면 RESTORE·CREATE_DIR·TRASH_EXTRA가 0(trash_extra=true, 실패 없을 때).
+  - 블롭 공유: 스냅샷이 쓰는 블롭은 경로별 버전 한도 정리 뒤에도 남는다. 스냅샷 삭제 뒤 참조가 0이면 파일이 지워진다. ref_count 재계산(DB §7)이 버전 + 스냅샷 항목 합과 같다. 블롭 파일을 외부에서 지운 뒤 다시 열기 → 그 항목 stored 0, 계획에서 UNRESTORABLE.
+  - 강제 종료(NFR-014): 스냅샷 만들기 도중(블롭 쓰기 뒤 COMMIT 전) SIGKILL 20회 → integrity_check ok, 불변식, orphan 없음, 스냅샷 행 없음.
+  - 수명 (E10): 2천 파일 스냅샷·복원 중 record_events·load_history와 shutdown → 반환 후 슬롯 없음, 복원은 항목 사이에서 멈춤, ASan·TSan 오류 없음.
+  - R2·R3 his 테스트 전부 통과.
+- 필수 테스트 / 게이트: G1~G6, G8(2천·2만 파일 스냅샷 만들기·계획 시간 기록)
+- 예상 위험 / 차단 조건: 복원 중 쓰기는 mon 이벤트로 돌아와 AUTO 버전을 만든다(정상, 이벤트 §10). 계획 비교에서 모든 파일을 읽어 해시하므로 큰 트리는 느리다(2만 파일 한도, G8 기록).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T03 trash 자동 정리·용량 제한·보호
+
+- Task ID / 요구사항 ID: R4-T03 / TRASH-009, TRASH-010, TRASH-012, SRS 설정 공통 계약(trash.ini 원자 저장·안전 기본값)
+- 상태: READY
+- 목표: DESIGN 인터페이스 §11 "R4 추가"의 `Item::is_protected`, Policy·Settings, `settings_path`·`load_settings`·`save_settings`·`set_protected`, `plan_cleanup`(순수), `cleanup`(job), R2 `empty`의 보호 항목 제외를 구현한다.
+- 제외 범위: 다른 마운트 휴지통(E-13), 정리 시점 결정(ui, R4-T06), 화면.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R4 계약 커밋
+- 선행 작업: R4 계약 (완료)
+- 허용 파일: `src/trash/**`, `tests/trash/**`, `tests/integration/test_trash_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈(fs 포함), docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §2·§3·§11(R2·R3·R4 추가), 메모리 §4(R4), SRS 휴지통·설정 공통 계약, ENGINEERING 보안 §4, ADR-0011 결정 4, TESTING §10
+- 수용 조건 (Given/When/Then): HOME·XDG_DATA_HOME·XDG_CONFIG_HOME은 임시 경로. 나이는 `.trashinfo` DeletionDate를 직접 써서 만든다.
+  - plan_cleanup(순수): 나이 40·20·10일 항목, max_age 30 → 40일 것만. 용량 3GiB·2GiB·1GiB(오래된 순, 크기 값만 넣음), max_total 4GiB → 가장 오래된 3GiB 하나. 보호된 40일 항목 → 나이·용량 모두에서 빠짐(합계에는 들어가 다음 오래된 것을 지움). deleted_at_us 없는 항목 → 나이 조건에서 빠지고 용량 조건에서는 가장 먼저. 두 조건 모두 꺼짐 → 빈 결과.
+  - TRASH-009/010 cleanup: NONE → 제출 전 NOT_CONFIRMED. 두 조건 꺼진 policy → 제출 전 FAILED. CONFIRMED → 계획대로 files/·info/에서 사라지고 ItemResult ok, 나머지·보호 항목 남음. 디렉터리 항목 크기는 하위 정규 파일 합(링크 미추적). 실행 중 취소 → CANCELLED, 지운 것만 사라짐.
+  - TRASH-012: set_protected(id, true) → trash.ini에 저장, list_async의 is_protected true. empty(CONFIRMED) → 보호 항목만 남고 ItemResult skipped. delete_items로 보호 항목을 고르면 지워짐. 없는 id → NOT_FOUND. 같은 id가 다른 DeletionDate로 다시 생기면 보호가 아님.
+  - 설정: 파일 없음 → 기본값(둘 다 꺼짐, 30일, 5GiB). 깨진 값(max_age_days=-3, max_total_bytes=abc, 범위 밖) → 그 키만 기본값, warning 있음. save_settings 범위 밖 → FAILED, 파일 불변. 저장 도중 실패(테스트 입구로 rename 실패) → 기존 파일 불변. 파일 모드 0600.
+  - R2·R3 trash 테스트 전부 통과(R2 empty 테스트는 보호 항목이 없을 때 결과가 같다).
+- 필수 테스트 / 게이트: G1~G6
+- 예상 위험 / 차단 조건: `empty` 동작 변경(보호 항목 제외)은 R4에서 정한 것이다. 기존 테스트가 이 때문에 깨지면 Coordinator에 보고한다(기존 테스트를 고치지 않는다).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T04 disk 파티션·중복
+
+- Task ID / 요구사항 ID: R4-T04 / DISK-002, DISK-012, SRS 디스크 공통 계약
+- 상태: READY
+- 목표: DESIGN 인터페이스 §12 "R4 추가"의 `parse_mountinfo`(순수), `list_partitions`, `DuplicateFinder`(worker 1개, 3단계 해시, progress 10Hz, done 1회)를 구현한다. 해시는 his와 같은 `Glib::Checksum`(SHA-256).
+- 제외 범위: 유사 이미지(DISK-013), 중복 삭제(ui가 fs::trash_many로, R4-T07), inode·I/O 통계(DISK-018/019), 화면.
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R4 계약 커밋
+- 선행 작업: R4 계약 (완료)
+- 허용 파일: `src/disk/**`, `tests/disk/**`(골든 `tests/disk/golden/**` 포함), `tests/integration/test_disk_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §12(R3·R4 추가), 스레드 §1~§5(R4), 메모리 §4(R4), SRS 디스크 공통 계약, ADR-0010 결정 4, ADR-0011 결정 5, TESTING §9·§10
+- 수용 조건 (Given/When/Then):
+  - DISK-002 파서: TESTING §10 mountinfo 골든 전부 사람이 쓴 expected와 같음. `\040` → 공백, 선택 필드 0개·2개, `-` 뒤 fs_type·source, ro 옵션, 깨진 줄 → skipped_lines.
+  - DISK-002 목록: 실제 `/proc/self/mountinfo`로 list_partitions → `/`를 mount_point로 하는 항목이 있고 그 usage가 `disk::usage("/")`와 같다. include_virtual=false면 proc·sysfs가 없다. REMOTE 판정 사례(fuse.sshfs, nfs4 → REMOTE, fuseblk → DEVICE)는 골든 텍스트를 입력으로 하는 테스트 입구로 확인(실제 원격 마운트는 NOT_RUN).
+  - DISK-012: TESTING §10 중복 fixture → 같은 내용 3개가 한 묶음(paths 3, wasted = size × 2), 같은 크기 다른 내용은 묶음 없음, 앞 64KiB가 같고 끝만 다른 파일은 묶음 없음(둘 다 전체 해시까지 감), 하드 링크 쌍은 묶음 없음(hardlinks_skipped 1), 0바이트 제외, min_size 4096이면 작은 중복은 없음. sha256은 테스트가 직접 계산한 값과 같다.
+  - 바뀜: 해시 중 테스트 훅이 파일을 고침 → 그 파일 제외, changed_during_scan 1, 크래시 없음.
+  - 순회 오류·마운트: R3-T06과 같은 규칙(권한 000 → denied, `disk_testing.hpp` st_dev 덮어쓰기 → 들어가지 않음, 링크 루프 끝남).
+  - 취소·수명: 1만 파일 해시 중 cancel → 1초 안 CANCELLED 1회, 진행 중 start → 이전 CANCELLED 먼저, 소멸 → 신호 없음, ASan·TSan 오류 없음. progress 초당 10회 이하, stage가 COLLECT → PARTIAL_HASH → FULL_HASH 순서.
+  - R3 disk 테스트 전부 통과.
+- 필수 테스트 / 게이트: G1~G6, G8(1만 파일 중복 찾기 시간, 같은 크기 묶음 비율 기록)
+- 예상 위험 / 차단 조건: WSL의 `/proc/self/mountinfo`에는 drvfs(9p)·tmpfs가 많다. 판정 테스트는 골든으로 하고 실제 목록은 `/` 존재만 본다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T05 automation 정리 규칙
+
+- Task ID / 요구사항 ID: R4-T05 / AUTO-004, AUTO-008, SRS 자동화 공통 계약(기본 비활성, dry-run, 반복 제한, 작업별 승인, 자동 영구 삭제 금지)
+- 상태: READY (병합은 R4-T00 뒤. 모듈 목록에 automation이 들어가야 빌드된다)
+- 목표: `src/automation`을 DESIGN 인터페이스 §15대로 만든다: `default_rules`, `plan`, `apply`, `src/automation/CMakeLists.txt`(`filescope_automation`, core·job·fs·glibmm).
+- 제외 범위: 규칙 저장(AUTO-001), 트리거(AUTO-002/003), 파일명·크기·복합 조건(AUTO-005~007), 복사·이름 변경·압축·태그·알림·스크립트(AUTO-009~014), 시뮬레이션 화면(AUTO-015는 공통 계약 dry-run으로만), 이력(AUTO-016), 화면(R4-T07).
+- 기준 브랜치 / SHA: semicolon213/design-and-r0 @ R4 계약 커밋
+- 선행 작업: R4 계약 (완료). 병합은 R4-T00 뒤
+- 허용 파일: `src/automation/**`, `tests/automation/**`, `tests/integration/test_automation_*.cpp`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈(fs·job 공개 헤더 포함), docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §2·§3·§12(확장자 규칙)·§15, ADR-0011 결정 6, SRS 자동화·파일 작업 공통 계약, TESTING §10
+- 수용 조건 (Given/When/Then):
+  - AUTO-004 plan: 후보 a.PNG, b.jpg, c.pdf, d(확장자 없음), .hidden.png, sub/(디렉터리), link.png(링크), Images/x.png(이미 대상 안) + default_rules(dir) → a·b → Images, c → Documents, d unmatched, .hidden.png skipped_hidden, sub·link skipped_not_regular, Images/x.png skipped_in_target. `a.TAR.GZ`는 "gz" 규칙(압축)에 맞음. 규칙 순서: png가 두 규칙에 있으면 앞 규칙.
+  - 검증: 규칙 0개, 확장자 "", ".png", "a/b", 17바이트 확장자, 상대 target_dir, max_moves 0·5001 → FAILED. max_moves 2와 맞는 후보 3개 → moves 2, truncated.
+  - create_dirs: 없는 Images → create_dirs에 있음, 이미 있으면 없음. plan은 파일을 바꾸지 않는다(전후 트리 비교).
+  - AUTO-008 apply: 임시 디렉터리에서 실제 JobQueue → Images·Documents가 만들어지고 파일이 옮겨짐, 대상마다 작업 1개. 대상에 같은 이름 → SKIP이면 그 항목 skipped·원본 그대로, KEEP_BOTH면 `a (1).png`. OVERWRITE → 제출 전 FAILED, 파일 불변. target_dir 부모 없음 → 그 규칙 이동만 NOT_FOUND로 빠지고 나머지 제출.
+  - 영구 삭제 없음: apply 어떤 경로에서도 정규 파일 수가 줄지 않는다(이동 전후 전체 정규 파일 수 같음).
+- 필수 테스트 / 게이트: G1, G2, G3, G4, G5
+- 예상 위험 / 차단 조건: 확장자 판정을 disk 내부 함수에서 가져오면 모듈 의존이 생긴다(automation → disk 금지). 같은 규칙을 automation 안에 짧게 다시 쓰고 TESTING §10의 같은 사례로 맞춘다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T06 ui 색인 검색·스냅샷·휴지통 정책 화면
+
+- Task ID / 요구사항 ID: R4-T06 / SRC-013, SRC-014, SRC-015, HIS-013, HIS-014, TRASH-009, TRASH-010, TRASH-012의 화면
+- 상태: BLOCKED (선행 모듈 R4-T01·T02·T03 병합 대기. 화면 시안은 이 계약 커밋에서 추천안 채택)
+- 목표: DESIGN 인터페이스 §7 "R4 추가"의 색인 켜기·끄기, 검색의 색인 사용·지연 표시, 색인 루트 상태, 이벤트 §10 R4 연결(apply_events·set_watched), 디렉터리 스냅샷 만들기·목록·복원 미리보기·2단계 확인 복원, 휴지통 정리 설정·자동 정리 시점·보호 표시를 만든다. MainWindow가 `search::Index`를 소유하고 종료 순서(스레드 §4 R4)에 넣는다.
+- 시각 기준: 루트 DESIGN.md "R4 화면 공통", "R4 색인 검색", "R4 디렉터리 스냅샷", "R4 휴지통 정리·보호" 절(2026-12-01 추천안 채택).
+- 제외 범위: 파티션·중복·정리 규칙(R4-T07), R4-B 기능.
+- 기준 브랜치 / SHA: R4-T01~T03 통합 커밋
+- 선행 작업: R4-T01, R4-T02, R4-T03, R3-T11(병합됨, 035ab31)
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §7(R2·R3·R4 추가)·§8·§10·§11(R4 추가), 이벤트 §10(R4), 스레드 §4, ENGINEERING 접근성·보안 §4
+- 수용 조건 (Given/When/Then): Xvfb, HOME·XDG 임시 경로.
+  - SRC-013/014: 감시 루트 사이드바 메뉴 "이 폴더 색인하기" → 루트 줄에 진행 → 준비됨. 검색 칸 "report" → 결과 띠에 "색인" 표시, 결과가 같은 조건의 R3 순회 검색과 같다. 내용 조건 "시스템" → 색인으로 찾음. 내용 2글자·정규식 → 색인 표시 없이 R3 검색.
+  - SRC-015: 외부에서 파일 만들기 → 2초 안 같은 검색을 다시 하면 결과에 있음. 감시 중지 → 루트 줄 "오래됨"과 결과 띠 "색인이 오래됐을 수 있습니다". 이벤트 직후 검색 → "반영 대기 N개".
+  - Index 열기 실패(테스트 입구로 NOT_SUPPORTED) → 색인 메뉴가 없고 R3 검색 정상.
+  - HIS-013: 폴더 우클릭 "스냅샷 만들기…" → 메모 입력(빈 메모 거부) → 목록에 1개, 토스트.
+  - HIS-014: 파일 하나 바꾸고 하나 지운 뒤 스냅샷 고르기 → 미리보기 "되돌릴 파일 2", [복원…] → 2단계 확인(첫 Enter는 돌아가기) → 두 파일이 스냅샷 내용. "추가 항목 휴지통으로" 켜면 미리보기에 휴지통 수가 나타나고 실행 뒤 휴지통 목록에 그 항목.
+  - TRASH-009/010: [정리 설정…]에서 자동 정리 켜기 → 영구 삭제 확인 상자(기본 포커스 취소) → 확인 뒤 저장(trash.ini). 테스트 입구로 정리 시점을 당겨 → 40일 된 항목이 사라지고 토스트. 용량 제한도 같은 방식.
+  - TRASH-012: 항목 우클릭 "보호" → 자물쇠 표시, 비우기 확인 문구에 "보호 항목 1개는 남습니다", 비운 뒤 그 항목만 남음.
+  - 종료 (E10): 색인 순회 중·스냅샷 복원 중 창 닫기 → 스레드 §4 순서, ASan 누수 없음. 새 컨트롤 키보드·accessible name. R1~R3 ui-interaction 묶음 전부 통과, `--smoke` 유지.
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify` (+ 실제 Ubuntu 수동 검증: 홈 하위 폴더 색인 시간과 검색, 스냅샷 복원)
+- 예상 위험 / 차단 조건: 검색 화면이 두 경로(Index, Searcher)를 갖게 된다. 결과 행·띠 모양은 같게 하고 다른 것은 "색인" 표시뿐이다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T07 ui 파티션·중복·정리 규칙 화면
+
+- Task ID / 요구사항 ID: R4-T07 / DISK-002, DISK-012, AUTO-004, AUTO-008의 화면
+- 상태: BLOCKED (선행 R4-T04·T05·T06 병합 대기)
+- 목표: DESIGN 인터페이스 §7 "R4 추가"의 디스크 화면 [모든 파티션 ▾] 표, [중복] 결과 탭(찾기·진행·취소·묶음 트리·휴지통 보내기와 묶음당 하나 남기기 규칙), 정리 규칙 대화상자(기본 규칙 편집, 하위 폴더 포함, 미리보기, 충돌 수, 이동)를 만든다. MainWindow가 `disk::DuplicateFinder`를 소유한다. `src/ui/CMakeLists.txt`에 automation 링크.
+- 시각 기준: 루트 DESIGN.md "R4 디스크: 파티션·중복", "R4 정리 규칙" 절(2026-12-01 추천안 채택).
+- 제외 범위: 규칙 저장, 중복 영구 삭제, R4-B 기능.
+- 기준 브랜치 / SHA: R4-T06 통합 커밋(R4-T04, R4-T05 포함)
+- 선행 작업: R4-T04, R4-T05, R4-T06
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §3·§7(R4 추가)·§12(R4 추가)·§15, 스레드 §4, ENGINEERING 접근성·보안 §4
+- 수용 조건 (Given/When/Then):
+  - DISK-002: [모든 파티션 ▾] → 표에 `/` 행(사용·전체가 statvfs와 같은 숫자), 행 Enter → 그 마운트 지점으로 이동. REMOTE 행(테스트 입구로 주입)은 "원격 · 읽지 않음"과 [크기 읽기].
+  - DISK-012: R4-T04 fixture 폴더에서 [중복 찾기] → 단계 표시 → 묶음 1개(파일 3, 낭비 크기), 행 Enter → 위치 이동. 두 개 체크 → [휴지통으로…] → 확인 → 두 파일이 휴지통에 있고 행이 사라짐. 묶음 셋 다 체크 → 버튼 비활성과 "묶음마다 하나는 남겨야 합니다". 찾기 중 취소 → 취소 표시.
+  - AUTO-004/008: 파일 섞인 폴더에서 "정리 규칙 실행…" → 기본 규칙 4개 → [미리보기] → 이동 목록과 "새로 만들 폴더 Images", 충돌 수. [N개 이동] → 작업 진행 띠 → 파일이 각 폴더로. 미리보기 전에는 이동 버튼 비활성. "하위 폴더 포함" 켜면 하위 파일도 후보(R3 Searcher). 충돌 정책은 건너뛰기·둘 다 유지 둘만.
+  - 접근성·종료: 새 컨트롤 키보드·accessible name, 중복 찾기 중 창 닫기 → 신호 없음, ASan 누수 없음. R1~R3·R4-T06 ui-interaction 묶음 전부 통과.
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify` (+ 실제 Ubuntu 수동 검증: 실제 파티션 목록, 다운로드 폴더 정리)
+- 예상 위험 / 차단 조건: 중복 결과 트리 체크 상태와 휴지통 보내기 뒤 행 제거가 엇갈리지 않게 한다(보낸 경로만 지움).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T10 R4-B 선택 의존성 빌드 기반
+
+- Task ID / 요구사항 ID: R4-T10 / R4-B 선택 의존성 빌드·의존 검사 (ARCHITECTURE §1·§3·§6, ADR-0011 결정 7)
+- 상태: BLOCKED (사용자 패키지 설치 대기: `sudo apt install libarchive-dev libgtksourceview-4-dev libpoppler-glib-dev libvte-2.91-dev`)
+- 목표: 루트 CMake에 옵션 `FILESCOPE_WITH_LIBARCHIVE`·`FILESCOPE_WITH_GTKSOURCEVIEW`·`FILESCOPE_WITH_POPPLER`·`FILESCOPE_WITH_VTE`(기본 ON)와, 켜진 것만 `pkg_check_modules(<X> QUIET IMPORTED_TARGET <libarchive|gtksourceview-4|poppler-glib|vte-2.91>)`. 찾으면 INTERFACE 타깃 `filescope_opt_libarchive`·`_gtksourceview`·`_poppler`·`_vte`(링크 + `FILESCOPE_HAVE_<X>=1`)를 만들고 configure 출력에 찾음·없음을 한 줄씩 적는다. 모듈 목록에 `arc`를 더하되 `filescope_opt_libarchive`가 있을 때만 add_subdirectory. CMakePresets에 `minimal`(모든 WITH OFF, 별도 빌드 디렉터리)과 Makefile `minimal` 대상(build·test·architecture·e2e). check-architecture.sh에 arc 행과 선택 헤더 규칙(TESTING §10 G4 추가 검사).
+- 제외 범위: arc 구현(R4-T11), ui 기능(R4-T12·T13), 각 모듈 CMakeLists.txt.
+- 기준 브랜치 / SHA: 설치 확인 시점의 기준 브랜치 HEAD(R4-T00 포함)
+- 선행 작업: 사용자 패키지 설치와 Coordinator의 `pkg-config --modversion` 확인
+- 허용 파일: `CMakeLists.txt`(루트), `CMakePresets.json`, `Makefile`(기존 대상 이름·의미 유지, `minimal` 추가), `scripts/check-architecture.sh`, `tests/test_architecture.cpp`
+- 변경 금지: `src/**`, 모듈 테스트, `tests/support/**`, docs, harness, 디자인 파일
+- 참조 계약: ARCHITECTURE §1~§3·§6, ENGINEERING 빌드·의존성, ADR-0004, ADR-0011, TESTING §10
+- 수용 조건 (Given/When/Then):
+  - Given 네 패키지 설치, When `make build`, Then configure 출력에 넷 모두 "found", `filescope_opt_*` 타깃 넷. `make verify` 0.
+  - `make minimal` → configure 출력에 넷 모두 "disabled", arc 디렉터리가 있어도 빌드하지 않음, build·test·architecture·e2e 0.
+  - 하나만 끔(`-DFILESCOPE_WITH_VTE=OFF`) → 그 타깃만 없음, 빌드 0.
+  - 임시 사본: src/his가 `archive.h`, src/arc가 `gtkmm.h`, src/arc가 `fs/fs.hpp`, src/ui가 `#if` 없이 `vte/vte.h`, src/disk가 `poppler.h` → 각각 비0. src/ui가 `#if FILESCOPE_HAVE_VTE` 안에서 `vte/vte.h` → 0.
+- 필수 테스트 / 게이트: G1, G2, G4, G5, `make verify`, `make minimal`
+- 예상 위험 / 차단 조건: Ubuntu 22.04의 버전(libarchive 3.6, gtksourceview 4.8, poppler 22.02, vte 0.68)에서도 같은 pc 이름이다. 최소 버전은 두지 않고 쓰는 API를 그 버전 안에서 고른다(작업자가 보고).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T11 arc (libarchive)
+
+- Task ID / 요구사항 ID: R4-T11 / PRE-014(목록·항목 읽기), ARC-016(이름 검사·위험 항목 표시), docx·odt 문단 추출(HIS-008 확장), SRS 압축 공통 계약
+- 상태: BLOCKED (패키지 설치 → R4-T10)
+- 목표: `src/arc`를 DESIGN 인터페이스 §16대로 만든다: `is_safe_entry_name`, `list`, `read_entry`, `document_paragraphs`, `src/arc/CMakeLists.txt`(`filescope_arc`, core·glibmm·`filescope_opt_libarchive`). 디스크 쓰기 없음.
+- 제외 범위: 추출·생성·암호 입력(ARC 나머지), 중첩 아카이브 열기, docx·odt 첨부 이미지, 화면.
+- 기준 브랜치 / SHA: R4-T10 통합 커밋
+- 선행 작업: R4-T10
+- 허용 파일: `src/arc/**`, `tests/arc/**`
+- 변경 금지: 루트 빌드 파일·scripts, `tests/support/**`, 다른 모듈, docs, harness, 디자인 파일
+- 참조 계약: DESIGN 인터페이스 §0·§16, 메모리 §4(R4), SRS 압축·미리보기 공통 계약, ENGINEERING 보안, ADR-0011 결정 8, TESTING §10
+- 수용 조건 (Given/When/Then): fixture는 테스트가 libarchive 쓰기 API로 임시 디렉터리에 만든다.
+  - ARC-016: is_safe_entry_name — `a/b.txt`, `dir/` → true. 빈 이름, `/etc/x`, `../x`, `a/../../x`, `a/..`, `.`, `./.`, 백슬래시로 쓴 `..` 경로, NUL 포함 → false와 이유. 성질: 무작위 이름 1만 개에서 true인 이름을 임시 디렉터리 기준으로 합친 경로는 항상 그 디렉터리 안(테스트가 따로 정규화해 확인).
+  - PRE-014 list: zip·tar.gz·tar.xz에 파일 3·디렉터리 1 → 항목 4, 이름·크기·종류 정확. 악성 fixture(TESTING §10) → 해당 항목 unsafe와 이유, 링크·장치 항목 unsafe. 항목 1만1개 → 1만 개와 truncated. 형식 모름(일반 텍스트 파일) → NOT_SUPPORTED. 깨진 zip → FAILED. 2GiB 초과는 테스트 입구로 한도를 줄여 TOO_LARGE.
+  - read_entry: 안전한 파일 내용 일치. unsafe·디렉터리 → NOT_SUPPORTED, 없는 이름 → NOT_FOUND, 100MiB로 풀리는 항목 → TOO_LARGE(RSS 증가 64MiB 미만, 기록), 암호화 항목 → NOT_SUPPORTED. 실행 전후 임시 디렉터리 밖에 새 파일이 없음.
+  - document_paragraphs: 최소 docx(문단 3, 탭·줄바꿈·w:t 여러 개) → 사람이 쓴 expected 문단 목록. 최소 odt(text:h 하나, text:p 둘, text:s c="3") → expected. zip이지만 둘 다 아님 → NOT_SUPPORTED. XML 깨짐 → FAILED. DOCTYPE 외부 엔티티가 든 XML → 엔티티를 풀지 않음(FAILED 또는 글자 그대로, 파일 접근 없음).
+  - 무작위 바이트 1만 개 입력에서 list(임시 파일)·document_paragraphs가 크래시·UB 없음(ASan·UBSan).
+- 필수 테스트 / 게이트: G1, G2, G4, G5, `make minimal`(arc 빌드 안 됨, 나머지 0)
+- 예상 위험 / 차단 조건: 암호화 zip fixture를 libarchive 쓰기로 만들 수 없는 판이면 그 사례만 NOT_RUN. libarchive가 경로 이름을 로캘로 바꾸지 않게 바이트 이름(`archive_entry_pathname`)을 쓴다.
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T12 ui 압축 탐색·문서 비교·코드 강조·PDF
+
+- Task ID / 요구사항 ID: R4-T12 / PRE-014, PRE-002, PRE-005, ARC-016(화면 표시), docx·odt 내부 텍스트 비교의 화면
+- 상태: BLOCKED (패키지 설치 → R4-T10, R4-T11, R4-T07)
+- 목표: DESIGN 인터페이스 §7 "R4 추가" R4-B의 압축 목록 보기·항목 미리보기, docx·odt 문단 비교, GtkSourceView 텍스트 상자(언어 추측, 저장 규칙 유지), Poppler PDF 보기(페이지 이동, 암호 문서 문구)를 만든다. 모든 코드는 `#if FILESCOPE_HAVE_<X>` 안. `src/ui/CMakeLists.txt`에 있으면 arc·`filescope_opt_gtksourceview`·`filescope_opt_poppler` 링크.
+- 시각 기준: 루트 DESIGN.md "R4 선택 기능: 압축·문서 비교·코드 강조·PDF" 절(2026-12-01 추천안 채택).
+- 제외 범위: 압축 해제·생성, PDF 텍스트 선택·검색·양식·암호 입력, 터미널(R4-T13).
+- 기준 브랜치 / SHA: R4-T11 통합 커밋(R4-T07 포함)
+- 선행 작업: R4-T10, R4-T11, R4-T07
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §7(R3·R4 추가)·§9·§13·§16, 스레드 §2·§4(R4), ENGINEERING 접근성·보안, ADR-0011 결정 7·8·9
+- 수용 조건 (Given/When/Then):
+  - PRE-014: zip 고르면 "압축 목록" 보기에 항목 표, 안전한 텍스트 항목 Enter → 텍스트 미리보기, 이미지 항목 → 이미지 미리보기. `../evil` 항목 → 경고 기호·이유 툴팁, 내용 보기 비활성. 디스크로 풀기 메뉴 없음.
+  - docx·odt: 문단 하나를 바꾼 두 버전 → 변경 내용 패널에 줄 Diff(바뀐 문단만 −/+). 깨진 docx → 바이너리 비교와 "문서 내용을 읽지 못했습니다" 한 줄.
+  - PRE-002: `.cpp`·`.py`·`.md` 미리보기에 강조(언어 이름이 모드 줄에), 모르는 확장자 → 강조 없음, 편집·저장·충돌 R2 테스트 통과.
+  - PRE-005: 3쪽 PDF(테스트가 cairo PDF surface로 만든다) → 1쪽 그림, 다음·이전·번호로 이동, 페이지 수 표시. 암호 PDF(만들 수 있을 때만) → 문구. 64MiB 초과 → 크기 문구, 열지 않음.
+  - 없는 구성(`make minimal`): 압축 목록·PDF 보기 선택지가 없고, 텍스트 상자는 R2 Gtk::TextView, docx 비교는 R3 바이너리 비교 그대로(ui-interaction의 minimal 사례).
+  - 접근성: 새 컨트롤 키보드·accessible name. R1~R4-T07 ui-interaction 묶음 전부 통과(두 구성 모두).
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify`, `make minimal` (+ 실제 Ubuntu 수동 검증: 실제 docx 버전 비교, 큰 PDF)
+- 예상 위험 / 차단 조건: GtkSourceView 버퍼로 바꾸면 R2 편집기 테스트의 위젯 찾기가 깨질 수 있다. 테스트 입구 이름을 유지한다. Poppler 그리기는 취소할 수 없어 큰 페이지는 끝까지 그린다(결과만 버림).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
+
+## R4-T13 ui 내장 터미널
+
+- Task ID / 요구사항 ID: R4-T13 / DEV-001, DEV-002, DEV-003, SRS 개발 도구 공통 계약(argv 실행, 명시적 사용자 실행)
+- 상태: BLOCKED (패키지 설치 → R4-T10, R4-T12)
+- 목표: DESIGN 인터페이스 §7 "R4 추가" R4-B 터미널: 하단 패널 [터미널] 탭, 터미널 탭 줄(최대 8), 새 탭(로그인 셸 argv, 작업 디렉터리), "이 폴더에서 터미널 열기", OSC 7 경로 표시·[여기로 이동]·"탐색기 따라가기", 셸 종료 표시·다시 시작, 종료 시 정리. `#if FILESCOPE_HAVE_VTE` 안, `src/ui/CMakeLists.txt`에 `filescope_opt_vte`.
+- 시각 기준: 루트 DESIGN.md "R4 선택 기능: 터미널" 절(2026-12-01 추천안 채택).
+- 제외 범위: 셸에 명령 입력 주입(`feed_child`), 분할 터미널, 프로필·색 설정, 빌드 실행(DEV-014).
+- 기준 브랜치 / SHA: R4-T12 통합 커밋
+- 선행 작업: R4-T10, R4-T12
+- 허용 파일: `src/ui/**`, `src/main.cpp`, `tests/ui/**`, `scripts/e2e-*.sh`, `tests/tsan.supp`·`scripts/lsan.supp`(VTE 라이브러리 이름 억제가 필요할 때만, Coordinator 승인 뒤)
+- 변경 금지: 루트 빌드 파일·check-architecture.sh, 다른 모듈, `src/app_info.*`, docs, harness, `PRODUCT.md`, 루트 `DESIGN.md`, `.impeccable/**`, `docs/design/prototype/**`
+- 참조 계약: DESIGN 인터페이스 §7(R4 추가), 스레드 §1·§4(R4), ENGINEERING 보안, ADR-0011 결정 9, TESTING §10
+- 수용 조건 (Given/When/Then): Xvfb, HOME·XDG 임시 경로, 셸은 `/bin/bash`(없으면 NOT_RUN).
+  - DEV-001: [터미널] 탭 → 새 터미널, 셸 프롬프트가 뜨고 키 입력 `echo hi` Enter → 화면 글자에 hi(VTE 텍스트 조회로 확인).
+  - DEV-002: 폴더 D에서 Ctrl+Shift+T → 새 탭의 셸 cwd가 D(`/proc/<pid>/cwd`). 이미 열린 탭의 셸 입력에 아무것도 쓰지 않는다(화면 글자로 확인). 셸에서 OSC 7(`ESC ] 7 ; file://<호스트>/tmp/x BEL`)을 printf로 보내면 탭 머리에 /tmp/x, [여기로 이동] → 목록이 /tmp/x. "탐색기 따라가기" 켜면 버튼 없이 이동. 이름에 줄바꿈이 든 폴더에서 새 탭 → 셸이 그 폴더에서 시작하고 아무 명령도 실행되지 않음.
+  - DEV-003: 탭 3개 → 각자 다른 셸 pid, 탭 닫기 → 그 셸 종료(1초 안 `/proc`에서 사라짐), 9번째 새 탭 → 비활성.
+  - 셸 종료: `exit 3` → "종료됨 (코드 3)"과 [다시 시작]. pw_shell 비움(테스트 입구) → 탭 없이 "셸을 찾지 못했습니다".
+  - 종료: 셸 3개 연 채 창 종료 → 모든 셸이 1초 안 사라짐, ASan 누수 없음(VTE 억제는 승인된 것만). 없는 구성(`make minimal`) → [터미널] 탭 없음.
+  - R1~R4-T12 ui-interaction 묶음 전부 통과(두 구성 모두).
+- 필수 테스트 / 게이트: G1~G7, ui-interaction, `make verify`, `make minimal` (+ 실제 Ubuntu 수동 검증: GNOME에서 터미널 입력·한글·OSC 7 자동 동작)
+- 예상 위험 / 차단 조건: VTE 내부 스레드의 TSan·LSan 보고(E-21). Xvfb에서 OSC 7을 보내는 셸 설정이 없으면 테스트는 printf로 직접 보낸다(E-20).
+- 공통: WSL Ubuntu-24.04에서 빌드·테스트, Codex 문서 수정 금지, 커밋에 Co-Authored-By 금지.
