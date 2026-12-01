@@ -37,7 +37,7 @@ class ChangePanel final : public Gtk::Box {
     using WatchRoot = std::function<std::optional<std::string>(const std::string &)>;
     using OpenGitLog = std::function<void(const std::string &)>;
     ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-                WatchRoot watch_root, OpenGitLog open_git_log);
+                WatchRoot watch_root, OpenGitLog open_git_log, sigc::slot<void> refresh_trash);
     ~ChangePanel() override;
 
     void set_history(his::History *history, const std::string &reason = {});

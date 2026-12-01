@@ -1466,7 +1466,8 @@ class MainWindow::Impl : public sigc::trackable {
                 return events;
             },
             sigc::mem_fun(*this, &Impl::watched_root),
-            [this](const std::string &path) { git_->open_log(path); });
+            [this](const std::string &path) { git_->open_log(path); },
+            sigc::mem_fun(*this, &Impl::refresh_trash));
         work->pack_end(*panel_, false, false);
         work->signal_size_allocate().connect([this](Gtk::Allocation &) {
             const int width = window_.get_allocated_width();

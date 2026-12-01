@@ -406,10 +406,10 @@ std::string deletion_error(const core::Error &error) {
 class ChangePanel::Impl : public sigc::trackable {
   public:
     Impl(Gtk::Box &owner, job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-         WatchRoot watch_root, OpenGitLog open_git_log)
+         WatchRoot watch_root, OpenGitLog open_git_log, sigc::slot<void> refresh_trash)
         : owner_(owner), queue_(queue), notify_(std::move(notify)),
           folder_events_(std::move(folder_events)), watch_root_(std::move(watch_root)),
-          open_git_log_(std::move(open_git_log)) {
+          open_git_log_(std::move(open_git_log)), refresh_trash_(std::move(refresh_trash)) {
         owner_.get_accessible()->set_name("변경 내용");
         owner_.get_style_context()->add_class("fs-change-panel");
 
@@ -2486,6 +2486,9 @@ class ChangePanel::Impl : public sigc::trackable {
         const bool current = finish_snapshot_work();
         if (result.ok()) {
             const auto &restored = result.value();
+            if (restored.trashed > 0) {
+                refresh_trash_();
+            }
             notify_("되돌렸습니다: 파일 " + std::to_string(restored.restored) + " · 폴더 " +
                         std::to_string(restored.created_dirs) + " · 휴지통 " +
                         std::to_string(restored.trashed),
@@ -2740,6 +2743,7 @@ class ChangePanel::Impl : public sigc::trackable {
     FolderEvents folder_events_;
     WatchRoot watch_root_;
     OpenGitLog open_git_log_;
+    sigc::slot<void> refresh_trash_;
     bool git_available_ = false;
     his::History *history_ = nullptr;
     Target target_;
@@ -2786,10 +2790,12 @@ class ChangePanel::Impl : public sigc::trackable {
 };
 
 ChangePanel::ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-                         WatchRoot watch_root, OpenGitLog open_git_log)
+                         WatchRoot watch_root, OpenGitLog open_git_log,
+                         sigc::slot<void> refresh_trash)
     : Gtk::Box(Gtk::ORIENTATION_VERTICAL),
       impl_(std::make_unique<Impl>(*this, queue, std::move(notify), std::move(folder_events),
-                                   std::move(watch_root), std::move(open_git_log))) {
+                                   std::move(watch_root), std::move(open_git_log),
+                                   std::move(refresh_trash))) {
     set_no_show_all(true);
     for (auto *child : get_children()) {
         child->show_all();

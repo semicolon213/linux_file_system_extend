@@ -7,7 +7,7 @@ from interaction import click, close, find, key, named, replace_text, row, run, 
 from gi.repository import Atspi
 
 
-def exercise(app, folder):
+def create_snapshot(app, folder, title):
     files = select_file(app, folder.name)
     assert files.get_component_iface().grab_focus()
     key("F10", "Shift_L")
@@ -15,10 +15,14 @@ def exercise(app, folder):
     memo = find(app, "스냅샷 메모")
     create = find(app, "만들기")
     assert not create.get_state_set().contains(Atspi.StateType.SENSITIVE)
-    replace_text(memo, "복원 기준")
+    replace_text(memo, title)
     click(create)
-    label(app, "스냅샷을 만들었습니다: 복원 기준")
-    snapshots = find(app, "스냅샷 목록")
+    label(app, "스냅샷을 만들었습니다: " + title)
+    return find(app, "스냅샷 목록")
+
+
+def exercise(app, folder):
+    snapshots = create_snapshot(app, folder, "복원 기준")
     changed, removed, extra = (folder / name for name in ("changed.txt", "removed.txt", "extra.txt"))
     changed.write_text("changed")
     removed.unlink()
@@ -59,10 +63,32 @@ def exercise(app, folder):
     close(app)
 
 
+def close_during_restore(app, folder, paths):
+    snapshots = create_snapshot(app, folder, "종료 점검")
+    for path in paths:
+        path.unlink()
+    entry = find(snapshots, "종료 점검")
+    assert entry.get_component_iface().grab_focus()
+    key("Return")
+    label(app, f"되돌릴 파일 {len(paths)}")
+    click(find(app, "복원…"))
+    click(find(app, "되돌리기"))
+    label(app, "되돌리는 중…")
+    close(app)
+
+
 if __name__ == "__main__":
     folder = Path(sys.argv[2]) / "home" / "project"
     folder.mkdir()
     for name in ("changed.txt", "removed.txt"):
         (folder / name).write_text("original")
-    run(str(Path(sys.argv[1]).resolve()), lambda app: exercise(app, folder))
-    print("PASS R4 snapshot creation, preview, confirmed restore, trash and deletion")
+    binary = str(Path(sys.argv[1]).resolve())
+    run(binary, lambda app: exercise(app, folder))
+    bulk = folder.with_name("bulk")
+    bulk.mkdir()
+    paths = [bulk / f"restore-{i:04}.txt" for i in range(900)]
+    for path in paths:
+        path.write_text("saved")
+    run(binary, lambda app: close_during_restore(app, bulk, paths))
+    assert all(path.read_text() == "saved" for path in paths if path.exists())
+    print("PASS R4 snapshot creation, preview, confirmed restore, trash, deletion and restore shutdown")
