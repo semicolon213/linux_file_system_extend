@@ -177,7 +177,12 @@ class TerminalPanel::Tab : public Gtk::Box {
             g_object_set_data(G_OBJECT(terminal), "filescope-terminal-tab", nullptr);
             g_signal_handlers_disconnect_by_data(terminal, this);
             spawn_cancel_->cancel();
-            gtk_widget_destroy(GTK_WIDGET(terminal));
+            auto *widget = GTK_WIDGET(terminal);
+            g_object_ref(widget);
+            // Unparent first so VTE can unregister its input window before disposal.
+            gtk_container_remove(GTK_CONTAINER(gobj()), widget);
+            gtk_widget_destroy(widget);
+            g_object_unref(widget);
             terminal = nullptr;
         }
     }
