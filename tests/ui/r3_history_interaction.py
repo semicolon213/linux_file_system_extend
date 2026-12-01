@@ -35,8 +35,11 @@ def exercise(app, home):
     select_file(app, "project")
     click(find(app, "폴더 이력"))
     folder = find(app, "폴더 이력 타임라인")
+    wait("first folder history page has 500 rows",
+         lambda: folder.get_table_iface().get_n_rows() == 500)
+    more = find(app, "이전 기록 더 보기")
     assert folder.get_table_iface().get_n_rows() == 500
-    click(find(app, "이전 기록 더 보기"))
+    click(more)
     wait("next page appended", lambda: folder.get_table_iface().get_n_rows() > 500)
     dates = [folder.get_table_iface().get_accessible_at(i, 0).get_name()
              for i in range(folder.get_table_iface().get_n_rows())]
