@@ -30,6 +30,7 @@
 
 #include "core/fd.hpp"
 #include "core/path.hpp"
+#include "search/search_internal.hpp"
 
 namespace filescope::search {
 namespace {
@@ -50,10 +51,9 @@ Glib::RefPtr<Glib::Regex> compile_regex(const Glib::ustring &text) {
     return Glib::Regex::create(text, static_cast<Glib::RegexCompileFlags>(mask));
 }
 
-struct DirectoryCloser {
-    void operator()(DIR *directory) const noexcept { closedir(directory); }
-};
-using DirectoryPtr = std::unique_ptr<DIR, DirectoryCloser>;
+} // namespace
+
+namespace internal {
 
 core::UniqueFd open_directory(int parent, const char *name) {
     int fd = -1;
@@ -71,14 +71,7 @@ DirectoryPtr read_directory(core::UniqueFd fd) {
     return directory;
 }
 
-void record_denied(Summary &summary, const std::string &path) {
-    if (summary.denied.size() < kDeniedLimit) {
-        summary.denied.push_back(path);
-    } else {
-        summary.denied_more = true;
-    }
-}
-
+namespace {
 core::FileType file_type(mode_t mode) {
     if (S_ISREG(mode)) {
         return core::FileType::REGULAR;
@@ -91,6 +84,8 @@ core::FileType file_type(mode_t mode) {
     }
     return core::FileType::OTHER;
 }
+
+} // namespace
 
 std::int64_t mtime_ns(const timespec &time) {
     constexpr std::int64_t scale = 1'000'000'000;
@@ -107,7 +102,6 @@ std::int64_t mtime_ns(const timespec &time) {
     }
     return time.tv_sec * scale + time.tv_nsec;
 }
-
 core::Entry make_entry(std::string name, const struct stat &status, dev_t root_device) {
     core::Entry entry;
     entry.name = std::move(name);
@@ -123,6 +117,31 @@ core::Entry make_entry(std::string name, const struct stat &status, dev_t root_d
     entry.ino = static_cast<std::uint64_t>(status.st_ino);
     entry.mtime_ns = mtime_ns(status.st_mtim);
     return entry;
+}
+
+std::string extension(const Glib::ustring &folded) {
+    const auto dot = folded.raw().find_last_of('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 == folded.bytes()) {
+        return {};
+    }
+    return folded.raw().substr(dot + 1);
+}
+
+} // namespace internal
+
+namespace {
+
+using internal::DirectoryPtr;
+using internal::make_entry;
+using internal::open_directory;
+using internal::read_directory;
+
+void record_denied(Summary &summary, const std::string &path) {
+    if (summary.denied.size() < kDeniedLimit) {
+        summary.denied.push_back(path);
+    } else {
+        summary.denied_more = true;
+    }
 }
 
 bool matches_name(const Query &query, const Glib::RefPtr<Glib::Regex> &regex, const NameGlob &glob,
@@ -154,13 +173,10 @@ bool matches_name(const Query &query, const Glib::RefPtr<Glib::Regex> &regex, co
     if (query.extensions.empty()) {
         return true;
     }
-    const auto dot = folded.raw().find_last_of('.');
-    if (dot == std::string::npos || dot == 0 || dot + 1 == folded.bytes()) {
-        return false;
-    }
-    return std::any_of(query.extensions.begin(), query.extensions.end(), [&](const auto &ext) {
-        return folded.raw().compare(dot + 1, std::string::npos, ext.raw()) == 0;
-    });
+    const auto ext = internal::extension(folded);
+    return !ext.empty() &&
+           std::any_of(query.extensions.begin(), query.extensions.end(),
+                       [&](const auto &requested) { return ext == requested.raw(); });
 }
 
 bool matches_metadata(const Query &query, const struct stat &status) {
@@ -174,7 +190,7 @@ bool matches_metadata(const Query &query, const struct stat &status) {
     if (!query.modified_after_ns && !query.modified_before_ns) {
         return true;
     }
-    const auto modified = mtime_ns(status.st_mtim);
+    const auto modified = internal::mtime_ns(status.st_mtim);
     return (!query.modified_after_ns || modified >= *query.modified_after_ns) &&
            (!query.modified_before_ns || modified < *query.modified_before_ns);
 }
