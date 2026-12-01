@@ -2,13 +2,18 @@
 
 #include "disk/disk.hpp"
 #include "ui/change_panel.hpp"
+#include "ui/worker_task.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
+#include <sys/stat.h>
+#include <unordered_set>
 #include <utility>
 
 #include <gdk/gdkkeysyms.h>
@@ -452,9 +457,13 @@ class Treemap final : public Gtk::DrawingArea {
 
 class DiskView::Impl : public sigc::trackable {
   public:
-    Impl(DiskView &view, disk::Analyzer &analyzer, const sigc::slot<void> &close,
-         const sigc::slot<void(const std::string &, bool)> &open_item)
-        : analyzer_(analyzer), close_(close), open_item_(open_item) {
+    Impl(DiskView &view, disk::Analyzer &analyzer, disk::DuplicateFinder &duplicates,
+         const sigc::slot<void> &close,
+         const sigc::slot<void(const std::string &, bool)> &open_item,
+         const sigc::slot<void(const std::string &)> &open_partition,
+         const sigc::slot<std::optional<job::JobId>(const std::vector<std::string> &)> &trash)
+        : analyzer_(analyzer), duplicates_(duplicates), close_(close), open_item_(open_item),
+          open_partition_(open_partition), trash_(trash) {
         auto &tab = *Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
         style(tab, "fs-disk-tab");
         tab_title_ = &label(tab, {}, true);
@@ -467,9 +476,28 @@ class DiskView::Impl : public sigc::trackable {
         build_states(view);
         analyzer_.signal_progress().connect(sigc::mem_fun(*this, &Impl::progress));
         analyzer_.signal_done().connect(sigc::mem_fun(*this, &Impl::done));
+        duplicates_.signal_progress().connect(sigc::mem_fun(*this, &Impl::duplicate_progress));
+        duplicates_.signal_done().connect(sigc::mem_fun(*this, &Impl::duplicates_done));
+    }
+
+    ~Impl() {
+        if (partition_cancel_) {
+            partition_cancel_->cancel();
+        }
+        if (usage_cancel_) {
+            usage_cancel_->cancel();
+        }
+        if (duplicate_dates_) {
+            duplicate_dates_->cancel();
+        }
     }
 
     void open(const std::string &path) {
+        if (id_ != 0) {
+            analyzer_.cancel(std::exchange(id_, 0));
+        }
+        clear_report();
+        reset_duplicates();
         root_ = path;
         tab_title_->set_text("디스크: " + display_path(Glib::path_get_basename(root_)));
         usage_path_->set_text(display_path(root_));
@@ -484,6 +512,11 @@ class DiskView::Impl : public sigc::trackable {
 
     void close() {
         details_button_->set_active(false);
+        reset_duplicates();
+        partition_toggle_->set_active(false);
+        if (usage_cancel_) {
+            usage_cancel_->cancel();
+        }
         cancel_tooltip();
         if (id_ != 0) {
             analyzer_.cancel(std::exchange(id_, 0));
@@ -497,6 +530,11 @@ class DiskView::Impl : public sigc::trackable {
         if (event->keyval == GDK_KEY_Escape) {
             if (details_button_->get_active()) {
                 details_button_->set_active(false);
+            } else if (duplicate_confirm_->get_reveal_child() && showing_duplicates()) {
+                hide_duplicate_confirmation();
+                duplicate_trash_->grab_focus();
+            } else if ((duplicate_id_ != 0 || duplicate_dates_) && showing_duplicates()) {
+                cancel_duplicates();
             } else if (id_ != 0) {
                 cancel();
             } else {
@@ -520,6 +558,49 @@ class DiskView::Impl : public sigc::trackable {
         return false;
     }
 
+    bool finish_trash(job::JobId id, const std::vector<job::ItemResult> &results) {
+        if (duplicate_job_ != id) {
+            return false;
+        }
+        duplicate_job_.reset();
+        std::unordered_set<std::string> removed;
+        for (const auto &item : results) {
+            if (!item.error && !item.skipped) {
+                removed.insert(item.path);
+            }
+        }
+        const auto groups = duplicate_store_->children();
+        for (auto group = groups.begin(); group != groups.end();) {
+            auto children = group->children();
+            const auto previous_size = children.size();
+            if (previous_size < 2) {
+                ++group;
+                continue;
+            }
+            for (auto file = children.begin(); file != children.end();) {
+                if (removed.count(file->get_value(columns_.path)) != 0U) {
+                    file = duplicate_store_->erase(file);
+                } else {
+                    ++file;
+                }
+            }
+            const auto bytes = group->get_value(columns_.size);
+            duplicate_wasted_ -= bytes * (previous_size - std::max(1U, children.size()));
+            if (children.size() < 2) {
+                --duplicate_group_count_;
+                group = duplicate_store_->erase(group);
+            } else {
+                label_group(*group, bytes, children.size());
+                ++group;
+            }
+        }
+        if (duplicate_has_report_) {
+            summarize_duplicates();
+        }
+        update_duplicate_selection();
+        return true;
+    }
+
   private:
     struct Columns : Gtk::TreeModel::ColumnRecord {
         Columns() {
@@ -532,11 +613,18 @@ class DiskView::Impl : public sigc::trackable {
             add(count);
             add(share);
             add(date);
+            add(size);
+            add(checked);
+            add(file);
+            add(warning);
         }
 
         Gtk::TreeModelColumn<Glib::ustring> name, icon, location, allocated, logical, count, date;
         Gtk::TreeModelColumn<std::string> path;
         Gtk::TreeModelColumn<int> share;
+        Gtk::TreeModelColumn<std::uint64_t> size;
+        Gtk::TreeModelColumn<bool> checked, file;
+        Gtk::TreeModelColumn<Glib::ustring> warning;
     };
 
     static void hideable(Gtk::Widget &widget) {
@@ -561,15 +649,29 @@ class DiskView::Impl : public sigc::trackable {
         read_only_->set_valign(Gtk::ALIGN_CENTER);
         style(*read_only_, "fs-disk-tag");
         hideable(*read_only_);
+        partition_toggle_ = Gtk::make_managed<Gtk::ToggleButton>("모든 파티션 ▾");
+        partition_toggle_->get_accessible()->set_name("모든 파티션 보기");
+        style(*partition_toggle_, "fs-disk-compact");
+        row->pack_start(*partition_toggle_, false, false);
         usage->pack_start(*row, false, false);
         usage_bar_ = Gtk::make_managed<UsageBar>();
         usage->pack_start(*usage_bar_, false, false);
         hideable(*usage_bar_);
+        build_partitions(*usage);
         view.pack_start(*usage, false, false);
     }
 
     void update_usage() {
-        const auto usage = disk::usage(root_);
+        if (usage_cancel_) {
+            usage_cancel_->cancel();
+        }
+        usage_cancel_ = Gio::Cancellable::create();
+        run_worker_task(
+            usage_cancel_, [path = root_](GCancellable *) { return disk::usage(path); },
+            [this](const auto &usage) { show_usage(usage); });
+    }
+
+    void show_usage(const core::Result<disk::Usage> &usage) {
         usage_bar_->set_visible(usage.ok());
         read_only_->set_visible(usage.ok() && usage.value().read_only);
         if (!usage.ok()) {
@@ -597,6 +699,183 @@ class DiskView::Impl : public sigc::trackable {
                                                   (low ? " · 여유 부족" : ""));
         usage_bar_->update(value);
         usage_values_->set_tooltip_text(usage_bar_->get_tooltip_text());
+    }
+
+    void build_partitions(Gtk::Box &usage) {
+        partitions_ = Gtk::make_managed<Gtk::Revealer>();
+        auto *content = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        virtual_partitions_ = Gtk::make_managed<Gtk::CheckButton>("시스템 파일 시스템 포함");
+        virtual_partitions_->set_halign(Gtk::ALIGN_END);
+        content->pack_start(*virtual_partitions_, false, false);
+        partition_status_ = &label(*content);
+        style(*partition_status_, "fs-dim");
+        auto *header = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        const std::array titles{"마운트 지점", "장치",        "형식",
+                                "사용량",      "사용 / 전체", "사용 가능"};
+        for (std::size_t index = 0; index < titles.size(); ++index) {
+            partition_columns_[index] = Gtk::SizeGroup::create(Gtk::SIZE_GROUP_HORIZONTAL);
+            auto &heading = label(*header, titles[index], index == 0);
+            partition_columns_[index]->add_widget(heading);
+        }
+        content->pack_start(*header, false, false);
+        partition_list_ = Gtk::make_managed<Gtk::ListBox>();
+        partition_list_->get_accessible()->set_name("파티션 목록");
+        partition_list_->set_activate_on_single_click(false);
+        auto &table = scroll(*partition_list_);
+        table.set_max_content_height(8 * 30);
+        table.set_propagate_natural_height(true);
+        content->pack_start(table, false, false);
+        partitions_->add(*content);
+        usage.pack_start(*partitions_, false, false);
+        partition_toggle_->signal_toggled().connect([this] {
+            const bool visible = partition_toggle_->get_active();
+            partitions_->set_reveal_child(visible);
+            if (visible) {
+                load_partitions();
+            } else if (partition_cancel_) {
+                partition_cancel_->cancel();
+            }
+        });
+        virtual_partitions_->signal_toggled().connect([this] { load_partitions(); });
+        partition_list_->signal_row_activated().connect([this](Gtk::ListBoxRow *row) {
+            const auto path = partition_paths_.at(static_cast<std::size_t>(row->get_index()));
+            open_partition_(path);
+        });
+    }
+
+    void load_partitions() {
+        if (partition_cancel_) {
+            partition_cancel_->cancel();
+        }
+        partition_cancel_ = Gio::Cancellable::create();
+        for (auto *row : partition_list_->get_children()) {
+            gtk_widget_destroy(row->gobj());
+        }
+        partition_paths_.clear();
+        partition_status_->set_text("파티션을 읽는 중…");
+        const disk::PartitionOptions options{virtual_partitions_->get_active(), false};
+        run_worker_task(
+            partition_cancel_,
+            [options](GCancellable *) {
+                auto result = disk::list_partitions(options);
+                const auto test_mount = Glib::getenv("FILESCOPE_TEST_REMOTE_PARTITION");
+                if (result && !test_mount.empty()) {
+                    disk::Partition remote;
+                    remote.kind = disk::PartitionKind::REMOTE;
+                    remote.mount.mount_point = test_mount;
+                    remote.mount.source = "test:/share";
+                    remote.mount.fs_type = "nfs4";
+                    auto &partitions = result.value();
+                    const auto root = std::find_if(
+                        partitions.begin(), partitions.end(),
+                        [](const auto &partition) { return partition.mount.mount_point == "/"; });
+                    partitions.insert(root == partitions.end() ? root : std::next(root),
+                                      std::move(remote));
+                }
+                return result;
+            },
+            [this](const auto &result) {
+                if (!result) {
+                    partition_status_->set_text(display_path(result.error().message));
+                    return;
+                }
+                partition_status_->set_text({});
+                for (const auto &partition : result.value()) {
+                    append_partition(partition);
+                }
+            });
+    }
+
+    struct PartitionCells {
+        UsageBar *bar;
+        Gtk::Label *status;
+        Gtk::Label *used;
+        Gtk::Label *available;
+
+        void update(const disk::Usage &usage) const {
+            bar->update(usage);
+            bar->show();
+            used->set_text(format_bytes(usage.total_bytes - usage.free_bytes) + " / " +
+                           format_bytes(usage.total_bytes));
+            available->set_text(format_bytes(usage.available_bytes));
+            status->set_text(static_cast<long double>(usage.available_bytes) <
+                                     usage.total_bytes * 0.05L
+                                 ? "⚠ 여유 부족"
+                                 : "");
+        }
+    };
+
+    void append_partition(const disk::Partition &partition) {
+        const auto &mount = partition.mount;
+        partition_paths_.push_back(mount.mount_point);
+        auto *row = Gtk::make_managed<Gtk::ListBoxRow>();
+        row->get_accessible()->set_name(display_path(mount.mount_point));
+        auto *columns = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        row->set_size_request(-1, 30);
+        row->add(*columns);
+        auto &path = label(*columns, display_path(mount.mount_point), true);
+        style(path, "fs-data");
+        path.set_tooltip_text(path.get_text());
+        partition_columns_[0]->add_widget(path);
+        auto &device = label(*columns, display_path(mount.source));
+        style(device, "fs-data");
+        style(device, "fs-dim");
+        device.set_max_width_chars(24);
+        partition_columns_[1]->add_widget(device);
+        auto &type = label(*columns, display_path(mount.fs_type));
+        style(type, "fs-dim");
+        partition_columns_[2]->add_widget(type);
+        auto *usage = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        usage->set_valign(Gtk::ALIGN_CENTER);
+        columns->pack_start(*usage, false, false);
+        partition_columns_[3]->add_widget(*usage);
+        auto *bar = Gtk::make_managed<UsageBar>();
+        bar->set_size_request(80, 8);
+        usage->pack_start(*bar, false, false);
+        hideable(*bar);
+        auto &status = label(*usage);
+        style(status, "fs-dim");
+        auto &used = label(*columns);
+        used.set_xalign(1.0F);
+        style(used, "fs-data");
+        partition_columns_[4]->add_widget(used);
+        auto &available = label(*columns);
+        available.set_xalign(1.0F);
+        style(available, "fs-data");
+        partition_columns_[5]->add_widget(available);
+        if (mount.read_only) {
+            style(label(*columns, "읽기 전용"), "fs-disk-tag");
+        }
+        const PartitionCells cells{bar, &status, &used, &available};
+        if (partition.usage) {
+            cells.update(*partition.usage);
+        } else if (partition.usage_error) {
+            status.set_text("⚠ 사용량을 읽지 못했습니다");
+            status.set_tooltip_text(display_path(partition.usage_error->message));
+        } else if (partition.kind == disk::PartitionKind::REMOTE) {
+            status.set_text("원격 · 읽지 않음");
+            auto *read = Gtk::make_managed<Gtk::Button>("크기 읽기");
+            style(*read, "fs-disk-compact");
+            usage->pack_start(*read, false, false);
+            read->signal_clicked().connect([this, read, cells, path = mount.mount_point] {
+                read->set_sensitive(false);
+                cells.status->set_text("읽는 중…");
+                run_worker_task(
+                    partition_cancel_, [path](GCancellable *) { return disk::usage(path); },
+                    [read, cells](const auto &result) {
+                        if (result) {
+                            cells.update(result.value());
+                            read->hide();
+                        } else {
+                            cells.status->set_text("⚠ 사용량을 읽지 못했습니다");
+                            cells.status->set_tooltip_text(display_path(result.error().message));
+                            read->set_sensitive(true);
+                        }
+                    });
+            });
+        }
+        partition_list_->append(*row);
+        row->show_all();
     }
 
     static Gtk::RadioButton &segment(Gtk::Box &box, Gtk::RadioButton::Group &group,
@@ -727,6 +1006,7 @@ class DiskView::Impl : public sigc::trackable {
 
         auto *report = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
         auto *header = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        report_header_ = header;
         style(*header, "fs-disk-summary");
         summary_ = &label(*header);
         style(*summary_, "fs-data");
@@ -753,8 +1033,11 @@ class DiskView::Impl : public sigc::trackable {
         details_paths_ = paths;
         header->pack_start(*notes, false, false);
         report->pack_start(*header, false, false);
+        hideable(*report_header_);
         report->pack_start(*results_, true, true);
         state_->add(*report, "report");
+        results_->property_visible_child_name().signal_changed().connect(
+            sigc::mem_fun(*this, &Impl::update_analysis_page));
     }
 
     Gtk::TreeView &table(const Glib::RefPtr<Gtk::TreeModel> &model, const char *name) {
@@ -858,6 +1141,7 @@ class DiskView::Impl : public sigc::trackable {
 
         build_largest();
         build_cleanup();
+        build_duplicates();
     }
 
     Gtk::Box &category(Gtk::Box &page, const char *name) {
@@ -943,6 +1227,384 @@ class DiskView::Impl : public sigc::trackable {
         results_->add(*page, "cleanup", "정리 대상");
     }
 
+    void build_duplicates() {
+        auto *page = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        auto *tools = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        style(*tools, "fs-disk-tools");
+        auto &minimum = label(*tools, "최소 크기");
+        duplicate_minimum_ = Gtk::make_managed<Gtk::Entry>();
+        duplicate_minimum_->set_width_chars(6);
+        duplicate_minimum_->set_size_request(72, -1);
+        duplicate_minimum_->set_input_purpose(Gtk::INPUT_PURPOSE_DIGITS);
+        duplicate_minimum_->set_text("1");
+        duplicate_minimum_->get_accessible()->set_name(minimum.get_text());
+        style(*duplicate_minimum_, "fs-data");
+        tools->pack_start(*duplicate_minimum_, false, false);
+        duplicate_unit_ = Gtk::make_managed<Gtk::ComboBoxText>();
+        for (const auto *unit : {"B", "KB", "MB"}) {
+            duplicate_unit_->append(unit);
+        }
+        duplicate_unit_->set_active(0);
+        duplicate_unit_->get_accessible()->set_name("최소 크기 단위");
+        tools->pack_start(*duplicate_unit_, false, false);
+        duplicate_start_ =
+            &button(*tools, "중복 찾기", sigc::mem_fun(*this, &Impl::start_duplicates));
+        style(*duplicate_start_, "fs-disk-primary");
+        duplicate_minimum_->signal_activate().connect(
+            sigc::mem_fun(*this, &Impl::start_duplicates));
+        page->pack_start(*tools, false, false);
+
+        duplicate_progress_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        style(*duplicate_progress_, "fs-band");
+        style(*duplicate_progress_, "quiet");
+        duplicate_spinner_ = Gtk::make_managed<Gtk::Spinner>();
+        duplicate_progress_->pack_start(*duplicate_spinner_, false, false);
+        duplicate_stage_ = &label(*duplicate_progress_);
+        duplicate_counters_ = &label(*duplicate_progress_, {}, true);
+        style(*duplicate_counters_, "fs-data");
+        style(button(*duplicate_progress_, "취소 Esc",
+                     sigc::mem_fun(*this, &Impl::cancel_duplicates)),
+              "fs-disk-compact");
+        page->pack_start(*duplicate_progress_, false, false);
+        hideable(*duplicate_progress_);
+
+        duplicate_status_ = &label(*page);
+        duplicate_status_->set_line_wrap(true);
+        duplicate_status_->set_ellipsize(Pango::ELLIPSIZE_NONE);
+        style(*duplicate_status_, "fs-disk-summary");
+        duplicate_notes_ = &label(*page);
+        duplicate_notes_->set_line_wrap(true);
+        style(*duplicate_notes_, "fs-dim");
+        hideable(*duplicate_notes_);
+
+        duplicate_result_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        auto *actions = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        duplicate_selection_ = &label(*actions, {}, true);
+        duplicate_selection_->set_xalign(1.0F);
+        style(*duplicate_selection_, "fs-data");
+        duplicate_trash_ =
+            &button(*actions, "휴지통으로…", sigc::mem_fun(*this, &Impl::confirm_duplicate_trash));
+        duplicate_result_->pack_start(*actions, false, false);
+        build_duplicate_confirmation();
+
+        duplicate_store_ = Gtk::TreeStore::create(columns_);
+        duplicate_tree_ = &table(duplicate_store_, "중복 파일 목록");
+        auto *check = Gtk::make_managed<Gtk::CellRendererToggle>();
+        auto *selection = Gtk::make_managed<Gtk::TreeViewColumn>("고르기", *check);
+        selection->add_attribute(check->property_active(), columns_.checked);
+        selection->add_attribute(check->property_visible(), columns_.file);
+        duplicate_tree_->append_column(*selection);
+        check->signal_toggled().connect(
+            [this](const Glib::ustring &path) { toggle_duplicate(Gtk::TreeModel::Path(path)); });
+        text_column(*duplicate_tree_, "파일", columns_.name);
+        text_column(*duplicate_tree_, "위치", columns_.location);
+        text_column(*duplicate_tree_, "수정 시각", columns_.date, true, 90);
+        text_column(*duplicate_tree_, "낭비", columns_.allocated, true, 70);
+        text_column(*duplicate_tree_, "상태", columns_.warning);
+        duplicate_tree_->signal_row_activated().connect([this](const auto &path, auto *) {
+            const auto iter = duplicate_store_->get_iter(path);
+            if (!iter) {
+                return;
+            }
+            if (iter->get_value(columns_.file)) {
+                open_item_(iter->get_value(columns_.path), true);
+            } else if (duplicate_tree_->row_expanded(path)) {
+                duplicate_tree_->collapse_row(path);
+            } else {
+                duplicate_tree_->expand_row(path, false);
+            }
+        });
+        duplicate_tree_->signal_row_expanded().connect(
+            sigc::mem_fun(*this, &Impl::name_duplicate_selectors));
+        duplicate_tree_->signal_key_press_event().connect(
+            [this](GdkEventKey *event) {
+                if (event->keyval != GDK_KEY_space) {
+                    return false;
+                }
+                Gtk::TreeModel::Path path;
+                Gtk::TreeViewColumn *column = nullptr;
+                duplicate_tree_->get_cursor(path, column);
+                toggle_duplicate(path);
+                return true;
+            },
+            false);
+        auto &results = scroll(*duplicate_tree_);
+        duplicate_result_->pack_start(results, true, true);
+        page->pack_start(*duplicate_result_, true, true);
+        hideable(*duplicate_result_);
+        duplicate_result_->set_focus_chain({&results, actions, duplicate_confirm_});
+        results_->add(*page, "duplicates", "중복");
+    }
+
+    void name_duplicate_selectors(const Gtk::TreeModel::iterator &group,
+                                  const Gtk::TreeModel::Path &path) {
+        auto *table = ATK_TABLE(duplicate_tree_->get_accessible()->gobj());
+        int index = path[0] + 1;
+        for (auto sibling = duplicate_store_->children().begin(); sibling != group; ++sibling) {
+            if (duplicate_tree_->row_expanded(duplicate_store_->get_path(sibling))) {
+                index += static_cast<int>(sibling->children().size());
+            }
+        }
+        for (const auto &file : group->children()) {
+            const std::unique_ptr<AtkObject, decltype(&g_object_unref)> cell(
+                atk_table_ref_at(table, index++, 0), g_object_unref);
+            if (cell) {
+                const auto name = file.get_value(columns_.name) + " 고르기";
+                atk_object_set_name(cell.get(), name.c_str());
+            }
+        }
+    }
+
+    void build_duplicate_confirmation() {
+        duplicate_confirm_ = Gtk::make_managed<Gtk::Revealer>();
+        auto *row = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        style(*row, "fs-band");
+        duplicate_question_ = &label(*row, {}, true);
+        duplicate_question_->set_line_wrap(true);
+        duplicate_cancel_ = &button(*row, "취소", [this] {
+            hide_duplicate_confirmation();
+            duplicate_trash_->grab_focus();
+        });
+        button(*row, "휴지통으로", sigc::mem_fun(*this, &Impl::trash_duplicates));
+        duplicate_confirm_->add(*row);
+        duplicate_result_->pack_start(*duplicate_confirm_, false, false);
+        hideable(*duplicate_confirm_);
+    }
+
+    bool showing_duplicates() const { return results_->get_visible_child_name() == "duplicates"; }
+
+    void show_duplicate_progress(bool running) {
+        duplicate_progress_->set_visible(running);
+        duplicate_start_->set_sensitive(!running && !duplicate_job_);
+        if (running) {
+            duplicate_spinner_->start();
+        } else {
+            duplicate_spinner_->stop();
+        }
+    }
+
+    void reset_duplicates() {
+        if (duplicate_id_ != 0) {
+            duplicates_.cancel(std::exchange(duplicate_id_, 0));
+        }
+        if (duplicate_dates_) {
+            std::exchange(duplicate_dates_, {})->cancel();
+        }
+        duplicate_store_->clear();
+        duplicate_has_report_ = false;
+        duplicate_result_->hide();
+        duplicate_notes_->hide();
+        hide_duplicate_confirmation();
+        show_duplicate_progress(false);
+        duplicate_status_->set_text(
+            "같은 내용의 파일을 찾습니다. 크기 → 앞부분 → 전체 내용 순서로 비교하므로 오래 걸릴 "
+            "수 있습니다");
+    }
+
+    void start_duplicates() {
+        if (root_.empty() || duplicate_id_ != 0 || duplicate_dates_ || duplicate_job_) {
+            return;
+        }
+        const auto text = duplicate_minimum_->get_text().raw();
+        std::uint64_t size = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), size);
+        const auto factor = std::array<std::uint64_t, 3>{1, 1024, std::uint64_t{1024} * 1024}.at(
+            static_cast<std::size_t>(duplicate_unit_->get_active_row_number()));
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || size == 0 ||
+            size > std::numeric_limits<std::uint64_t>::max() / factor) {
+            duplicate_status_->set_text("⚠ 최소 크기는 단위에 맞는 양의 정수로 입력하세요");
+            duplicate_minimum_->grab_focus();
+            return;
+        }
+        reset_duplicates();
+        const auto result = duplicates_.start({root_, size * factor, hidden_->get_active()});
+        if (!result) {
+            duplicate_status_->set_text(display_path(result.error().message));
+            return;
+        }
+        duplicate_id_ = result.value();
+        duplicate_status_->set_text({});
+        duplicate_progress(duplicate_id_, {});
+        show_duplicate_progress(true);
+    }
+
+    void cancel_duplicates() {
+        reset_duplicates();
+        duplicate_status_->set_text("중복 찾기를 취소했습니다");
+        duplicate_start_->grab_focus();
+    }
+
+    void duplicate_progress(disk::AnalysisId id, const disk::DuplicateProgress &progress) {
+        if (id == duplicate_id_) {
+            constexpr std::array stages{"1/3 크기 모으는 중", "2/3 앞부분 비교", "3/3 전체 비교"};
+            duplicate_stage_->set_text(stages.at(static_cast<std::size_t>(progress.stage)));
+            duplicate_counters_->set_text("파일 " + std::to_string(progress.files) + " · " +
+                                          format_bytes(progress.bytes));
+        }
+    }
+
+    using DuplicateDates = std::map<std::string, std::int64_t>;
+
+    void duplicates_done(disk::AnalysisId id, const core::Result<disk::DuplicateReport> &result) {
+        if (id != duplicate_id_) {
+            return;
+        }
+        duplicate_id_ = 0;
+        if (!result) {
+            show_duplicate_progress(false);
+            duplicate_status_->set_text(display_path(result.error().message));
+            return;
+        }
+        auto report = std::make_shared<const disk::DuplicateReport>(result.value());
+        duplicate_dates_ = Gio::Cancellable::create();
+        run_worker_task(
+            duplicate_dates_,
+            [report](GCancellable *cancel) -> core::Result<DuplicateDates> {
+                DuplicateDates dates;
+                for (const auto &group : report->groups) {
+                    for (const auto &path : group.paths) {
+                        if (g_cancellable_is_cancelled(cancel)) {
+                            return dates;
+                        }
+                        struct stat info {};
+                        if (lstat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+                            dates.emplace(path, info.st_mtim.tv_sec * G_TIME_SPAN_SECOND +
+                                                    info.st_mtim.tv_nsec / 1000);
+                        }
+                    }
+                }
+                return dates;
+            },
+            [this, report](const auto &dates) {
+                duplicate_dates_.reset();
+                show_duplicate_progress(false);
+                fill_duplicates(*report, dates ? dates.value() : DuplicateDates{});
+            });
+    }
+
+    void label_group(const Gtk::TreeModel::Row &row, std::uint64_t size, std::size_t count) {
+        row[columns_.name] = "파일 " + std::to_string(count) + "개 · 각 " + format_bytes(size);
+        row[columns_.allocated] = format_bytes(size * (count - 1));
+    }
+
+    void fill_duplicates(const disk::DuplicateReport &report, const DuplicateDates &dates) {
+        duplicate_has_report_ = true;
+        duplicate_group_count_ = report.group_count;
+        duplicate_wasted_ = report.wasted_bytes;
+        summarize_duplicates();
+        std::vector<std::string> notes;
+        if (report.hardlinks_skipped != 0) {
+            notes.push_back("하드 링크 " + std::to_string(report.hardlinks_skipped) +
+                            "개는 같은 파일이라 뺐습니다");
+        }
+        if (report.changed_during_scan != 0) {
+            notes.push_back("도중에 바뀐 파일 " + std::to_string(report.changed_during_scan) +
+                            "개 뺌");
+        }
+        if (!report.denied.empty()) {
+            notes.push_back("접근 불가 " + std::to_string(report.denied.size()) +
+                            (report.denied_more ? "+" : ""));
+        }
+        if (report.errors != 0) {
+            notes.push_back("기타 오류 " + std::to_string(report.errors));
+        }
+        if (report.group_count > report.groups.size()) {
+            notes.emplace_back("낭비가 큰 1,000묶음만 보입니다");
+        }
+        std::string description;
+        for (const auto &note : notes) {
+            description += (description.empty() ? "" : " · ") + note;
+        }
+        duplicate_notes_->set_text(description);
+        duplicate_notes_->set_visible(!description.empty());
+        for (const auto &group : report.groups) {
+            const auto parent = duplicate_store_->append();
+            label_group(*parent, group.size, group.paths.size());
+            (*parent)[columns_.size] = group.size;
+            for (const auto &path : group.paths) {
+                const auto row = *duplicate_store_->append(parent->children());
+                fill_path(row, path, "text-x-generic-symbolic");
+                row[columns_.location] = Glib::path_get_dirname(row.get_value(columns_.location));
+                const auto date = dates.find(path);
+                row[columns_.date] = date == dates.end() ? "—" : format_time(date->second, false);
+                row[columns_.file] = true;
+            }
+        }
+        duplicate_result_->show();
+        update_duplicate_selection();
+    }
+
+    void summarize_duplicates() {
+        duplicate_status_->set_text("중복 묶음 " + std::to_string(duplicate_group_count_) +
+                                    " · 낭비 " + format_bytes(duplicate_wasted_));
+    }
+
+    void toggle_duplicate(const Gtk::TreeModel::Path &path) {
+        if (path.empty() || duplicate_job_) {
+            return;
+        }
+        const auto iter = duplicate_store_->get_iter(path);
+        if (iter && iter->get_value(columns_.file)) {
+            hide_duplicate_confirmation();
+            (*iter)[columns_.checked] = !iter->get_value(columns_.checked);
+            update_duplicate_selection();
+        }
+    }
+
+    void update_duplicate_selection() {
+        duplicate_selected_.clear();
+        std::uint64_t bytes = 0;
+        bool all_checked = false;
+        for (const auto &group : duplicate_store_->children()) {
+            std::size_t count = 0;
+            for (const auto &file : group.children()) {
+                if (file.get_value(columns_.checked)) {
+                    duplicate_selected_.push_back(file.get_value(columns_.path));
+                    ++count;
+                }
+            }
+            const bool empty_group = count != 0 && count == group.children().size();
+            group[columns_.warning] = empty_group ? "⚠ 하나는 남겨야 합니다" : "";
+            all_checked = all_checked || empty_group;
+            bytes += group.get_value(columns_.size) * count;
+        }
+        duplicate_trash_->set_sensitive(!duplicate_job_ && !all_checked &&
+                                        !duplicate_selected_.empty());
+        duplicate_start_->set_sensitive(!duplicate_job_ && duplicate_id_ == 0 && !duplicate_dates_);
+        duplicate_selection_->set_text(std::to_string(duplicate_selected_.size()) + "개 고름 · " +
+                                       format_bytes(bytes) +
+                                       (all_checked ? " · 묶음마다 하나는 남겨야 합니다" : ""));
+    }
+
+    void confirm_duplicate_trash() {
+        if (!duplicate_trash_->get_sensitive()) {
+            return;
+        }
+        duplicate_question_->set_text(std::to_string(duplicate_selected_.size()) +
+                                      "개를 휴지통으로 옮깁니다. 휴지통에서 되살릴 수 있습니다");
+        duplicate_confirm_->show();
+        duplicate_confirm_->set_reveal_child(true);
+        duplicate_cancel_->grab_focus();
+    }
+
+    void hide_duplicate_confirmation() {
+        duplicate_confirm_->set_reveal_child(false);
+        duplicate_confirm_->hide();
+    }
+
+    void trash_duplicates() {
+        if (!duplicate_confirm_->get_reveal_child() || !duplicate_trash_->get_sensitive()) {
+            return;
+        }
+        hide_duplicate_confirmation();
+        const auto result = trash_(duplicate_selected_);
+        if (result) {
+            duplicate_job_ = result;
+            update_duplicate_selection();
+        }
+        duplicate_tree_->grab_focus();
+    }
+
     bool link_tooltip(int x, int y, bool keyboard, const Glib::RefPtr<Gtk::Tooltip> &tip) {
         Gtk::TreeModel::iterator iter;
         if (!links_->get_tooltip_context_iter(x, y, keyboard, iter)) {
@@ -1000,11 +1662,21 @@ class DiskView::Impl : public sigc::trackable {
         } else {
             spinner_->stop();
         }
-        state_->set_visible_child(name);
+        analysis_page_ = name;
+        update_analysis_page();
+    }
+
+    void update_analysis_page() {
+        const bool duplicates = showing_duplicates();
+        if (duplicates) {
+            details_button_->set_active(false);
+        }
+        report_header_->set_visible(!duplicates);
+        state_->set_visible_child(duplicates ? "report" : analysis_page_);
     }
 
     void rerun_if_started() {
-        if (report_ || id_ != 0 || state_->get_visible_child_name() == "cancelled") {
+        if (report_ || id_ != 0 || Glib::ustring(analysis_page_) == "cancelled") {
             start();
         }
     }
@@ -1211,8 +1883,46 @@ class DiskView::Impl : public sigc::trackable {
     }
 
     disk::Analyzer &analyzer_;
+    disk::DuplicateFinder &duplicates_;
     sigc::slot<void> close_;
     sigc::slot<void(const std::string &, bool)> open_item_;
+    sigc::slot<void(const std::string &)> open_partition_;
+    sigc::slot<std::optional<job::JobId>(const std::vector<std::string> &)> trash_;
+    Gtk::Box *report_header_ = nullptr;
+    const char *analysis_page_ = "idle";
+    disk::AnalysisId duplicate_id_ = 0;
+    std::optional<job::JobId> duplicate_job_;
+    Glib::RefPtr<Gio::Cancellable> duplicate_dates_;
+    Glib::RefPtr<Gtk::TreeStore> duplicate_store_;
+    Gtk::Entry *duplicate_minimum_ = nullptr;
+    Gtk::ComboBoxText *duplicate_unit_ = nullptr;
+    Gtk::Button *duplicate_start_ = nullptr;
+    Gtk::Button *duplicate_trash_ = nullptr;
+    Gtk::Button *duplicate_cancel_ = nullptr;
+    Gtk::Box *duplicate_progress_ = nullptr;
+    Gtk::Box *duplicate_result_ = nullptr;
+    Gtk::Spinner *duplicate_spinner_ = nullptr;
+    Gtk::Label *duplicate_stage_ = nullptr;
+    Gtk::Label *duplicate_counters_ = nullptr;
+    Gtk::Label *duplicate_status_ = nullptr;
+    Gtk::Label *duplicate_notes_ = nullptr;
+    Gtk::Label *duplicate_selection_ = nullptr;
+    Gtk::Label *duplicate_question_ = nullptr;
+    Gtk::TreeView *duplicate_tree_ = nullptr;
+    Gtk::Revealer *duplicate_confirm_ = nullptr;
+    bool duplicate_has_report_ = false;
+    std::uint64_t duplicate_group_count_ = 0;
+    std::uint64_t duplicate_wasted_ = 0;
+    std::vector<std::string> duplicate_selected_;
+    Gtk::ToggleButton *partition_toggle_ = nullptr;
+    Gtk::CheckButton *virtual_partitions_ = nullptr;
+    Gtk::Revealer *partitions_ = nullptr;
+    Gtk::Label *partition_status_ = nullptr;
+    Gtk::ListBox *partition_list_ = nullptr;
+    std::array<Glib::RefPtr<Gtk::SizeGroup>, 6> partition_columns_;
+    std::vector<std::string> partition_paths_;
+    Glib::RefPtr<Gio::Cancellable> partition_cancel_;
+    Glib::RefPtr<Gio::Cancellable> usage_cancel_;
     std::string root_;
     disk::AnalysisId id_ = 0;
     std::optional<disk::Report> report_;
@@ -1257,15 +1967,22 @@ class DiskView::Impl : public sigc::trackable {
     Glib::RefPtr<Gio::Cancellable> tooltip_cancel_;
 };
 
-DiskView::DiskView(disk::Analyzer &analyzer, const sigc::slot<void> &close,
-                   const sigc::slot<void(const std::string &, bool)> &open_item)
+DiskView::DiskView(
+    disk::Analyzer &analyzer, disk::DuplicateFinder &duplicates, const sigc::slot<void> &close,
+    const sigc::slot<void(const std::string &, bool)> &open_item,
+    const sigc::slot<void(const std::string &)> &open_partition,
+    const sigc::slot<std::optional<job::JobId>(const std::vector<std::string> &)> &trash)
     : Gtk::Box(Gtk::ORIENTATION_VERTICAL),
-      impl_(std::make_unique<Impl>(*this, analyzer, close, open_item)) {}
+      impl_(std::make_unique<Impl>(*this, analyzer, duplicates, close, open_item, open_partition,
+                                   trash)) {}
 
 DiskView::~DiskView() = default;
 
 void DiskView::open(const std::string &path) { impl_->open(path); }
 void DiskView::close() { impl_->close(); }
 bool DiskView::handle_key(GdkEventKey *event) { return impl_->handle_key(event); }
+bool DiskView::finish_trash(job::JobId id, const std::vector<job::ItemResult> &results) {
+    return impl_->finish_trash(id, results);
+}
 
 } // namespace filescope::ui

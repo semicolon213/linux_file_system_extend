@@ -14,8 +14,10 @@
 #include "ui/change_panel.hpp"
 #include "ui/disk_view.hpp"
 #include "ui/git_view.hpp"
+#include "ui/organize_dialog.hpp"
 #include "ui/preview.hpp"
 #include "ui/tray.hpp"
+#include "ui/worker_task.hpp"
 
 #include <algorithm>
 #include <array>
@@ -823,7 +825,11 @@ class MainWindow::Impl : public sigc::trackable {
         queue_.shutdown();
         searcher_.reset();
         disk_view_->close();
+        if (disk_free_cancel_) {
+            disk_free_cancel_->cancel();
+        }
         disk_analyzer_.reset();
+        duplicate_finder_.reset();
         index_.reset();
         panel_->shutdown();
         if (history_) {
@@ -915,7 +921,10 @@ class MainWindow::Impl : public sigc::trackable {
         toast_action_ = Gtk::make_managed<Gtk::Button>("폴더 열기");
         toast_action_->set_no_show_all(true);
         toast_action_->signal_clicked().connect([this] {
-            if (!toast_folder_.empty()) {
+            if (toast_trash_) {
+                open_trash();
+                toast_->set_reveal_child(false);
+            } else if (!toast_folder_.empty()) {
                 navigate(toast_folder_, true);
                 toast_->set_reveal_child(false);
             }
@@ -1064,6 +1073,7 @@ class MainWindow::Impl : public sigc::trackable {
         auto *main_menu = Gtk::make_managed<Gtk::Menu>();
         add_class(*main_menu, "fs-file-menu");
         append_menu_action(*main_menu, "디스크 사용량", sigc::mem_fun(*this, &Impl::open_disk));
+        append_menu_action(*main_menu, "정리 규칙 실행…", sigc::mem_fun(*this, &Impl::organize));
         main_menu->show_all();
         main_menu_button->set_popup(*main_menu);
         header_->pack_end(*main_menu_button);
@@ -1439,8 +1449,10 @@ class MainWindow::Impl : public sigc::trackable {
         build_results();
         build_trash();
         disk_view_ = Gtk::make_managed<DiskView>(
-            *disk_analyzer_, [this] { leave_results(true); },
-            sigc::mem_fun(*this, &Impl::open_disk_item));
+            *disk_analyzer_, *duplicate_finder_, [this] { leave_results(true); },
+            sigc::mem_fun(*this, &Impl::open_disk_item),
+            [this](const std::string &path) { navigate(path, true, true); },
+            sigc::mem_fun(*this, &Impl::trash_paths));
         center_->add(*disk_view_, "disk");
         center_->property_visible_child_name().signal_changed().connect([this] {
             if (center_->get_visible_child_name() != "folders") {
@@ -2335,6 +2347,44 @@ class MainWindow::Impl : public sigc::trackable {
         navigate(select ? Glib::path_get_dirname(path) : path, true);
         if (select && path != "/") {
             tab->pending_selection = path;
+        }
+    }
+
+    void organize() {
+        const auto *tab = current_tab();
+        if (!tab || tab->pending_history || shutdown_) {
+            return;
+        }
+        auto request = preview_organize(window_, tab->history.current());
+        if (!request || shutdown_) {
+            return;
+        }
+        // Register each destination's jobs before a later destination can fail submission.
+        std::map<std::string, automation::Plan> destinations;
+        for (const auto &path : request->plan.create_dirs) {
+            destinations[path].create_dirs.push_back(path);
+        }
+        for (auto &move : request->plan.moves) {
+            destinations[move.target_dir].moves.push_back(std::move(move));
+        }
+        std::optional<core::Error> error;
+        bool submitted = false;
+        for (const auto &[path, plan] : destinations) {
+            const auto jobs = automation::apply(queue_, plan, request->policy);
+            if (!jobs) {
+                error = jobs.error();
+                continue;
+            }
+            for (const auto id : jobs.value()) {
+                handle_job_submit(id, "정리 규칙으로 이동");
+                submitted = true;
+            }
+        }
+        if (error) {
+            show_band("⚠ 일부 정리 규칙을 실행할 수 없습니다 · " + display_path(error->message),
+                      false);
+        } else if (!submitted) {
+            show_band("⚠ 옮길 수 있는 파일이 없습니다", false);
         }
     }
 
@@ -3996,6 +4046,7 @@ class MainWindow::Impl : public sigc::trackable {
         tab.blank_editors = append_editors(blank);
         append_create_actions(blank);
         tab.blank_paste = &append_menu_action(blank, "붙여넣기", paste, "<Control>v");
+        append_menu_action(blank, "정리 규칙 실행…", sigc::mem_fun(*this, &Impl::organize));
         tab.watch_action = &append_menu_action(blank, "이 폴더 감시 시작",
                                                sigc::mem_fun(*this, &Impl::toggle_folder_watch));
         tab.blank_checkpoint_action =
@@ -4059,8 +4110,10 @@ class MainWindow::Impl : public sigc::trackable {
         }
     }
 
-    void navigate(const std::string &path, bool push) {
-        leave_results();
+    void navigate(const std::string &path, bool push, bool keep_disk = false) {
+        if (!keep_disk) {
+            leave_results();
+        }
         search_->set_text("");
         close_address();
         Tab *tab = current_tab();
@@ -4179,7 +4232,8 @@ class MainWindow::Impl : public sigc::trackable {
             }
             return;
         }
-        if (tab->pending_history) {
+        const bool navigated = tab->pending_history.has_value();
+        if (navigated) {
             tab->history = std::move(*tab->pending_history);
             tab->pending_history.reset();
         }
@@ -4271,6 +4325,9 @@ class MainWindow::Impl : public sigc::trackable {
             focus_change(*tab, *change);
         }
         if (current_tab() == tab) {
+            if (navigated && center_->get_visible_child_name() == "disk") {
+                disk_view_->open(tab->history.current());
+            }
             if (!background) {
                 update_navigation(*tab);
                 update_watch_band();
@@ -4320,9 +4377,18 @@ class MainWindow::Impl : public sigc::trackable {
         if (current_tab() == &tab) {
             git_->enter(tab.history.current());
             set_session_folder(tab.history.current());
-            const auto usage = disk::usage(tab.history.current());
-            disk_free_->set_label("디스크 사용 가능 " +
-                                  (usage.ok() ? format_bytes(usage.value().available_bytes) : "—"));
+            if (disk_free_cancel_) {
+                disk_free_cancel_->cancel();
+            }
+            disk_free_cancel_ = Gio::Cancellable::create();
+            run_worker_task(
+                disk_free_cancel_,
+                [path = tab.history.current()](GCancellable *) { return disk::usage(path); },
+                [this](const auto &usage) {
+                    disk_free_->set_label(
+                        "디스크 사용 가능 " +
+                        (usage ? format_bytes(usage.value().available_bytes) : "—"));
+                });
         }
         back_->set_sensitive(tab.history.can_back());
         forward_->set_sensitive(tab.history.can_forward());
@@ -4340,7 +4406,7 @@ class MainWindow::Impl : public sigc::trackable {
                 crumbs[index] == "/" ? "/" : display_path(basename(crumbs[index])));
             button->set_relief(Gtk::RELIEF_NONE);
             button->signal_clicked().connect(
-                sigc::bind(sigc::mem_fun(*this, &Impl::navigate), crumbs[index], true));
+                sigc::bind(sigc::mem_fun(*this, &Impl::navigate), crumbs[index], true, false));
             breadcrumb_->pack_start(*button, false, false);
         }
         auto *address_button = Gtk::make_managed<Gtk::Button>("✎");
@@ -4947,14 +5013,19 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         if (!permanent) {
-            const auto result = fs::trash_many(queue_, paths);
-            if (result.ok()) {
-                trash_jobs_.insert(result.value());
-            }
-            handle_job_submit(result, "휴지통으로 이동", true);
+            static_cast<void>(trash_paths(paths));
             return;
         }
         confirm_permanent_delete(paths);
+    }
+
+    std::optional<job::JobId> trash_paths(const std::vector<std::string> &paths) {
+        auto result = fs::trash_many(queue_, paths);
+        if (result) {
+            trash_jobs_.insert(result.value());
+        }
+        handle_job_submit(result, "휴지통으로 이동", true);
+        return result ? std::make_optional(result.value()) : std::nullopt;
     }
 
     bool confirm_permanent_delete(const std::vector<std::string> &paths) {
@@ -5226,6 +5297,7 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         const auto results = queue_.results(id);
+        const bool duplicate_trash = disk_view_->finish_trash(id, results);
         const bool trash_job = trash_jobs_.erase(id) != 0U;
         const auto restored = trash_restore_jobs_.extract(id);
         if (trash_job) {
@@ -5261,7 +5333,20 @@ class MainWindow::Impl : public sigc::trackable {
                 toast_folder_ = folder;
                 toast_action_->show();
             } else {
-                show_toast("파일 작업을 완료했습니다");
+                if (!duplicate_trash) {
+                    show_toast("파일 작업을 완료했습니다");
+                }
+            }
+        }
+        if (duplicate_trash) {
+            const auto moved = std::count_if(results.begin(), results.end(), [](const auto &item) {
+                return !item.error && !item.skipped;
+            });
+            if (moved > 0) {
+                show_toast(std::to_string(moved) + "개를 휴지통으로 옮겼습니다");
+                toast_trash_ = true;
+                toast_action_->set_label("휴지통 열기");
+                toast_action_->show();
             }
         }
         queue_.forget(id);
@@ -5278,6 +5363,8 @@ class MainWindow::Impl : public sigc::trackable {
     void show_toast(const std::string &message) {
         toast_label_->set_text(message);
         toast_folder_.clear();
+        toast_trash_ = false;
+        toast_action_->set_label("폴더 열기");
         toast_action_->hide();
         toast_->set_reveal_child(true);
         toast_timer_.disconnect();
@@ -6244,7 +6331,10 @@ class MainWindow::Impl : public sigc::trackable {
     CandleChart *chart_ = nullptr;
     Gtk::Label *status_ = nullptr;
     Gtk::Button *disk_free_ = nullptr;
+    Glib::RefPtr<Gio::Cancellable> disk_free_cancel_;
     std::unique_ptr<disk::Analyzer> disk_analyzer_ = std::make_unique<disk::Analyzer>();
+    std::unique_ptr<disk::DuplicateFinder> duplicate_finder_ =
+        std::make_unique<disk::DuplicateFinder>();
     DiskView *disk_view_ = nullptr;
     Gtk::Revealer *overflow_ = nullptr;
     Gtk::Label *overflow_label_ = nullptr;
@@ -6252,6 +6342,7 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::Label *toast_label_ = nullptr;
     Gtk::Button *toast_action_ = nullptr;
     std::string toast_folder_;
+    bool toast_trash_ = false;
     Gtk::Box *job_box_ = nullptr;
     Gtk::Label *job_label_ = nullptr;
     Gtk::ProgressBar *job_progress_ = nullptr;
