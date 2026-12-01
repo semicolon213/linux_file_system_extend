@@ -66,12 +66,13 @@ def exercise(app, folder):
 def close_during_restore(app, folder, paths):
     snapshots = create_snapshot(app, folder, "종료 점검")
     for path in paths:
-        path.unlink()
+        path.write_text("changed")
     entry = find(snapshots, "종료 점검")
     assert entry.get_component_iface().grab_focus()
     key("Return")
     label(app, f"되돌릴 파일 {len(paths)}")
     click(find(app, "복원…"))
+    wait("confirmation is open", lambda: focused(find(app, "돌아가기")))
     click(find(app, "되돌리기"))
     label(app, "되돌리는 중…")
     close(app)
@@ -86,9 +87,9 @@ if __name__ == "__main__":
     run(binary, lambda app: exercise(app, folder))
     bulk = folder.with_name("bulk")
     bulk.mkdir()
-    paths = [bulk / f"restore-{i:04}.txt" for i in range(900)]
+    paths = [bulk / f"restore-{i:04}.txt" for i in range(2250)]
     for path in paths:
         path.write_text("saved")
     run(binary, lambda app: close_during_restore(app, bulk, paths))
-    assert all(path.read_text() == "saved" for path in paths if path.exists())
+    assert all(path.read_text() in ("saved", "changed") for path in paths)
     print("PASS R4 snapshot creation, preview, confirmed restore, trash, deletion and restore shutdown")

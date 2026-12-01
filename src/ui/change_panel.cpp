@@ -2201,6 +2201,7 @@ class ChangePanel::Impl : public sigc::trackable {
         const bool current = snapshot_work_ && target_.path == *snapshot_work_ && !trash_mode_ &&
                              history_page_ == HistoryPage::SNAPSHOTS;
         snapshot_work_.reset();
+        snapshot_restoring_ = false;
         if (!current && checkpoint_create_ && history_page_ == HistoryPage::SNAPSHOTS) {
             checkpoint_create_->set_sensitive(true);
         }
@@ -2231,7 +2232,8 @@ class ChangePanel::Impl : public sigc::trackable {
             auto *row = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
             auto *spinner = Gtk::make_managed<Gtk::Spinner>();
             row->pack_start(*spinner, false, false);
-            append_label(*row, snapshot_ ? "되돌리는 중…" : "스냅샷 만드는 중…", "fs-data");
+            append_label(*row, snapshot_restoring_ ? "되돌리는 중…" : "스냅샷 만드는 중…",
+                         "fs-data");
             body_->pack_start(*row, false, false);
             row->show_all();
             spinner->start();
@@ -2453,6 +2455,7 @@ class ChangePanel::Impl : public sigc::trackable {
         confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
         confirmation_->get_style_context()->add_class("fs-change-confirm");
         body_->pack_start(*confirmation_, false, false);
+        body_->reorder_child(*confirmation_, 0);
         append_label(
             *confirmation_,
             std::to_string(files) +
@@ -2467,6 +2470,7 @@ class ChangePanel::Impl : public sigc::trackable {
         auto &back = append_button(*buttons, "돌아가기", [this] { cancel_confirmation(); });
         auto &restore = append_button(*buttons, "되돌리기", [this] {
             snapshot_work_ = target_.path;
+            snapshot_restoring_ = true;
             snapshot_failures_.reset();
             const auto id = snapshot_->id;
             const bool extra = snapshot_trash_extra_;
@@ -2784,6 +2788,7 @@ class ChangePanel::Impl : public sigc::trackable {
     std::optional<std::string> snapshot_work_;
     std::optional<his::DirRestoreResult> snapshot_failures_;
     bool snapshot_trash_extra_ = false;
+    bool snapshot_restoring_ = false;
     bool enabled_ = true;
     bool comparing_ = false;
     bool pending_write_ = false;
