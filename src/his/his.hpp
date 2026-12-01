@@ -97,6 +97,47 @@ struct Limits {
     std::uint64_t max_event_rows = 200000;
     std::uint32_t event_retention_days = 30;
     std::uint32_t max_pending_events = 50000;
+    std::uint32_t snapshot_max_files = 20000;
+    std::uint64_t snapshot_max_bytes = 256u * 1024u * 1024u;
+    std::uint32_t snapshots_per_root = 20;
+};
+
+using DirSnapshotId = std::int64_t;
+
+struct DirSnapshot {
+    DirSnapshotId id = 0;
+    std::string root;
+    std::string label;
+    std::int64_t created_at_us = 0;
+    std::uint32_t files = 0;
+    std::uint32_t dirs = 0;
+    std::uint32_t not_stored = 0;
+    std::uint64_t total_bytes = 0;
+};
+
+enum class DirRestoreAction { RESTORE, CREATE_DIR, TRASH_EXTRA, UNRESTORABLE };
+
+struct DirRestoreItem {
+    std::string path;
+    DirRestoreAction action = DirRestoreAction::RESTORE;
+    core::FileType type = core::FileType::REGULAR;
+    std::uint64_t size = 0;
+    std::string reason;
+};
+
+struct DirRestorePlan {
+    DirSnapshotId snapshot = 0;
+    std::vector<DirRestoreItem> items;
+    std::uint32_t unchanged = 0;
+    bool truncated = false;
+    std::uint32_t restore_count = 0, create_dir_count = 0, trash_count = 0, unrestorable_count = 0;
+};
+
+struct DirRestoreResult {
+    std::uint32_t restored = 0, created_dirs = 0, trashed = 0;
+    std::vector<std::pair<std::string, core::Error>> failed;
+    bool failed_more = false;
+    bool interrupted = false;
 };
 
 struct Options {
@@ -114,6 +155,10 @@ using TimelineSlot = sigc::slot<void(core::Result<Timeline>)>;
 using CheckpointSlot = sigc::slot<void(core::Result<Checkpoint>)>;
 using CheckpointListSlot = sigc::slot<void(core::Result<std::vector<Checkpoint>>)>;
 using DoneSlot = sigc::slot<void(core::Result<void>)>;
+using DirSnapshotSlot = sigc::slot<void(core::Result<DirSnapshot>)>;
+using DirSnapshotListSlot = sigc::slot<void(core::Result<std::vector<DirSnapshot>>)>;
+using DirRestorePlanSlot = sigc::slot<void(core::Result<DirRestorePlan>)>;
+using DirRestoreSlot = sigc::slot<void(core::Result<DirRestoreResult>)>;
 
 class History {
     class Impl;
@@ -142,6 +187,13 @@ class History {
     void delete_checkpoint_async(CheckpointId id, DoneSlot done);
     void restore_to_async(VersionId id, const std::string &target, fs::Confirmation confirmation,
                           RestoreSlot done);
+    void create_dir_snapshot_async(const std::string &root, const Glib::ustring &label,
+                                   DirSnapshotSlot done);
+    void list_dir_snapshots_async(const std::string &root, DirSnapshotListSlot done);
+    void delete_dir_snapshot_async(DirSnapshotId id, DoneSlot done);
+    void plan_dir_restore_async(DirSnapshotId id, bool trash_extra, DirRestorePlanSlot done);
+    void restore_dir_async(DirSnapshotId id, bool trash_extra, fs::Confirmation confirmation,
+                           DirRestoreSlot done);
 
     sigc::signal<void(const Version &)> &signal_version_added();
     sigc::signal<void(State, const std::optional<core::Error> &)> &signal_state();

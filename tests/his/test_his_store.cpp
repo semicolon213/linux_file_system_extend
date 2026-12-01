@@ -115,9 +115,10 @@ void test_open_migration_permissions() {
     for (const auto *suffix : {"", "-wal", "-shm"}) {
         g_assert_cmpuint(permissions(fixture.database + suffix), ==, 0600);
     }
-    const Rows version{{"2"}};
+    const Rows version{{"3"}};
     const Rows required{
-        {"blobs"},        {"checkpoints"}, {"checkpoints_root"}, {"events"},   {"events_path"},
+        {"blobs"},        {"checkpoints"}, {"checkpoints_root"}, {"dir_snapshot_entries"},
+        {"dir_snapshot_entries_blob"}, {"dir_snapshots"}, {"dir_snapshots_root"}, {"events"},   {"events_path"},
         {"events_time"},  {"files"},       {"files_deleted"},    {"gaps"},     {"renames"},
         {"renames_from"}, {"renames_to"},  {"sessions"},         {"versions"}, {"versions_age"},
         {"versions_path"}};
@@ -135,12 +136,12 @@ void test_existing_v0_and_newer() {
     const Rows zero{{"0"}};
     g_assert_true(fixture.sql("PRAGMA user_version") == zero);
     fixture.open();
-    const Rows two{{"2"}};
-    g_assert_true(fixture.sql("PRAGMA user_version") == two);
+    const Rows three{{"3"}};
+    g_assert_true(fixture.sql("PRAGMA user_version") == three);
     g_assert_cmpuint(permissions(fixture.data), ==, 0700);
     fixture.history.reset();
 
-    g_assert_true(fixture.sql("PRAGMA user_version=3").empty());
+    g_assert_true(fixture.sql("PRAGMA user_version=4").empty());
     const auto before = read_file(fixture.database);
     const auto result = his::History::open({fixture.data, {}});
     g_assert_false(result.ok());
@@ -148,8 +149,7 @@ void test_existing_v0_and_newer() {
     g_assert_true(before == read_file(fixture.database));
 }
 
-void test_v1_migration_rollback() {
-    Fixture fixture;
+void create_v1_fixture(const Fixture &fixture) {
     const std::string hash(64, '0');
     disk::create_directories(fixture.data + "/blobs/00");
     write_file(fixture.data + "/blobs/00/" + hash, "x");
@@ -195,6 +195,11 @@ void test_v1_migration_rollback() {
           (4,1,4,18,8,CAST('/watch/b' AS BLOB),CAST('/watch/.ssh/a' AS BLOB),0,0,1,0,NULL),
           (5,1,5,19,8,CAST('/watch/c' AS BLOB),NULL,0,0,1,0,NULL);
     )sql");
+}
+
+void test_v1_migration_rollback() {
+    Fixture fixture;
+    create_v1_fixture(fixture);
     const auto versions = fixture.sql("SELECT * FROM versions");
     const auto blobs = fixture.sql("SELECT * FROM blobs");
     const auto child = fork();
@@ -212,13 +217,62 @@ void test_v1_migration_rollback() {
     g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"1"}});
     g_assert_true(fixture.sql("SELECT name FROM sqlite_master WHERE name='renames'").empty());
     fixture.open();
-    g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"2"}});
+    g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"3"}});
     const Rows renames{{"15", "/watch/a", "/watch/b", "0"}, {"16", "/watch/d", "/other/d", "1"}};
     g_assert_true(fixture.sql("SELECT at_us,from_path,to_path,is_dir FROM renames ORDER BY id") ==
                   renames);
     g_assert_true(fixture.sql("SELECT moved_to FROM files") == Rows{{std::nullopt}});
     g_assert_true(fixture.sql("SELECT * FROM versions") == versions);
     g_assert_true(fixture.sql("SELECT * FROM blobs") == blobs);
+    g_assert_true(fixture.sql("PRAGMA integrity_check") == Rows{{"ok"}});
+}
+
+void test_v2_migration_rollback() {
+    Fixture fixture;
+    create_v1_fixture(fixture);
+    fixture.sql(R"sql(
+        CREATE TABLE renames(
+          id INTEGER PRIMARY KEY, at_us INTEGER NOT NULL, from_path BLOB NOT NULL,
+          to_path BLOB NOT NULL, is_dir INTEGER NOT NULL
+        );
+        CREATE INDEX renames_to ON renames(to_path,at_us);
+        CREATE INDEX renames_from ON renames(from_path,at_us);
+        ALTER TABLE files ADD COLUMN moved_to BLOB;
+        CREATE TABLE checkpoints(
+          id INTEGER PRIMARY KEY, created_at_us INTEGER NOT NULL, root BLOB NOT NULL,
+          label BLOB NOT NULL
+        );
+        CREATE INDEX checkpoints_root ON checkpoints(root,created_at_us);
+        INSERT INTO renames VALUES(1,15,x'2f77617463682f61',x'2f77617463682f62',0);
+        INSERT INTO checkpoints VALUES(1,11,x'2f7761746368',x'6265666f7265');
+        PRAGMA user_version=2;
+    )sql");
+    const auto versions = fixture.sql("SELECT * FROM versions");
+    const auto renames = fixture.sql("SELECT * FROM renames");
+    const auto checkpoints = fixture.sql("SELECT * FROM checkpoints");
+    const auto blobs = fixture.sql("SELECT * FROM blobs");
+    const auto child = fork();
+    g_assert_cmpint(child, >=, 0);
+    if (child == 0) {
+        using his::testing::FaultPoint;
+        static_cast<void>(his::testing::open_with_fault({fixture.data, {}},
+                                                        FaultPoint::AFTER_SNAPSHOT_MIGRATION));
+        _exit(1);
+    }
+    int status = 0;
+    g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+    g_assert_true(WIFEXITED(status));
+    g_assert_cmpint(WEXITSTATUS(status), ==, 77);
+    g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"2"}});
+    g_assert_true(fixture.sql("SELECT name FROM sqlite_master WHERE name LIKE 'dir_snapshot%'").empty());
+    fixture.open();
+    g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"3"}});
+    g_assert_true(fixture.sql("SELECT * FROM versions") == versions);
+    g_assert_true(fixture.sql("SELECT * FROM renames") == renames);
+    g_assert_true(fixture.sql("SELECT * FROM checkpoints") == checkpoints);
+    g_assert_true(fixture.sql("SELECT * FROM blobs") == blobs);
+    g_assert_true(fixture.sql("SELECT * FROM dir_snapshots").empty());
+    g_assert_true(fixture.sql("SELECT * FROM dir_snapshot_entries").empty());
     g_assert_true(fixture.sql("PRAGMA integrity_check") == Rows{{"ok"}});
 }
 
@@ -786,6 +840,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/his/open/schema-and-modes", test_open_migration_permissions);
     g_test_add_func("/his/open/v0-and-newer", test_existing_v0_and_newer);
     g_test_add_func("/his/open/v1-migration-rollback", test_v1_migration_rollback);
+    g_test_add_func("/his/open/v2-migration-rollback", test_v2_migration_rollback);
     g_test_add_func("/his/open/corrupt-reset", test_corrupt_reset);
     g_test_add_func("/his/events/fields-reopen-retention", test_events_and_retention);
     g_test_add_func("/his/capture/dedup-and-content", test_capture_and_content);

@@ -355,7 +355,7 @@ void test_crash_recovery() {
         auto history = open_history(data);
         flush(*history);
         assert_invariants(data);
-        g_assert_true(sql(data, "PRAGMA user_version") == Rows{{"2"}});
+        g_assert_true(sql(data, "PRAGMA user_version") == Rows{{"3"}});
         g_assert_true(sql(data, "SELECT count(*) FROM renames") ==
                       sql(data, "SELECT count(*) FROM events WHERE kind IN (7,8)"));
         const auto recovered =
