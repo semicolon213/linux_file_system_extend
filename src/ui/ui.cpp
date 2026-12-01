@@ -16,6 +16,7 @@
 #include "ui/git_view.hpp"
 #include "ui/organize_dialog.hpp"
 #include "ui/preview.hpp"
+#include "ui/terminal_panel.hpp"
 #include "ui/tray.hpp"
 #include "ui/worker_task.hpp"
 
@@ -180,6 +181,14 @@ entry.fs-invalid, .fs-search-conditions entry.fs-invalid { border-color: @fs_ink
 .fs-skeleton.animated { animation: fs-loading 1.4s infinite; }
 .fs-bottom { background: @fs_bg_2; border-top: 1px solid @fs_line; }
 .fs-bottom-toolbar { min-height: 38px; border-bottom: 1px solid @fs_line; }
+.fs-terminal-tabs button.fs-terminal-tab { min-height: 28px; padding: 0; }
+.fs-terminal-tab:checked { color: @fs_ink; box-shadow: inset 0 -2px @fs_sel; }
+.fs-terminal-tab label, .fs-terminal-path { font-family: "Ubuntu Mono", "Noto Sans Mono", monospace; font-size: 12px; }
+.fs-terminal-path { color: @fs_dim; }
+.fs-terminal-panel checkbutton { font-size: 12px; }
+button.fs-terminal-compact { min-width: 22px; min-height: 22px; padding: 0; }
+button.fs-terminal-close { min-width: 16px; min-height: 16px; padding: 0; }
+.fs-terminal-status { background: @fs_raise; color: @fs_ink_2; }
 .fs-chip { min-height: 24px; border-radius: 12px; color: @fs_dim; padding: 0 9px; }
 .fs-chip:checked { color: @fs_ink; border-color: @fs_ink_2; }
 .fs-session { min-width: 260px; border-left: 1px solid @fs_line; padding: 12px 16px; }
@@ -729,6 +738,9 @@ class MainWindow::Impl : public sigc::trackable {
         Gtk::MenuItem *checkpoint_action = nullptr;
         Gtk::MenuItem *snapshot_action = nullptr;
         Gtk::MenuItem *blank_checkpoint_action = nullptr;
+#if FILESCOPE_HAVE_VTE
+        Gtk::MenuItem *terminal_action = nullptr;
+#endif
         Gtk::MenuItem *git_log_action = nullptr;
         Gtk::Menu *row_editors = nullptr;
         Gtk::Menu *blank_editors = nullptr;
@@ -800,6 +812,9 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         shutdown_ = true;
+#if FILESCOPE_HAVE_VTE
+        terminal_->shutdown();
+#endif
         close_quick_look(false);
         root_->set_sensitive(false);
         tick_timer_.disconnect();
@@ -3577,6 +3592,30 @@ class MainWindow::Impl : public sigc::trackable {
         chart_page->pack_start(*chart_, true, true);
         bottom_stack_->add(*chart_page, "chart", "변경량 · 1분봉");
         git_->build_log(*bottom_stack_, *bottom_switcher_);
+#if FILESCOPE_HAVE_VTE
+        terminal_ = Gtk::make_managed<TerminalPanel>(
+            [this](const std::string &path) { navigate(path, true); },
+            [this](const std::string &message) { show_toast(message); },
+            [this] {
+                leave_results();
+                if (auto *tab = current_tab()) {
+                    if (tab->state->get_visible_child_name() == "empty") {
+                        tab->empty_area->grab_focus();
+                    } else {
+                        tab->tree->grab_focus();
+                    }
+                }
+            });
+        bottom_stack_->add(*terminal_, "terminal", "터미널");
+        bottom_stack_->property_visible_child_name().signal_changed().connect([this] {
+            if (!shutdown_ && bottom_stack_->get_visible_child_name() == "terminal") {
+                if (terminal_->empty()) {
+                    terminal_->open(terminal_folder());
+                }
+                terminal_->focus_terminal();
+            }
+        });
+#endif
         const char *preview = g_getenv("FILESCOPE_UI_PREVIEW");
         if (preview != nullptr && std::string(preview) == "chart") {
             window_.signal_map().connect([this] { bottom_stack_->set_visible_child("chart"); });
@@ -3775,6 +3814,9 @@ class MainWindow::Impl : public sigc::trackable {
         empty->pack_start(*empty_actions, false, false);
         tab->empty_area = Gtk::make_managed<Gtk::EventBox>();
         tab->empty_area->set_visible_window(false);
+#if FILESCOPE_HAVE_VTE
+        tab->empty_area->set_can_focus(true);
+#endif
         tab->empty_area->add(*empty);
         tab->state->add(*tab->empty_area, "empty");
         build_file_menu(*tab);
@@ -3965,6 +4007,21 @@ class MainWindow::Impl : public sigc::trackable {
         panel_->create_snapshot(folder);
     }
 
+#if FILESCOPE_HAVE_VTE
+    std::string terminal_folder() {
+        const auto *tab = current_tab();
+        return tab ? tab->history.current() : nav::home();
+    }
+
+    void open_terminal(const std::string &path) {
+        if (terminal_->open(path)) {
+            bottom_->show();
+            bottom_stack_->set_visible_child(*terminal_);
+            terminal_->focus_terminal();
+        }
+    }
+#endif
+
     void popup_file_menu(Tab &tab, bool on_row, const GdkEvent *event = nullptr) {
         tab.row_paste->set_sensitive(!clipboard_.empty());
         tab.blank_paste->set_sensitive(!clipboard_.empty());
@@ -3974,6 +4031,9 @@ class MainWindow::Impl : public sigc::trackable {
                                         : "이 폴더 감시 시작");
         auto &menu = on_row ? *tab.menu : *tab.blank_menu;
         const auto folder = selected_folder(tab);
+#if FILESCOPE_HAVE_VTE
+        tab.terminal_action->set_visible(folder.has_value());
+#endif
         tab.checkpoint_action->set_visible(folder.has_value());
         tab.snapshot_action->set_visible(folder.has_value());
         tab.snapshot_action->set_sensitive(history_ && history_->state() != his::State::DISABLED);
@@ -4019,6 +4079,13 @@ class MainWindow::Impl : public sigc::trackable {
             }
         });
         tab.row_editors = append_editors(menu);
+#if FILESCOPE_HAVE_VTE
+        tab.terminal_action = &append_menu_action(menu, "이 폴더에서 터미널 열기", [this, &tab] {
+            if (const auto folder = selected_folder(tab)) {
+                open_terminal(*folder);
+            }
+        });
+#endif
         tab.git_log_action = &append_menu_action(menu, "Git 로그", [this] {
             const auto paths = selected_paths();
             if (paths.size() == 1) {
@@ -4054,6 +4121,10 @@ class MainWindow::Impl : public sigc::trackable {
         append_create_actions(blank);
         tab.blank_paste = &append_menu_action(blank, "붙여넣기", paste, "<Control>v");
         append_menu_action(blank, "정리 규칙 실행…", sigc::mem_fun(*this, &Impl::organize));
+#if FILESCOPE_HAVE_VTE
+        append_menu_action(blank, "이 폴더에서 터미널 열기",
+                           [this, &tab] { open_terminal(tab.history.current()); });
+#endif
         tab.watch_action = &append_menu_action(blank, "이 폴더 감시 시작",
                                                sigc::mem_fun(*this, &Impl::toggle_folder_watch));
         tab.blank_checkpoint_action =
@@ -4397,6 +4468,9 @@ class MainWindow::Impl : public sigc::trackable {
                         (usage ? format_bytes(usage.value().available_bytes) : "—"));
                 });
         }
+#if FILESCOPE_HAVE_VTE
+        terminal_->set_folder(tab.history.current());
+#endif
         back_->set_sensitive(tab.history.can_back());
         forward_->set_sensitive(tab.history.can_forward());
         up_->set_sensitive(nav::parent(tab.history.current()).has_value());
@@ -4734,6 +4808,18 @@ class MainWindow::Impl : public sigc::trackable {
     }
 
     bool on_key(GdkEventKey *event) {
+#if FILESCOPE_HAVE_VTE
+        const auto mods = event->state & gtk_accelerator_get_default_mod_mask();
+        if (mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
+            gdk_keyval_to_lower(event->keyval) == GDK_KEY_t) {
+            open_terminal(terminal_folder());
+            return true;
+        }
+        if (terminal_->has_terminal_focus(window_.get_focus())) {
+            gtk_window_propagate_key_event(GTK_WINDOW(window_.gobj()), event);
+            return true;
+        }
+#endif
         if (event->keyval == GDK_KEY_Escape && quick_look_ && quick_look_->is_visible()) {
             close_quick_look(true);
             return true;
@@ -6338,6 +6424,9 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::Box *bottom_ = nullptr;
     Gtk::StackSwitcher *bottom_switcher_ = nullptr;
     Gtk::Stack *bottom_stack_ = nullptr;
+#if FILESCOPE_HAVE_VTE
+    TerminalPanel *terminal_ = nullptr;
+#endif
     Gtk::SearchEntry *log_search_ = nullptr;
     Gtk::TreeView *log_tree_ = nullptr;
     CandleChart *chart_ = nullptr;
