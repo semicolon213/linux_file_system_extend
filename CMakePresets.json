@@ -16,6 +16,16 @@
       "inherits": "base"
     },
     {
+      "name": "minimal",
+      "inherits": "base",
+      "cacheVariables": {
+        "FILESCOPE_WITH_LIBARCHIVE": "OFF",
+        "FILESCOPE_WITH_GTKSOURCEVIEW": "OFF",
+        "FILESCOPE_WITH_POPPLER": "OFF",
+        "FILESCOPE_WITH_VTE": "OFF"
+      }
+    },
+    {
       "name": "asan",
       "inherits": "base",
       "cacheVariables": {
@@ -39,6 +49,7 @@
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
+    { "name": "minimal", "configurePreset": "minimal" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "ubsan", "configurePreset": "ubsan" },
     { "name": "tsan", "configurePreset": "tsan" }
@@ -47,6 +58,11 @@
     {
       "name": "debug",
       "configurePreset": "debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "minimal",
+      "configurePreset": "minimal",
       "output": { "outputOnFailure": true }
     },
     {
