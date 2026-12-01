@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 
-from history_interaction import label
+from history_interaction import focused, label
 from interaction import click, close, descendants, find, focus_window, key, replace_text, row, run
 from interaction import showing, wait
 from r2_f04_interaction import right_click
@@ -57,11 +57,18 @@ def exercise(app, folder):
     assert row(table, "a.PNG") and row(table, "b.txt") and not row(table, "nested.png")
     assert (folder / "a.PNG").exists() and not (folder / "Images").exists()
 
-    click(find(dialog, "하위 폴더 포함"))
+    recursive = find(dialog, "하위 폴더 포함")
+    assert recursive.get_component_iface().grab_focus()
+    wait("recursive toggle receives focus", lambda: focused(recursive))
+    key("space")
+    wait("recursive option checked",
+         lambda: recursive.get_state_set().contains(Atspi.StateType.CHECKED))
     assert not sensitive(find(dialog, "옮기기"))
     policy = find(dialog, "같은 이름이 있으면", Atspi.Role.COMBO_BOX)
-    click(policy)
-    click(find(dialog, "둘 다 유지", Atspi.Role.MENU_ITEM))
+    assert policy.get_selection_iface().select_child(1)
+    wait("keep both is selected",
+         lambda: (choice := policy.get_selection_iface().get_selected_child(0))
+         and choice.get_name() == "둘 다 유지")
     wait("recursive preview available", lambda: sensitive(preview))
     click(preview)
     label(dialog, "옮길 파일 4 · 새 폴더 1 · 같은 이름 1")
