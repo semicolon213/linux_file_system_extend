@@ -517,7 +517,7 @@ std::string make_snapshot_tree(const Fixture &fixture, unsigned files) {
     const auto root = fixture.path("snapshot-root");
     disk::create_directory(root);
     for (unsigned i = 0; i < files; ++i) {
-        write_file(root + "/" + std::to_string(i), "saved");
+        write_file(root + "/file-" + std::to_string(i), "saved");
     }
     return root;
 }
