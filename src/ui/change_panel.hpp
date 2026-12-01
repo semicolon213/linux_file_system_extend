@@ -53,7 +53,8 @@ class ChangePanel final : public Gtk::Box {
     bool text_key(GdkEventKey *event);
     bool finish_text_job(job::JobId id, const std::optional<core::Error> &error);
     void set_trash_target(const std::string &path, bool info_missing,
-                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere);
+                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere,
+                          bool is_protected = false, const sigc::slot<void> &protection = {});
     void shutdown();
 
   private:

@@ -627,13 +627,17 @@ class ChangePanel::Impl : public sigc::trackable {
     }
 
     void set_trash_target(const std::string &path, bool info_missing,
-                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere) {
+                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere,
+                          bool is_protected, const sigc::slot<void> &protection) {
         const bool same = trash_mode_ && trash_path_ == path &&
-                          trash_info_missing_ == info_missing &&
+                          trash_info_missing_ == info_missing && trash_protected_ == is_protected &&
+                          trash_protection_.empty() == protection.empty() &&
                           trash_restore_.empty() == restore.empty() &&
                           trash_elsewhere_.empty() == elsewhere.empty();
         trash_restore_ = restore;
         trash_elsewhere_ = elsewhere;
+        trash_protection_ = protection;
+        trash_protected_ = is_protected;
         if (same) {
             return;
         }
@@ -1117,6 +1121,12 @@ class ChangePanel::Impl : public sigc::trackable {
         auto &elsewhere =
             append_button(*head_, "다른 위치로 복원…", [this] { trash_elsewhere_(); });
         elsewhere.set_sensitive(!trash_elsewhere_.empty());
+        auto &protect = append_button(*head_, trash_protected_ ? "보호 해제" : "보호",
+                                      [this] { trash_protection_(); });
+        protect.set_sensitive(!trash_protection_.empty());
+        if (trash_protected_) {
+            append_label(*body_, "보호됨 · 자동 정리와 비우기에서 빠집니다", "fs-empty-copy");
+        }
         if (trash_info_missing_) {
             append_label(*body_, "원래 위치 정보가 없어 다른 위치로만 복원할 수 있습니다");
             return;
@@ -2739,6 +2749,8 @@ class ChangePanel::Impl : public sigc::trackable {
     std::shared_ptr<TextSave> text_save_result_;
     std::string text_path_, trash_path_;
     bool trash_info_missing_ = false;
+    bool trash_protected_ = false;
+    sigc::slot<void> trash_protection_;
     sigc::slot<void> trash_restore_, trash_elsewhere_;
     bool text_editing_ = false, edit_after_read_ = false, writing_text_ = false;
     bool text_conflict_ = false, text_overwrite_confirmation_ = false, trash_mode_ = false;
@@ -2841,8 +2853,9 @@ bool ChangePanel::finish_text_job(job::JobId id, const std::optional<core::Error
 
 void ChangePanel::set_trash_target(const std::string &path, bool info_missing,
                                    const sigc::slot<void> &restore,
-                                   const sigc::slot<void> &elsewhere) {
-    impl_->set_trash_target(path, info_missing, restore, elsewhere);
+                                   const sigc::slot<void> &elsewhere, bool is_protected,
+                                   const sigc::slot<void> &protection) {
+    impl_->set_trash_target(path, info_missing, restore, elsewhere, is_protected, protection);
 }
 
 void ChangePanel::shutdown() { impl_->shutdown(); }

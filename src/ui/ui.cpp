@@ -741,6 +741,8 @@ class MainWindow::Impl : public sigc::trackable {
         connect_models();
         open_history();
         open_index();
+        load_trash_policy();
+        start_trash_cleanup_timer();
         refresh_trash();
         load_bookmarks();
         create_tab(nav::home());
@@ -794,6 +796,7 @@ class MainWindow::Impl : public sigc::trackable {
         tick_timer_.disconnect();
         metrics_timer_.disconnect();
         toast_timer_.disconnect();
+        trash_cleanup_timer_.disconnect();
         search_timer_.disconnect();
         cancel_index_search();
         if (completion_cancel_) {
@@ -2435,6 +2438,7 @@ class MainWindow::Impl : public sigc::trackable {
             actions->pack_start(*button, false, false);
             button->set_sensitive(false);
         }
+        build_trash_policy(*actions);
         auto *toolbar = Gtk::make_managed<Gtk::ScrolledWindow>();
         toolbar->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
         bar->pack_start(*filters, true, true);
@@ -2500,7 +2504,58 @@ class MainWindow::Impl : public sigc::trackable {
             });
         }
         trash_tree_->append_column("이름", result_columns_.name);
-        trash_tree_->get_column(1)->set_resizable(true);
+        auto *name_column = trash_tree_->get_column(1);
+        auto *lock = Gtk::make_managed<Gtk::CellRendererPixbuf>();
+        lock->property_stock_size() = Gtk::ICON_SIZE_MENU;
+        lock->set_fixed_size(12, -1);
+        name_column->pack_start(*lock, false);
+        gtk_cell_layout_reorder(GTK_CELL_LAYOUT(name_column->gobj()),
+                                GTK_CELL_RENDERER(lock->gobj()), 0);
+        name_column->add_attribute(lock->property_icon_name(), result_columns_.protection_icon);
+        name_column->set_resizable(true);
+        trash_tree_->set_tooltip_column(result_columns_.protection_text.index());
+        auto *protection_menu = Gtk::make_managed<Gtk::Menu>();
+        auto &protect = append_menu_action(
+            *protection_menu, "보호",
+            [this] {
+                const auto selected = trash_selection();
+                if (selected.size() == 1) {
+                    toggle_trash_protection(selected.front());
+                }
+            },
+            "<Control>p");
+        protection_menu->attach_to_widget(*trash_tree_);
+        const auto popup = [this, protection_menu, &protect](const GdkEvent *event) {
+            const auto ids = trash_selection();
+            if (ids.size() != 1) {
+                return false;
+            }
+            protect.set_label(trash_items_.at(ids.front()).is_protected ? "보호 해제" : "보호");
+            protect.set_sensitive(!trash_settings_job_ && trash_jobs_.empty() && trash_loaded_ &&
+                                  !trash_restore_check_);
+            protection_menu->show_all();
+            if (event) {
+                protection_menu->popup_at_pointer(event);
+            } else {
+                protection_menu->popup_at_widget(trash_tree_, Gdk::GRAVITY_CENTER,
+                                                 Gdk::GRAVITY_NORTH_WEST, nullptr);
+                protection_menu->select_first(true);
+            }
+            return true;
+        };
+        trash_tree_->signal_popup_menu().connect([popup] { return popup(nullptr); });
+        trash_tree_->signal_button_press_event().connect(
+            [this, popup](GdkEventButton *event) {
+                Gtk::TreeModel::Path path;
+                if (event->button != 3 ||
+                    !trash_tree_->get_path_at_pos(static_cast<int>(event->x),
+                                                  static_cast<int>(event->y), path)) {
+                    return false;
+                }
+                trash_tree_->set_cursor(path);
+                return popup(reinterpret_cast<GdkEvent *>(event));
+            },
+            false);
         append_location_column(*trash_tree_, "원래 위치");
         trash_tree_->append_column("삭제 시각", result_columns_.date);
         trash_tree_->append_column("크기", result_columns_.size);
@@ -2528,6 +2583,10 @@ class MainWindow::Impl : public sigc::trackable {
                 const std::int64_t first = (*a)[result_columns_.timestamp];
                 const std::int64_t second = (*b)[result_columns_.timestamp];
                 return first == second ? 0 : first < second ? -1 : 1;
+            });
+        trash_model_->signal_rows_reordered().connect(
+            [this](const Gtk::TreeModel::Path &, const Gtk::TreeModel::iterator &, int *) {
+                update_trash_row_accessibility();
             });
         trash_model_->set_sort_column(result_columns_.timestamp, Gtk::SORT_DESCENDING);
         trash_tree_->signal_row_activated().connect(
@@ -2576,6 +2635,306 @@ class MainWindow::Impl : public sigc::trackable {
         page->pack_start(*trash_state_, true, true);
         page->pack_start(*retry, false, false);
         center_->add(*page, "trash");
+    }
+
+    static constexpr std::uint64_t kTrashMb = 1ULL << 20;
+    static constexpr std::uint64_t kTrashGb = 1ULL << 30;
+
+    void build_trash_policy(Gtk::Box &actions) {
+        trash_settings_button_ = Gtk::make_managed<Gtk::MenuButton>();
+        trash_settings_button_->set_label("정리 설정…");
+        trash_settings_button_->set_image_from_icon_name("emblem-system-symbolic");
+        trash_settings_button_->set_always_show_image(true);
+        trash_settings_button_->set_size_request(-1, 26);
+        set_accessible(*trash_settings_button_, "휴지통 정리 설정");
+        trash_settings_button_->set_sensitive(false);
+        actions.pack_start(*trash_settings_button_, false, false);
+        auto *popover = Gtk::make_managed<Gtk::Popover>(*trash_settings_button_);
+        trash_settings_button_->set_popover(*popover);
+        auto *box = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
+        box->set_size_request(320, -1);
+        box->set_border_width(8);
+        popover->add(*box);
+        trash_policy_warning_ =
+            Gtk::make_managed<Gtk::Label>("⚠ 설정 일부를 기본값으로 되돌렸습니다");
+        trash_policy_warning_->set_no_show_all(true);
+        trash_policy_warning_->set_xalign(0);
+        box->pack_start(*trash_policy_warning_, false, false);
+        trash_policy_controls_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
+        box->pack_start(*trash_policy_controls_, false, false);
+
+        auto *age = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+        trash_age_switch_ = Gtk::make_managed<Gtk::Switch>();
+        trash_age_days_ = Gtk::make_managed<Gtk::SpinButton>();
+        trash_age_days_->set_range(1, 3650);
+        trash_age_days_->set_increments(1, 10);
+        trash_age_days_->set_width_chars(4);
+        trash_age_days_->set_numeric(true);
+        add_class(*trash_age_days_, "fs-data");
+        set_accessible(*trash_age_days_, "삭제 기준 일수");
+        set_accessible(*trash_age_switch_, "오래된 항목 자동 삭제");
+        age->pack_start(*trash_age_switch_, false, false);
+        age->pack_start(*Gtk::make_managed<Gtk::Label>("오래된 항목 자동 삭제"), true, true);
+        age->pack_start(*trash_age_days_, false, false);
+        age->pack_start(*Gtk::make_managed<Gtk::Label>("일 지난 항목"), false, false);
+        trash_policy_controls_->pack_start(*age, false, false);
+
+        auto *size = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+        trash_size_switch_ = Gtk::make_managed<Gtk::Switch>();
+        trash_size_value_ = Gtk::make_managed<Gtk::SpinButton>();
+        trash_size_value_->set_increments(1, 10);
+        trash_size_value_->set_width_chars(7);
+        trash_size_value_->set_numeric(true);
+        add_class(*trash_size_value_, "fs-data");
+        trash_size_unit_ = Gtk::make_managed<Gtk::ComboBoxText>();
+        trash_size_unit_->append("MB");
+        trash_size_unit_->append("GB");
+        set_accessible(*trash_size_switch_, "휴지통 크기 제한");
+        set_accessible(*trash_size_value_, "휴지통 크기 한도");
+        set_accessible(*trash_size_unit_, "휴지통 크기 단위");
+        size->pack_start(*trash_size_switch_, false, false);
+        size->pack_start(*Gtk::make_managed<Gtk::Label>("휴지통 크기 제한"), true, true);
+        size->pack_start(*trash_size_value_, false, false);
+        size->pack_start(*trash_size_unit_, false, false);
+        trash_policy_controls_->pack_start(*size, false, false);
+
+        auto *copy =
+            Gtk::make_managed<Gtk::Label>("켜 두면 FileScope가 실행 중일 때 6시간마다 확인해 영구 "
+                                          "삭제합니다. 보호한 항목은 지우지 않습니다.");
+        copy->set_line_wrap(true);
+        copy->set_xalign(0);
+        copy->set_max_width_chars(40);
+        add_class(*copy, "fs-dim");
+        box->pack_start(*copy, false, false);
+        trash_policy_confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
+        add_class(*trash_policy_confirmation_, "fs-change-confirm");
+        trash_policy_confirmation_->set_no_show_all(true);
+        box->pack_start(*trash_policy_confirmation_, false, false);
+        auto *warning =
+            Gtk::make_managed<Gtk::Label>("자동으로 영구 삭제됩니다. 되돌릴 수 없습니다");
+        warning->set_line_wrap(true);
+        trash_policy_confirmation_->pack_start(*warning, false, false);
+        auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        trash_policy_confirmation_->pack_start(*buttons, false, false);
+        trash_policy_cancel_ = Gtk::make_managed<Gtk::Button>("취소");
+        auto *enable = Gtk::make_managed<Gtk::Button>("켜기");
+        add_class(*enable, "fs-danger-confirm");
+        buttons->pack_start(*trash_policy_cancel_, false, false);
+        buttons->pack_end(*enable, false, false);
+        trash_policy_cancel_->signal_clicked().connect([this] {
+            trash_policy_candidate_.reset();
+            sync_trash_policy();
+        });
+        enable->signal_clicked().connect([this] {
+            if (const auto next = std::exchange(trash_policy_candidate_, std::nullopt)) {
+                save_trash_policy(*next);
+            }
+        });
+        enable->signal_key_press_event().connect(
+            [this](GdkEventKey *event) {
+                if (event->keyval == GDK_KEY_Escape) {
+                    trash_policy_cancel_->clicked();
+                    return true;
+                }
+                return false;
+            },
+            false);
+        popover->signal_closed().connect([this] {
+            if (trash_policy_candidate_) {
+                trash_policy_cancel_->clicked();
+            }
+        });
+        const auto switch_policy = [this](bool age, bool enable_policy) {
+            if (trash_policy_syncing_) {
+                return false;
+            }
+            auto next = trash_policy_;
+            auto &enabled = age ? next.auto_cleanup : next.size_limit;
+            if (enabled == enable_policy || trash_policy_candidate_ || trash_settings_job_ ||
+                trash_cleanup_job_) {
+                return true;
+            }
+            enabled = enable_policy;
+            if (enabled) {
+                trash_policy_candidate_ = next;
+                sync_trash_policy();
+                trash_policy_cancel_->grab_focus();
+            } else {
+                save_trash_policy(next);
+            }
+            return true;
+        };
+        trash_age_switch_->signal_state_set().connect(
+            [switch_policy](bool active) { return switch_policy(true, active); }, false);
+        trash_size_switch_->signal_state_set().connect(
+            [switch_policy](bool active) { return switch_policy(false, active); }, false);
+        trash_age_days_->signal_value_changed().connect([this] {
+            if (!trash_policy_syncing_) {
+                auto next = trash_policy_;
+                next.max_age_days = static_cast<std::uint32_t>(trash_age_days_->get_value_as_int());
+                save_trash_policy(next);
+            }
+        });
+        trash_size_value_->signal_value_changed().connect([this] {
+            if (!trash_policy_syncing_) {
+                auto next = trash_policy_;
+                const auto unit = trash_policy_gb_ ? kTrashGb : kTrashMb;
+                next.max_total_bytes = static_cast<std::uint64_t>(
+                    std::llround(trash_size_value_->get_value() * static_cast<double>(unit)));
+                save_trash_policy(next);
+            }
+        });
+        trash_size_unit_->signal_changed().connect([this] {
+            if (!trash_policy_syncing_) {
+                trash_policy_gb_ = trash_size_unit_->get_active_row_number() == 1;
+                sync_trash_policy();
+            }
+        });
+        trash_policy_confirmation_->show_all_children();
+        box->show_all();
+        sync_trash_policy();
+    }
+
+    void sync_trash_policy() {
+        trash_policy_syncing_ = true;
+        const bool confirming = trash_policy_candidate_.has_value();
+        trash_policy_controls_->set_sensitive(!trash_settings_job_ && !trash_cleanup_job_ &&
+                                              !confirming);
+        trash_policy_confirmation_->set_visible(confirming);
+        trash_age_switch_->set_active(trash_policy_.auto_cleanup);
+        trash_age_days_->set_value(trash_policy_.max_age_days);
+        trash_size_switch_->set_active(trash_policy_.size_limit);
+        trash_size_unit_->set_active(trash_policy_gb_ ? 1 : 0);
+        const auto unit = trash_policy_gb_ ? kTrashGb : kTrashMb;
+        trash_size_value_->set_digits(trash_policy_gb_ ? 3 : 0);
+        trash_size_value_->set_range(static_cast<double>(kTrashMb) / static_cast<double>(unit),
+                                     static_cast<double>((16ULL << 40) / unit));
+        trash_size_value_->set_value(static_cast<double>(trash_policy_.max_total_bytes) /
+                                     static_cast<double>(unit));
+        trash_policy_syncing_ = false;
+    }
+
+    void submit_trash_settings(job::JobBody body,
+                               std::function<void(const std::optional<core::Error> &)> done) {
+        const auto result = queue_.submit("휴지통 설정", std::move(body));
+        if (!result.ok()) {
+            done(result.error());
+            return;
+        }
+        trash_settings_job_ = result.value();
+        trash_settings_done_ = std::move(done);
+        trash_policy_controls_->set_sensitive(false);
+        trash_policy_confirmation_->hide();
+        update_trash_selection();
+    }
+
+    void load_trash_policy() {
+        auto loaded = std::make_shared<trash::LoadedSettings>();
+        submit_trash_settings(
+            [loaded](job::Job &) -> core::Result<void> {
+                *loaded = trash::load_settings();
+                return {};
+            },
+            [this, loaded](const auto &error) {
+                if (error) {
+                    show_toast(error->message);
+                    return;
+                }
+                trash_policy_ = loaded->settings.policy;
+                trash_policy_gb_ = trash_policy_.max_total_bytes % kTrashGb == 0;
+                trash_policy_warning_->set_visible(loaded->warning.has_value());
+                trash_settings_button_->set_sensitive(true);
+            });
+    }
+
+    void save_trash_policy(trash::Policy policy) {
+        if (trash_settings_job_ || trash_cleanup_job_ || trash_policy_candidate_ ||
+            (policy.auto_cleanup == trash_policy_.auto_cleanup &&
+             policy.size_limit == trash_policy_.size_limit &&
+             policy.max_age_days == trash_policy_.max_age_days &&
+             policy.max_total_bytes == trash_policy_.max_total_bytes)) {
+            return;
+        }
+        submit_trash_settings(
+            [policy](job::Job &) -> core::Result<void> {
+                auto loaded = trash::load_settings();
+                if (loaded.warning && loaded.warning->code != core::ErrorCode::FAILED) {
+                    return *loaded.warning;
+                }
+                loaded.settings.policy = policy;
+                return trash::save_settings(loaded.settings);
+            },
+            [this, policy](const auto &error) {
+                if (error) {
+                    show_toast("휴지통 설정을 저장할 수 없습니다 · " + error->message);
+                } else {
+                    trash_policy_ = policy;
+                    trash_policy_warning_->hide();
+                }
+            });
+    }
+
+    void start_trash_cleanup_timer() {
+        const char *test_delay = g_getenv("FILESCOPE_TEST_TRASH_CLEANUP_SECONDS");
+        unsigned delay = 60;
+        if (test_delay) {
+            const auto *end = test_delay + std::char_traits<char>::length(test_delay);
+            unsigned seconds = 0;
+            const auto parsed = std::from_chars(test_delay, end, seconds);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && seconds >= 1 && seconds < 60) {
+                delay = seconds;
+            }
+        }
+        schedule_trash_cleanup(delay);
+    }
+
+    void schedule_trash_cleanup(unsigned delay) {
+        trash_cleanup_timer_ = Glib::signal_timeout().connect_seconds(
+            [this] {
+                schedule_trash_cleanup(try_trash_cleanup() ? 6 * 60 * 60 : 1);
+                return false;
+            },
+            delay);
+    }
+
+    bool try_trash_cleanup() {
+        if (trash_settings_job_ || trash_policy_candidate_ || trash_delete_dialog_ ||
+            !trash_jobs_.empty() || trash_restore_check_) {
+            return false;
+        }
+        if (!trash_policy_.auto_cleanup && !trash_policy_.size_limit) {
+            return true;
+        }
+        const auto result = trash::cleanup(queue_, trash_policy_, fs::Confirmation::CONFIRMED);
+        if (result.ok()) {
+            trash_cleanup_job_ = result.value();
+            trash_cleanup_size_limit_ = trash_policy_.size_limit;
+            trash_jobs_.insert(result.value());
+            sync_trash_policy();
+            update_trash_selection();
+        } else {
+            show_toast("휴지통 자동 정리를 시작할 수 없습니다 · " + result.error().message);
+        }
+        return true;
+    }
+
+    void finish_trash_cleanup(job::JobId id, const std::optional<core::Error> &error) {
+        const auto results = queue_.results(id);
+        const auto deleted = std::count_if(results.begin(), results.end(), [](const auto &item) {
+            return !item.error && !item.skipped;
+        });
+        if (deleted > 0) {
+            show_toast("휴지통 자동 정리: " + std::to_string(deleted) + "개 영구 삭제" +
+                       (trash_cleanup_size_limit_ ? " · 용량 제한 켜짐" : "") +
+                       (error ? " · 일부 실패" : ""));
+        } else if (error) {
+            show_toast("휴지통 자동 정리 실패 · " + error->message);
+        }
+        trash_cleanup_job_.reset();
+        sync_trash_policy();
+        trash_jobs_.erase(id);
+        queue_.forget(id);
+        refresh_trash();
     }
 
     void open_trash() {
@@ -2707,6 +3066,9 @@ class MainWindow::Impl : public sigc::trackable {
             row[result_columns_.size] =
                 item.type == core::FileType::DIRECTORY ? "—" : format_bytes(item.size);
             row[result_columns_.raw_size] = item.size;
+            row[result_columns_.protection_icon] =
+                item.is_protected ? "changes-prevent-symbolic" : "";
+            row[result_columns_.protection_text] = item.is_protected ? "보호됨" : "";
             trash_visible_bytes_ += item.size;
             if (selected.erase(item.id) != 0U) {
                 trash_tree_->get_selection()->select(iter);
@@ -2718,6 +3080,7 @@ class MainWindow::Impl : public sigc::trackable {
                 trash_hidden_selection_.insert(id);
             }
         }
+        update_trash_row_accessibility();
         trash_selection_changed_.unblock();
         trash_message_->set_text("휴지통이 비어 있습니다");
         set_accessible(*trash_message_, trash_message_->get_text());
@@ -2725,6 +3088,24 @@ class MainWindow::Impl : public sigc::trackable {
                                         : visible.empty()    ? "filtered-empty"
                                                              : "list");
         update_trash_selection();
+    }
+
+    void update_trash_row_accessibility() {
+        auto *accessible = trash_tree_->get_accessible()->gobj();
+        if (!ATK_IS_TABLE(accessible)) {
+            return;
+        }
+        int index = 0;
+        for (const auto &row : trash_model_->children()) {
+            if (auto *cell = atk_table_ref_at(ATK_TABLE(accessible), index, 1)) {
+                const Glib::ustring name = row[result_columns_.name];
+                const Glib::ustring protection = row[result_columns_.protection_text];
+                atk_object_set_name(cell, name.c_str());
+                atk_object_set_description(cell, protection.c_str());
+                g_object_unref(cell);
+            }
+            ++index;
+        }
     }
 
     std::vector<std::string> trash_selection() const {
@@ -2737,9 +3118,29 @@ class MainWindow::Impl : public sigc::trackable {
         return ids;
     }
 
+    void toggle_trash_protection(const std::string &id) {
+        const auto found = trash_items_.find(id);
+        if (found == trash_items_.end() || !trash_loaded_ || trash_settings_job_ ||
+            !trash_jobs_.empty() || trash_restore_check_) {
+            return;
+        }
+        const bool protect = !found->second.is_protected;
+        submit_trash_settings(
+            [id, protect](job::Job &) { return trash::set_protected(id, protect); },
+            [this, protect](const auto &error) {
+                if (error) {
+                    show_toast("휴지통 보호 설정을 바꿀 수 없습니다 · " + error->message);
+                } else {
+                    show_toast(protect ? "보호했습니다" : "보호를 풀었습니다");
+                    refresh_trash();
+                }
+            });
+    }
+
     void update_trash_selection() {
         const auto ids = trash_selection();
-        const bool idle = trash_loaded_ && trash_jobs_.empty() && !trash_restore_check_;
+        const bool idle =
+            trash_loaded_ && trash_jobs_.empty() && !trash_restore_check_ && !trash_settings_job_;
         const bool ready = idle && trash_state_->get_visible_child_name() == "list";
         const bool original =
             ready && !ids.empty() && std::all_of(ids.cbegin(), ids.cend(), [this](const auto &id) {
@@ -2748,7 +3149,9 @@ class MainWindow::Impl : public sigc::trackable {
         trash_restore_->set_sensitive(original);
         trash_restore_menu_->set_sensitive(ready && !ids.empty());
         trash_delete_->set_sensitive(ready && !ids.empty());
-        trash_empty_->set_sensitive(idle && !trash_items_.empty());
+        trash_empty_->set_sensitive(
+            idle && std::any_of(trash_items_.begin(), trash_items_.end(),
+                                [](const auto &entry) { return !entry.second.is_protected; }));
         if (!in_trash()) {
             return;
         }
@@ -2759,6 +3162,17 @@ class MainWindow::Impl : public sigc::trackable {
         text += " · " + format_bytes(trash_visible_bytes_);
         if (!ids.empty()) {
             text += " · " + std::to_string(ids.size()) + "개 선택";
+        }
+        if (trash_policy_.auto_cleanup) {
+            text += " · 자동 정리 " + std::to_string(trash_policy_.max_age_days) + "일";
+        }
+        if (trash_policy_.size_limit) {
+            const auto limit = trash_policy_.max_total_bytes;
+            if (limit % kTrashGb == 0) {
+                text += " · 최대 " + std::to_string(limit / kTrashGb) + " GB";
+            } else {
+                text += " · 최대 " + format_bytes(limit);
+            }
         }
         trash_status_->set_text(text);
         if (trash_loaded_ && ids.size() == 1) {
@@ -2773,8 +3187,13 @@ class MainWindow::Impl : public sigc::trackable {
                 if (ready) {
                     elsewhere = [this, id = item.id] { restore_trash({id}, true); };
                 }
+                sigc::slot<void> protection;
+                if (ready) {
+                    protection = [this, id = item.id] { toggle_trash_protection(id); };
+                }
                 panel_->set_trash_target(item.info_missing ? item.id : item.original_path,
-                                         item.info_missing, restore, elsewhere);
+                                         item.info_missing, restore, elsewhere, item.is_protected,
+                                         protection);
                 return;
             }
         }
@@ -2886,15 +3305,24 @@ class MainWindow::Impl : public sigc::trackable {
     }
 
     void confirm_trash_delete(bool all) {
-        if (!trash_loaded_ || !trash_jobs_.empty() || trash_restore_check_) {
+        if (!trash_loaded_ || !trash_jobs_.empty() || trash_restore_check_ || trash_settings_job_) {
             return;
         }
         auto ids = trash_selection();
+        std::size_t protected_count = 0;
         if (all) {
             ids.clear();
             for (const auto &[id, item] : trash_items_) {
-                ids.push_back(id);
+                if (item.is_protected) {
+                    ++protected_count;
+                } else {
+                    ids.push_back(id);
+                }
             }
+        } else {
+            protected_count = std::count_if(ids.begin(), ids.end(), [this](const auto &id) {
+                return trash_items_.at(id).is_protected;
+            });
         }
         if (ids.empty()) {
             return;
@@ -2910,8 +3338,14 @@ class MainWindow::Impl : public sigc::trackable {
                                   false, Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE, true);
         add_class(dialog, "fs-trash-confirm");
         const auto count = std::to_string(ids.size());
+        std::string protection;
+        if (protected_count > 0) {
+            protection = all ? "보호 항목 " + std::to_string(protected_count) + "개는 남습니다\n"
+                             : "⚠ 보호한 항목이 들어 있습니다\n";
+        }
         dialog.set_secondary_text(
-            count + "개 항목 · " + format_bytes(bytes) + "\n삭제하면 되돌릴 수 없습니다.\n" + name +
+            protection + count + "개 항목 · " + format_bytes(bytes) +
+            "\n삭제하면 되돌릴 수 없습니다.\n" + name +
             (ids.size() > 1 ? " 외 " + std::to_string(ids.size() - 1) + "개" : ""));
         auto *cancel = dialog.add_button("취소", Gtk::RESPONSE_CANCEL);
         auto *confirm = dialog.add_button(count + "개 영구 삭제", Gtk::RESPONSE_OK);
@@ -2920,7 +3354,9 @@ class MainWindow::Impl : public sigc::trackable {
         dialog.set_focus(*cancel);
         dialog.present();
         root_->set_opacity(0.45);
+        trash_delete_dialog_ = true;
         const int response = dialog.run();
+        trash_delete_dialog_ = false;
         root_->set_opacity(1.0);
         if (response == Gtk::RESPONSE_OK) {
             const auto confirmation = fs::Confirmation::CONFIRMED;
@@ -4314,6 +4750,13 @@ class MainWindow::Impl : public sigc::trackable {
             return true;
         }
         if (in_trash() && focus == trash_tree_) {
+            if (control && !shift && !alt && event->keyval == GDK_KEY_p) {
+                const auto selected = trash_selection();
+                if (selected.size() == 1) {
+                    toggle_trash_protection(selected.front());
+                }
+                return true;
+            }
             if (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter) {
                 restore_trash(trash_selection(), shift);
                 return true;
@@ -4759,6 +5202,18 @@ class MainWindow::Impl : public sigc::trackable {
     void on_job_state(job::JobId id, job::JobState state, const std::optional<core::Error> &error) {
         if (state != job::JobState::DONE && state != job::JobState::FAILED &&
             state != job::JobState::CANCELLED) {
+            return;
+        }
+        if (trash_settings_job_ == id) {
+            trash_settings_job_.reset();
+            queue_.forget(id);
+            std::exchange(trash_settings_done_, {})(error);
+            sync_trash_policy();
+            update_trash_selection();
+            return;
+        }
+        if (trash_cleanup_job_ == id) {
+            finish_trash_cleanup(id, error);
             return;
         }
         if (panel_->finish_text_job(id, error)) {
@@ -5676,8 +6131,11 @@ class MainWindow::Impl : public sigc::trackable {
             add(extension);
             add(timestamp);
             add(raw_size);
+            add(protection_icon);
+            add(protection_text);
         }
         Gtk::TreeModelColumn<std::string> key;
+        Gtk::TreeModelColumn<Glib::ustring> protection_icon, protection_text;
         Gtk::TreeModelColumn<Glib::ustring> name, markup, location, size, date, extension;
         Gtk::TreeModelColumn<std::int64_t> timestamp;
         Gtk::TreeModelColumn<std::uint64_t> raw_size;
@@ -5697,6 +6155,26 @@ class MainWindow::Impl : public sigc::trackable {
     bool trash_filter_active_ = false;
     std::uint64_t trash_visible_bytes_ = 0;
     Gtk::Label *trash_status_ = nullptr;
+    Gtk::MenuButton *trash_settings_button_ = nullptr;
+    Gtk::Label *trash_policy_warning_ = nullptr;
+    Gtk::Box *trash_policy_controls_ = nullptr;
+    Gtk::Box *trash_policy_confirmation_ = nullptr;
+    Gtk::Button *trash_policy_cancel_ = nullptr;
+    Gtk::Switch *trash_age_switch_ = nullptr;
+    Gtk::Switch *trash_size_switch_ = nullptr;
+    Gtk::SpinButton *trash_age_days_ = nullptr;
+    Gtk::SpinButton *trash_size_value_ = nullptr;
+    Gtk::ComboBoxText *trash_size_unit_ = nullptr;
+    trash::Policy trash_policy_;
+    std::optional<trash::Policy> trash_policy_candidate_;
+    std::optional<job::JobId> trash_settings_job_;
+    std::optional<job::JobId> trash_cleanup_job_;
+    std::function<void(const std::optional<core::Error> &)> trash_settings_done_;
+    sigc::connection trash_cleanup_timer_;
+    bool trash_policy_syncing_ = false;
+    bool trash_policy_gb_ = true;
+    bool trash_cleanup_size_limit_ = false;
+    bool trash_delete_dialog_ = false;
     Gtk::Label *trash_message_ = nullptr;
     Gtk::Button *trash_retry_ = nullptr;
     Gtk::TreeView *trash_tree_ = nullptr;
