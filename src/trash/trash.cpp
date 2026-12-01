@@ -120,6 +120,11 @@ LoadedSettings read_settings(std::optional<core::Error> *protection_error = null
 
 using Protection = std::unordered_map<std::string, std::string>;
 
+struct Metadata {
+    std::string date;
+    Result<void> status;
+};
+
 Protection protection_keys(Settings settings) {
     Protection keys;
     for (auto &key : settings.protected_items) {
@@ -128,9 +133,9 @@ Protection protection_keys(Settings settings) {
     return keys;
 }
 
-bool is_protected(const Protection &keys, const std::string &id, const std::string &date) {
+bool is_protected(const Protection &keys, const std::string &id, const Metadata &metadata) {
     const auto key = keys.find(id);
-    return key != keys.end() && key->second == date;
+    return key != keys.end() && (!metadata.status || key->second == metadata.date);
 }
 
 struct DirectoryCloser {
@@ -267,38 +272,38 @@ bool read_info_line(std::FILE *stream, std::string &line, GCancellable *token) {
     return std::ferror(stream) == 0 && !line.empty();
 }
 
-Result<std::string> read_info(int directory, Item &item, GCancellable *token) {
+Metadata read_info(int directory, Item &item, GCancellable *token) {
     item.info_missing = true;
     if (directory < 0) {
-        return std::string{};
+        return {};
     }
     core::UniqueFd fd(openat(directory, info_name(item.id).c_str(),
                              O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (!fd) {
         if (errno == ENOENT) {
-            return std::string{};
+            return {};
         }
-        return core::error_from_errno(errno, "open trash metadata", item.id);
+        return {{}, core::error_from_errno(errno, "open trash metadata", item.id)};
     }
     struct stat status {};
     if (fstat(fd.get(), &status) != 0) {
-        return core::error_from_errno(errno, "stat trash metadata", item.id);
+        return {{}, core::error_from_errno(errno, "stat trash metadata", item.id)};
     }
     if (!S_ISREG(status.st_mode)) {
-        return std::string{};
+        return {};
     }
     const std::unique_ptr<std::FILE, int (*)(std::FILE *)> stream(fdopen(fd.get(), "r"),
                                                                   std::fclose);
     if (!stream) {
-        return core::error_from_errno(errno, "read trash metadata", item.id);
+        return {{}, core::error_from_errno(errno, "read trash metadata", item.id)};
     }
     static_cast<void>(fd.release());
     std::string line;
     if (!read_info_line(stream.get(), line, token) || line != "[Trash Info]") {
         if (std::ferror(stream.get()) != 0) {
-            return core::error_from_errno(errno, "read trash metadata", item.id);
+            return {{}, core::error_from_errno(errno, "read trash metadata", item.id)};
         }
-        return std::string{};
+        return {};
     }
     bool found_path = false;
     bool found_date = false;
@@ -317,9 +322,9 @@ Result<std::string> read_info(int directory, Item &item, GCancellable *token) {
         }
     }
     if (std::ferror(stream.get()) != 0) {
-        return core::error_from_errno(errno, "read trash metadata", item.id);
+        return {{}, core::error_from_errno(errno, "read trash metadata", item.id)};
     }
-    return date;
+    return {std::move(date), {}};
 }
 
 ListResult list(GCancellable *token) {
@@ -358,10 +363,8 @@ ListResult list(GCancellable *token) {
         } else if (S_ISLNK(status.st_mode)) {
             item.type = core::FileType::SYMLINK;
         }
-        const auto date = read_info(dirs.info.get(), item, token);
-        if (protection.find(id) != protection.end()) {
-            item.is_protected = !date || is_protected(protection, id, date.value());
-        }
+        const auto metadata = read_info(dirs.info.get(), item, token);
+        item.is_protected = is_protected(protection, id, metadata);
         items.push_back(std::move(item));
     }
     if (cancelled(token)) {
@@ -439,13 +442,13 @@ Result<void> validate_id(const std::string &id) {
     return {};
 }
 
-Result<std::string> current_date(const TrashDirectories &dirs, const std::string &id) {
+Metadata current_date(const TrashDirectories &dirs, const std::string &id) {
     struct stat status {};
     if (!dirs.files) {
-        return core::make_error(ErrorCode::NOT_FOUND, "Trash files directory is missing");
+        return {{}, core::make_error(ErrorCode::NOT_FOUND, "Trash files directory is missing")};
     }
     if (fstatat(dirs.files.get(), id.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
-        return core::error_from_errno(errno, "stat trash item", id);
+        return {{}, core::error_from_errno(errno, "stat trash item", id)};
     }
     Item item;
     item.id = id;
@@ -467,10 +470,10 @@ Result<void> write_settings(const Settings &settings, const TrashDirectories &di
             return valid.error();
         }
         const auto current = current_date(dirs, id);
-        if (!current && current.error().code != ErrorCode::NOT_FOUND) {
-            return current.error();
+        if (!current.status && current.status.error().code != ErrorCode::NOT_FOUND) {
+            return current.status;
         }
-        if (current && current.value() == date) {
+        if (current.status && current.date == date) {
             const std::unique_ptr<char, decltype(&g_free)> key(
                 g_uri_escape_string(id.c_str(), nullptr, FALSE), g_free);
             file.set_string("protected", key.get(), date);
@@ -782,9 +785,9 @@ Result<void> check_snapshot(const TrashDirectories &dirs, const std::string &id,
     }
     Item item;
     item.id = id;
-    const auto date = read_info(dirs.info.get(), item, token);
-    if (status.st_dev != snapshot.device || status.st_ino != snapshot.inode || !date ||
-        date.value() != snapshot.date) {
+    const auto metadata = read_info(dirs.info.get(), item, token);
+    if (status.st_dev != snapshot.device || status.st_ino != snapshot.inode || !metadata.status ||
+        metadata.date != snapshot.date) {
         return core::make_error(ErrorCode::CONFLICT, "Trash item changed since cleanup planning");
     }
     return {};
@@ -842,17 +845,17 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
             }
             Item item;
             item.id = id;
-            auto date = read_info(dirs.info.get(), item, token);
-            if (!date) {
-                return date.error();
+            auto metadata = read_info(dirs.info.get(), item, token);
+            if (!metadata.status) {
+                return metadata.status;
             }
-            item.is_protected = is_protected(protection, id, date.value());
+            item.is_protected = is_protected(protection, id, metadata);
             const auto bytes = tree_size(dirs.files.get(), id, status, token, 0);
             if (!bytes) {
                 return bytes.error();
             }
             snapshots.emplace(
-                id, CleanupSnapshot{status.st_dev, status.st_ino, std::move(date).value()});
+                id, CleanupSnapshot{status.st_dev, status.st_ino, std::move(metadata.date)});
             items.push_back({std::move(item), bytes.value()});
         }
         files = plan_cleanup(items, policy, g_get_real_time());
@@ -869,8 +872,8 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
         if (action == Action::EMPTY && protection.find(id) != protection.end()) {
             Item item;
             item.id = id;
-            const auto date = read_info(dirs.info.get(), item, token);
-            if (!date || is_protected(protection, id, date.value())) {
+            const auto metadata = read_info(dirs.info.get(), item, token);
+            if (is_protected(protection, id, metadata)) {
                 job.add_item_result({path, std::nullopt, true});
                 job.report_progress(0, ++progress, path);
                 continue;
@@ -961,9 +964,9 @@ Result<void> set_protected(const std::string &id, bool protect) {
     if (const auto opened = open_trash(dirs); !opened) {
         return opened.error();
     }
-    const auto date = current_date(dirs, id);
-    if (!date) {
-        return date.error();
+    auto current = current_date(dirs, id);
+    if (!current.status) {
+        return current.status;
     }
     std::optional<core::Error> error;
     auto loaded = read_settings(&error);
@@ -975,7 +978,7 @@ Result<void> set_protected(const std::string &id, bool protect) {
         std::remove_if(keys.begin(), keys.end(), [&](const auto &key) { return key.id == id; }),
         keys.end());
     if (protect) {
-        keys.push_back({id, date.value()});
+        keys.push_back({id, std::move(current.date)});
     }
     return write_settings(loaded.settings, dirs, rename);
 }
