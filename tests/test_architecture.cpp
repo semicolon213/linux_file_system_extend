@@ -119,6 +119,45 @@ void test_architecture_rejects_shell_execution() {
     g_assert_false(run_architecture_check(environment.root()));
 }
 
+void test_architecture_optional_dependencies() {
+    filescope::test::TestEnvironment environment;
+    copy_architecture_script(environment.root());
+    const DependencyCase cases[] = {
+        {"archive owner", "his", "#if FILESCOPE_HAVE_LIBARCHIVE\n#include <archive.h>\n#endif",
+         false},
+        {"archive GTK", "arc", "#include <gtkmm.h>", false},
+        {"archive filesystem", "arc", "#include \"fs/fs.hpp\"", false},
+        {"archive guard", "arc", "#include <archive_entry.h>", false},
+        {"archive enabled", "arc",
+         "#if FILESCOPE_HAVE_LIBARCHIVE\n#include <archive.h>\n#include <archive_entry.h>\n#endif",
+         true},
+        {"poppler owner", "disk", "#if FILESCOPE_HAVE_POPPLER\n#include <poppler.h>\n#endif",
+         false},
+        {"poppler enabled", "ui", "#if FILESCOPE_HAVE_POPPLER\n#include <glib/poppler.h>\n#endif",
+         true},
+        {"GtkSourceView guard", "ui", "#include <gtksourceview/gtksource.h>", false},
+        {"GtkSourceView enabled", "ui",
+         "#if FILESCOPE_HAVE_GTKSOURCEVIEW\n#include <gtksourceview/gtksource.h>\n#endif", true},
+        {"VTE guard", "ui", "#include <vte/vte.h>", false},
+        {"VTE wrong guard", "ui", "#if FILESCOPE_HAVE_POPPLER\n#include <vte/vte.h>\n#endif",
+         false},
+        {"VTE else", "ui", "#if FILESCOPE_HAVE_VTE\n#else\n#include <vte/vte.h>\n#endif", false},
+        {"VTE elif", "ui", "#if FILESCOPE_HAVE_VTE\n#elif OTHER\n#include <vte/vte.h>\n#endif",
+         false},
+        {"VTE enabled", "ui",
+         "#if FILESCOPE_HAVE_VTE // VTE enabled\n#ifdef OTHER\n#else\n# include <vte/vte.h>\n"
+         "#endif\n#endif",
+         true},
+    };
+    for (const auto &[name, module, contents, allowed] : cases) {
+        g_test_message("%s", name);
+        const auto directory = Glib::build_filename(environment.root(), "src", module);
+        write_source(directory, contents);
+        g_assert_cmpint(run_architecture_check(environment.root()), ==, allowed);
+        g_assert_cmpint(g_remove(Glib::build_filename(directory, "sample.cpp").c_str()), ==, 0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -129,5 +168,7 @@ int main(int argc, char **argv) {
         g_test_add_data_func(test_case.path, &test_case, test_architecture_dependency);
     }
     g_test_add_func("/architecture/src/shell-execution", test_architecture_rejects_shell_execution);
+    g_test_add_func("/architecture/src/optional-dependencies",
+                    test_architecture_optional_dependencies);
     return g_test_run();
 }
