@@ -19,6 +19,34 @@ struct Item {
     core::FileType type = core::FileType::OTHER;
     std::uint64_t size = 0;
     bool info_missing = false;
+    bool is_protected = false;
+};
+
+struct Policy {
+    bool auto_cleanup = false;
+    std::uint32_t max_age_days = 30;
+    bool size_limit = false;
+    std::uint64_t max_total_bytes = 5ULL * 1024 * 1024 * 1024;
+};
+
+struct ProtectedKey {
+    std::string id;
+    std::string deletion_date;
+};
+
+struct Settings {
+    Policy policy;
+    std::vector<ProtectedKey> protected_items;
+};
+
+struct LoadedSettings {
+    Settings settings;
+    std::optional<core::Error> warning;
+};
+
+struct SizedItem {
+    Item item;
+    std::uint64_t tree_bytes = 0;
 };
 
 struct RestoreRequest {
@@ -35,6 +63,12 @@ struct ItemFilter {
 using ListSlot = sigc::slot<void(core::Result<std::vector<Item>>)>;
 
 std::string trash_dir();
+std::string settings_path();
+LoadedSettings load_settings();
+core::Result<void> save_settings(const Settings &settings);
+core::Result<void> set_protected(const std::string &id, bool is_protected);
+std::vector<std::string> plan_cleanup(const std::vector<SizedItem> &items, const Policy &policy,
+                                      std::int64_t now_us);
 // [main] Delivers the listing once on the caller's main context.
 void list_async(const Glib::RefPtr<Gio::Cancellable> &cancellable, ListSlot done);
 // [main] Submits a no-overwrite restore for each id.
@@ -52,5 +86,8 @@ core::Result<job::JobId> delete_items(job::JobQueue &queue, const std::vector<st
                                       fs::Confirmation confirmation);
 // [main] Enumerates the trash when the confirmed job runs.
 core::Result<job::JobId> empty(job::JobQueue &queue, fs::Confirmation confirmation);
+// [main] Sizes and deletes eligible items on the job worker after confirmation.
+core::Result<job::JobId> cleanup(job::JobQueue &queue, const Policy &policy,
+                                 fs::Confirmation confirmation);
 
 } // namespace filescope::trash

@@ -1,20 +1,28 @@
 #include "trash/trash.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <dirent.h>
 #include <exception>
 #include <fcntl.h>
 #include <limits.h>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
 #include <gio/gio.h>
 #include <glibmm/convert.h>
+#include <glibmm/fileutils.h>
+#include <glibmm/keyfile.h>
 #include <glibmm/miscutils.h>
 
 #include "core/fd.hpp"
@@ -28,6 +36,107 @@ using core::Result;
 using fs::ConflictPolicy;
 using ListResult = Result<std::vector<Item>>;
 constexpr std::string_view kInfoSuffix = ".trashinfo";
+constexpr std::uint64_t kMinBytes = 1ULL << 20;
+constexpr std::uint64_t kMaxBytes = 16ULL << 40;
+constexpr std::uint32_t kMaxDays = 3650;
+constexpr std::uint64_t kDayUs = 86400ULL * G_USEC_PER_SEC;
+std::mutex settings_mutex;
+
+bool valid_age(std::uint64_t days) { return days >= 1 && days <= kMaxDays; }
+bool valid_size(std::uint64_t bytes) { return bytes >= kMinBytes && bytes <= kMaxBytes; }
+bool valid_policy(const Policy &policy) {
+    return valid_age(policy.max_age_days) && valid_size(policy.max_total_bytes);
+}
+
+LoadedSettings read_settings(std::optional<core::Error> *protection_error = nullptr) {
+    LoadedSettings loaded;
+    Glib::KeyFile file;
+    const auto warn_protection = [&](const core::Error &error) {
+        loaded.warning = error;
+        if (protection_error != nullptr) {
+            *protection_error = error;
+        }
+    };
+    try {
+        file.load_from_file(settings_path());
+    } catch (const Glib::Error &error) {
+        if (!error.matches(G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            warn_protection(core::error_from_glib(error));
+        }
+        return loaded;
+    }
+
+    const auto read_policy = [&](const char *key, const auto &read) {
+        try {
+            if (file.has_group("policy") && file.has_key("policy", key)) {
+                read();
+            }
+        } catch (const Glib::Error &) {
+            loaded.warning =
+                core::make_error(ErrorCode::FAILED, std::string("Invalid trash policy: ") + key);
+        }
+    };
+    const auto read_limit = [&](const char *key, auto &target, auto valid) {
+        read_policy(key, [&] {
+            const auto value = file.get_value("policy", key);
+            const auto *end = value.data() + value.size();
+            std::uint64_t number = 0;
+            const auto parsed = std::from_chars(value.data(), end, number);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && valid(number)) {
+                target = static_cast<std::decay_t<decltype(target)>>(number);
+            } else {
+                loaded.warning = core::make_error(ErrorCode::FAILED,
+                                                  std::string("Invalid trash policy: ") + key);
+            }
+        });
+    };
+    auto &policy = loaded.settings.policy;
+    read_policy("auto_cleanup",
+                [&] { policy.auto_cleanup = file.get_boolean("policy", "auto_cleanup"); });
+    read_policy("size_limit",
+                [&] { policy.size_limit = file.get_boolean("policy", "size_limit"); });
+    read_limit("max_age_days", policy.max_age_days, valid_age);
+    read_limit("max_total_bytes", policy.max_total_bytes, valid_size);
+
+    if (file.has_group("protected")) {
+        for (const auto &key : file.get_keys("protected")) {
+            const std::unique_ptr<char, decltype(&g_free)> id(
+                g_uri_unescape_string(key.c_str(), nullptr), g_free);
+            if (!id || !core::validate_name(id.get())) {
+                warn_protection(
+                    core::make_error(ErrorCode::FAILED, "Invalid trash protection key"));
+                continue;
+            }
+            try {
+                loaded.settings.protected_items.push_back(
+                    {id.get(), file.get_string("protected", key)});
+            } catch (const Glib::Error &error) {
+                warn_protection(core::error_from_glib(error));
+            }
+        }
+    }
+    return loaded;
+}
+
+using Protection = std::unordered_map<std::string, std::string>;
+
+struct Metadata {
+    std::string date;
+    Result<void> status;
+};
+
+Protection protection_keys(Settings settings) {
+    Protection keys;
+    for (auto &key : settings.protected_items) {
+        keys.insert_or_assign(std::move(key.id), std::move(key.deletion_date));
+    }
+    return keys;
+}
+
+bool is_protected(const Protection &keys, const std::string &id, const Metadata &metadata) {
+    const auto key = keys.find(id);
+    return key != keys.end() && (!metadata.status || key->second == metadata.date);
+}
 
 struct DirectoryCloser {
     void operator()(DIR *dir) const noexcept { closedir(dir); }
@@ -163,26 +272,42 @@ bool read_info_line(std::FILE *stream, std::string &line, GCancellable *token) {
     return std::ferror(stream) == 0 && !line.empty();
 }
 
-void read_info(int directory, Item &item, GCancellable *token) {
+Metadata read_info(int directory, Item &item, GCancellable *token) {
     item.info_missing = true;
+    if (directory < 0) {
+        return {};
+    }
     core::UniqueFd fd(openat(directory, info_name(item.id).c_str(),
                              O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (!fd) {
+        if (errno == ENOENT) {
+            return {};
+        }
+        return {{}, core::error_from_errno(errno, "open trash metadata", item.id)};
+    }
     struct stat status {};
-    if (!fd || fstat(fd.get(), &status) != 0 || !S_ISREG(status.st_mode)) {
-        return;
+    if (fstat(fd.get(), &status) != 0) {
+        return {{}, core::error_from_errno(errno, "stat trash metadata", item.id)};
+    }
+    if (!S_ISREG(status.st_mode)) {
+        return {};
     }
     const std::unique_ptr<std::FILE, int (*)(std::FILE *)> stream(fdopen(fd.get(), "r"),
                                                                   std::fclose);
     if (!stream) {
-        return;
+        return {{}, core::error_from_errno(errno, "read trash metadata", item.id)};
     }
     static_cast<void>(fd.release());
     std::string line;
     if (!read_info_line(stream.get(), line, token) || line != "[Trash Info]") {
-        return;
+        if (std::ferror(stream.get()) != 0) {
+            return {{}, core::error_from_errno(errno, "read trash metadata", item.id)};
+        }
+        return {};
     }
     bool found_path = false;
     bool found_date = false;
+    std::string date;
     while (!(found_path && found_date) && read_info_line(stream.get(), line, token)) {
         if (!found_path && line.compare(0, 5, "Path=") == 0) {
             found_path = true;
@@ -192,9 +317,14 @@ void read_info(int directory, Item &item, GCancellable *token) {
             }
         } else if (!found_date && line.compare(0, 13, "DeletionDate=") == 0) {
             found_date = true;
-            item.deleted_at_us = deletion_time(line.substr(13));
+            date = line.substr(13);
+            item.deleted_at_us = deletion_time(date);
         }
     }
+    if (std::ferror(stream.get()) != 0) {
+        return {{}, core::error_from_errno(errno, "read trash metadata", item.id)};
+    }
+    return {std::move(date), {}};
 }
 
 ListResult list(GCancellable *token) {
@@ -206,6 +336,7 @@ ListResult list(GCancellable *token) {
     if (!opened) {
         return opened.error();
     }
+    const auto protection = protection_keys(load_settings().settings);
     std::vector<std::string> entries;
     if (const auto read = read_names(dirs.files, token, entries); !read) {
         return read.error();
@@ -232,8 +363,12 @@ ListResult list(GCancellable *token) {
         } else if (S_ISLNK(status.st_mode)) {
             item.type = core::FileType::SYMLINK;
         }
-        read_info(dirs.info.get(), item, token);
+        const auto metadata = read_info(dirs.info.get(), item, token);
+        item.is_protected = is_protected(protection, id, metadata);
         items.push_back(std::move(item));
+    }
+    if (cancelled(token)) {
+        return cancelled_error();
     }
     return items;
 }
@@ -307,11 +442,97 @@ Result<void> validate_id(const std::string &id) {
     return {};
 }
 
+Metadata current_date(const TrashDirectories &dirs, const std::string &id) {
+    struct stat status {};
+    if (!dirs.files) {
+        return {{}, core::make_error(ErrorCode::NOT_FOUND, "Trash files directory is missing")};
+    }
+    if (fstatat(dirs.files.get(), id.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
+        return {{}, core::error_from_errno(errno, "stat trash item", id)};
+    }
+    Item item;
+    item.id = id;
+    return read_info(dirs.info.get(), item, nullptr);
+}
+
+using RenameSettings = int (*)(const char *, const char *);
+
+Result<void> write_settings(const Settings &settings, const TrashDirectories &dirs,
+                            RenameSettings replace) {
+    const auto &policy = settings.policy;
+    Glib::KeyFile file;
+    file.set_boolean("policy", "auto_cleanup", policy.auto_cleanup);
+    file.set_integer("policy", "max_age_days", static_cast<int>(policy.max_age_days));
+    file.set_boolean("policy", "size_limit", policy.size_limit);
+    file.set_uint64("policy", "max_total_bytes", policy.max_total_bytes);
+    for (const auto &[id, date] : settings.protected_items) {
+        if (const auto valid = validate_id(id); !valid) {
+            return valid.error();
+        }
+        const auto current = current_date(dirs, id);
+        if (!current.status && current.status.error().code != ErrorCode::NOT_FOUND) {
+            return current.status;
+        }
+        if (current.status && current.date == date) {
+            const std::unique_ptr<char, decltype(&g_free)> key(
+                g_uri_escape_string(id.c_str(), nullptr, FALSE), g_free);
+            file.set_string("protected", key.get(), date);
+        }
+    }
+
+    const auto path = settings_path();
+    const auto directory = Glib::path_get_dirname(path);
+    if (g_mkdir_with_parents(directory.c_str(), 0700) != 0) {
+        return core::error_from_errno(errno, "create trash settings directory", directory);
+    }
+    const auto data = file.to_data();
+    auto temporary = path + ".XXXXXX";
+    core::UniqueFd fd(g_mkstemp_full(temporary.data(), O_RDWR | O_CLOEXEC, 0600));
+    if (!fd) {
+        return core::error_from_errno(errno, "create temporary trash settings", path);
+    }
+    std::string_view remaining(data.data(), data.bytes());
+    while (!remaining.empty()) {
+        const auto written = write(fd.get(), remaining.data(), remaining.size());
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            const auto error =
+                core::error_from_errno(written == 0 ? EIO : errno, "write trash settings", path);
+            unlink(temporary.c_str());
+            return error;
+        }
+        remaining.remove_prefix(static_cast<std::size_t>(written));
+    }
+    if (fchmod(fd.get(), 0600) != 0 || fsync(fd.get()) != 0 || close(fd.release()) != 0 ||
+        replace(temporary.c_str(), path.c_str()) != 0) {
+        const auto error = core::error_from_errno(errno, "install trash settings", path);
+        unlink(temporary.c_str());
+        return error;
+    }
+    return {};
+}
+
+Result<void> save(const Settings &settings, RenameSettings replace) {
+    if (!valid_policy(settings.policy)) {
+        return core::make_error(ErrorCode::FAILED, "Trash policy is out of range");
+    }
+    const std::lock_guard<std::mutex> lock(settings_mutex);
+    TrashDirectories dirs{trash_dir(), {}, {}, {}};
+    if (!settings.protected_items.empty()) {
+        if (const auto opened = open_trash(dirs); !opened) {
+            return opened.error();
+        }
+    }
+    return write_settings(settings, dirs, replace);
+}
+
 Result<void> read_restore_path(const TrashDirectories &dirs, const RestoreRequest &request,
                                std::string &path, GCancellable *token = nullptr) {
     Item item;
     item.id = request.id;
-    read_info(dirs.info.get(), item, token);
+    static_cast<void>(read_info(dirs.info.get(), item, token));
     if (cancelled(token)) {
         return cancelled_error();
     }
@@ -502,9 +723,80 @@ Result<void> delete_file(const TrashDirectories &dirs, const std::string &id, co
     return unlink_info(dirs, info_name(id));
 }
 
-enum class Action : std::uint8_t { DELETE, EMPTY };
+Result<std::uint64_t> tree_size(int parent, const std::string &name, const struct stat &status,
+                                GCancellable *token, unsigned depth) {
+    if (cancelled(token)) {
+        return cancelled_error();
+    }
+    if (!S_ISDIR(status.st_mode)) {
+        return S_ISREG(status.st_mode) ? static_cast<std::uint64_t>(status.st_size) : 0;
+    }
+    if (depth >= 256) {
+        return core::make_error(ErrorCode::TOO_LARGE, "Trash directory depth exceeds limit");
+    }
+    const core::UniqueFd dir(
+        openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!dir) {
+        return core::error_from_errno(errno, "open trash item", name);
+    }
+    struct stat opened {};
+    if (fstat(dir.get(), &opened) != 0) {
+        return core::error_from_errno(errno, "stat trash directory", name);
+    }
+    if (opened.st_dev != status.st_dev || opened.st_ino != status.st_ino) {
+        return core::make_error(ErrorCode::CONFLICT, "Trash directory changed");
+    }
+    std::vector<std::string> names;
+    if (const auto read = read_names(dir, token, names); !read) {
+        return read.error();
+    }
+    std::uint64_t bytes = 0;
+    for (const auto &child : names) {
+        if (cancelled(token)) {
+            return cancelled_error();
+        }
+        struct stat child_status {};
+        if (fstatat(dir.get(), child.c_str(), &child_status, AT_SYMLINK_NOFOLLOW) != 0) {
+            return core::error_from_errno(errno, "stat trash item", child);
+        }
+        const auto size = tree_size(dir.get(), child, child_status, token, depth + 1);
+        if (!size) {
+            return size.error();
+        }
+        if (size.value() > std::numeric_limits<std::uint64_t>::max() - bytes) {
+            return core::make_error(ErrorCode::TOO_LARGE, "Trash item size exceeds uint64");
+        }
+        bytes += size.value();
+    }
+    return bytes;
+}
 
-Result<void> run_job(Action action, const std::vector<std::string> &selected, job::Job &job) {
+struct CleanupSnapshot {
+    dev_t device;
+    ino_t inode;
+    std::string date;
+};
+
+Result<void> check_snapshot(const TrashDirectories &dirs, const std::string &id,
+                            const CleanupSnapshot &snapshot, GCancellable *token) {
+    struct stat status {};
+    if (fstatat(dirs.files.get(), id.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
+        return core::error_from_errno(errno, "stat trash item", id);
+    }
+    Item item;
+    item.id = id;
+    const auto metadata = read_info(dirs.info.get(), item, token);
+    if (status.st_dev != snapshot.device || status.st_ino != snapshot.inode || !metadata.status ||
+        metadata.date != snapshot.date) {
+        return core::make_error(ErrorCode::CONFLICT, "Trash item changed since cleanup planning");
+    }
+    return {};
+}
+
+enum class Action : std::uint8_t { DELETE, EMPTY, CLEANUP };
+
+Result<void> run_job(Action action, const std::vector<std::string> &selected, job::Job &job,
+                     const Policy &policy = {}) {
     if (job.is_cancelled()) {
         return cancelled_error();
     }
@@ -516,16 +808,59 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
     auto *token = job.cancellable()->gobj();
     std::vector<std::string> info;
     std::vector<std::string> files;
+    Protection protection;
+    if (action != Action::DELETE) {
+        std::optional<core::Error> error;
+        auto loaded = read_settings(&error);
+        if (error) {
+            return *error;
+        }
+        protection = protection_keys(std::move(loaded.settings));
+    }
     if (action == Action::EMPTY) {
         // Snapshot info first to avoid sweeping metadata newly created after the files snapshot.
         if (const auto read = read_names(dirs.info, token, info); !read) {
             return read.error();
         }
+    }
+    if (action != Action::DELETE) {
         if (const auto read = read_names(dirs.files, token, files); !read) {
             return read.error();
         }
     }
-    const auto &entries = action == Action::EMPTY ? files : selected;
+    std::unordered_map<std::string, CleanupSnapshot> snapshots;
+    if (action == Action::CLEANUP) {
+        std::vector<SizedItem> items;
+        items.reserve(files.size());
+        for (const auto &id : files) {
+            if (job.is_cancelled()) {
+                return cancelled_error();
+            }
+            struct stat status {};
+            if (fstatat(dirs.files.get(), id.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (errno == ENOENT) {
+                    continue;
+                }
+                return core::error_from_errno(errno, "stat trash item", id);
+            }
+            Item item;
+            item.id = id;
+            auto metadata = read_info(dirs.info.get(), item, token);
+            if (!metadata.status) {
+                return metadata.status;
+            }
+            item.is_protected = is_protected(protection, id, metadata);
+            const auto bytes = tree_size(dirs.files.get(), id, status, token, 0);
+            if (!bytes) {
+                return bytes.error();
+            }
+            snapshots.emplace(
+                id, CleanupSnapshot{status.st_dev, status.st_ino, std::move(metadata.date)});
+            items.push_back({std::move(item), bytes.value()});
+        }
+        files = plan_cleanup(items, policy, g_get_real_time());
+    }
+    const auto &entries = action == Action::DELETE ? selected : files;
     job.report_total(-1, static_cast<std::int32_t>(entries.size()));
     bool failed = false;
     std::uint32_t progress = 0;
@@ -534,7 +869,21 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
             return cancelled_error();
         }
         const auto path = core::path_join(dirs.path + "/files", id);
-        const auto result = delete_file(dirs, id, job, path);
+        if (action == Action::EMPTY && protection.find(id) != protection.end()) {
+            Item item;
+            item.id = id;
+            const auto metadata = read_info(dirs.info.get(), item, token);
+            if (is_protected(protection, id, metadata)) {
+                job.add_item_result({path, std::nullopt, true});
+                job.report_progress(0, ++progress, path);
+                continue;
+            }
+        }
+        auto result = action == Action::CLEANUP ? check_snapshot(dirs, id, snapshots.at(id), token)
+                                                : Result<void>{};
+        if (result) {
+            result = delete_file(dirs, id, job, path);
+        }
         job.add_item_result({path, result ? std::nullopt : std::optional(result.error()), false});
         job.report_progress(0, ++progress, path);
         if (!result && result.error().code == ErrorCode::CANCELLED) {
@@ -567,6 +916,9 @@ Result<void> run_job(Action action, const std::vector<std::string> &selected, jo
             failed = true;
         }
     }
+    if (job.is_cancelled()) {
+        return cancelled_error();
+    }
     if (failed) {
         return core::make_error(ErrorCode::PARTIAL, "One or more trash items failed");
     }
@@ -594,6 +946,101 @@ Result<void> confirm(fs::Confirmation confirmation) {
 } // namespace
 
 std::string trash_dir() { return core::path_join(Glib::get_user_data_dir(), "Trash"); }
+
+std::string settings_path() {
+    return core::path_join(Glib::get_user_config_dir(), "filescope/trash.ini");
+}
+
+LoadedSettings load_settings() { return read_settings(); }
+
+Result<void> save_settings(const Settings &settings) { return save(settings, rename); }
+
+Result<void> set_protected(const std::string &id, bool protect) {
+    if (const auto valid = validate_id(id); !valid) {
+        return valid.error();
+    }
+    const std::lock_guard<std::mutex> lock(settings_mutex);
+    TrashDirectories dirs{trash_dir(), {}, {}, {}};
+    if (const auto opened = open_trash(dirs); !opened) {
+        return opened.error();
+    }
+    auto current = current_date(dirs, id);
+    if (!current.status) {
+        return current.status;
+    }
+    std::optional<core::Error> error;
+    auto loaded = read_settings(&error);
+    if (error) {
+        return *error;
+    }
+    auto &keys = loaded.settings.protected_items;
+    keys.erase(
+        std::remove_if(keys.begin(), keys.end(), [&](const auto &key) { return key.id == id; }),
+        keys.end());
+    if (protect) {
+        keys.push_back({id, std::move(current.date)});
+    }
+    return write_settings(loaded.settings, dirs, rename);
+}
+
+std::vector<std::string> plan_cleanup(const std::vector<SizedItem> &items, const Policy &policy,
+                                      std::int64_t now_us) {
+    if (!policy.auto_cleanup && !policy.size_limit) {
+        return {};
+    }
+    const auto expired = [&](const SizedItem &item) {
+        const auto time = item.item.deleted_at_us;
+        return policy.auto_cleanup && time &&
+               *time<now_us &&static_cast<std::uint64_t>(now_us) -
+                     static_cast<std::uint64_t>(*time)>
+                       policy.max_age_days *
+                   kDayUs;
+    };
+    std::uint64_t budget = policy.max_total_bytes;
+    bool protected_over_limit = false;
+    std::vector<const SizedItem *> candidates;
+    for (const auto &item : items) {
+        if (!item.item.is_protected) {
+            candidates.push_back(&item);
+        } else if (policy.size_limit) {
+            if (item.tree_bytes > budget) {
+                protected_over_limit = true;
+                budget = 0;
+            } else {
+                budget -= item.tree_bytes;
+            }
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto *left, const auto *right) {
+        if (left->item.deleted_at_us != right->item.deleted_at_us) {
+            return left->item.deleted_at_us < right->item.deleted_at_us;
+        }
+        return left->item.id < right->item.id;
+    });
+    std::size_t cutoff = 0;
+    if (policy.size_limit) {
+        // Retain the newest suffix that fits, without overflowing a running total.
+        cutoff = candidates.size();
+        while (!protected_over_limit && cutoff > 0) {
+            const auto &item = *candidates[cutoff - 1];
+            if (!expired(item)) {
+                if (item.tree_bytes > budget) {
+                    break;
+                }
+                budget -= item.tree_bytes;
+            }
+            --cutoff;
+        }
+    }
+    std::vector<std::string> selected;
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const auto &item = *candidates[index];
+        if (index < cutoff || expired(item)) {
+            selected.push_back(item.item.id);
+        }
+    }
+    return selected;
+}
 
 void list_async(const Glib::RefPtr<Gio::Cancellable> &cancellable, ListSlot done) {
     auto state = std::make_shared<ListResultState>();
@@ -722,5 +1169,30 @@ Result<job::JobId> empty(job::JobQueue &queue, fs::Confirmation confirmation) {
     }
     return submit(queue, {}, Action::EMPTY, "Empty trash");
 }
+
+Result<job::JobId> cleanup(job::JobQueue &queue, const Policy &policy,
+                           fs::Confirmation confirmation) {
+    if (const auto confirmed = confirm(confirmation); !confirmed) {
+        return confirmed.error();
+    }
+    if ((!policy.auto_cleanup && !policy.size_limit) || !valid_policy(policy)) {
+        return core::make_error(ErrorCode::FAILED,
+                                "Trash cleanup policy is disabled or out of range");
+    }
+    return queue.submit("Clean up trash", [policy](job::Job &job) {
+        return run_job(Action::CLEANUP, {}, job, policy);
+    });
+}
+
+namespace testing {
+
+Result<void> save_with_failed_rename(const Settings &settings) {
+    return save(settings, [](const char *, const char *) {
+        errno = EIO;
+        return -1;
+    });
+}
+
+} // namespace testing
 
 } // namespace filescope::trash

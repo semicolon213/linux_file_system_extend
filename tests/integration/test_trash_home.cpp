@@ -1,9 +1,11 @@
 #include "trash/trash.hpp"
+#include "trash/trash_testing.hpp"
 
 #include <array>
 #include <cstdlib>
 #include <fcntl.h>
 #include <future>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sys/inotify.h>
@@ -564,6 +566,271 @@ void test_cancel_empty() {
     g_assert_true(exists(entry("unrelated")) == exists(info("unrelated")));
 }
 
+void dated_info(const std::string &id, const char *date) {
+    write_file(
+        info(id),
+        (std::string("[Trash Info]\nPath=/tmp/unused\nDeletionDate=") + date + "\n").c_str());
+}
+
+void test_plan_cleanup() {
+    constexpr std::int64_t day = 86400LL * G_USEC_PER_SEC;
+    constexpr std::uint64_t gib = 1ULL << 30;
+    constexpr auto now = 100 * day;
+    std::vector<trash::SizedItem> items{{{"middle", {}, now - 20 * day}, 2 * gib},
+                                        {{"old", {}, now - 40 * day}, 3 * gib},
+                                        {{"young", {}, now - 10 * day}, gib}};
+    trash::Policy policy;
+    g_assert_true(trash::plan_cleanup(items, policy, now).empty());
+    policy.auto_cleanup = true;
+    g_assert_true(trash::plan_cleanup(items, policy, now) == std::vector<std::string>{"old"});
+    items[1].item.deleted_at_us = now - 30 * day;
+    g_assert_true(trash::plan_cleanup(items, policy, now).empty());
+    items[1].item.deleted_at_us = now - 40 * day;
+    policy.auto_cleanup = false;
+    policy.size_limit = true;
+    policy.max_total_bytes = 4 * gib;
+    g_assert_true(trash::plan_cleanup(items, policy, now) == std::vector<std::string>{"old"});
+    policy.auto_cleanup = true;
+    g_assert_true(trash::plan_cleanup(items, policy, now) == std::vector<std::string>{"old"});
+    items[1].item.is_protected = true;
+    g_assert_true(trash::plan_cleanup(items, policy, now) == std::vector<std::string>{"middle"});
+    items[2].item.deleted_at_us.reset();
+    policy.size_limit = false;
+    g_assert_true(trash::plan_cleanup(items, policy, now).empty());
+    policy.size_limit = true;
+    const std::vector<std::string> oldest_first{"young", "middle"};
+    g_assert_true(trash::plan_cleanup(items, policy, now) == oldest_first);
+    policy.max_total_bytes = std::numeric_limits<std::uint64_t>::max();
+    items[1].tree_bytes = policy.max_total_bytes;
+    g_assert_true(trash::plan_cleanup(items, policy, now) == oldest_first);
+}
+
+void test_policy_settings() {
+    const auto path = trash::settings_path();
+    g_assert_true(path == root + "/config/filescope/trash.ini");
+    const auto defaults = trash::load_settings();
+    g_assert_false(defaults.warning.has_value());
+    g_assert_false(defaults.settings.policy.auto_cleanup);
+    g_assert_false(defaults.settings.policy.size_limit);
+    g_assert_cmpuint(defaults.settings.policy.max_age_days, ==, 30);
+    g_assert_cmpuint(defaults.settings.policy.max_total_bytes, ==, 5ULL << 30);
+    g_assert_true(trash::save_settings(defaults.settings).ok());
+    struct stat status {};
+    g_assert_cmpint(lstat(path.c_str(), &status), ==, 0);
+    g_assert_cmpuint(status.st_mode & 0777, ==, 0600);
+
+    constexpr auto corrupt = "[policy]\nauto_cleanup=true\nmax_age_days=-3\n"
+                             "size_limit=false\nmax_total_bytes=abc\n";
+    write_file(path, corrupt);
+    const auto loaded = trash::load_settings();
+    g_assert_true(loaded.warning.has_value());
+    g_assert_true(loaded.settings.policy.auto_cleanup);
+    g_assert_false(loaded.settings.policy.size_limit);
+    g_assert_cmpuint(loaded.settings.policy.max_age_days, ==, 30);
+    g_assert_cmpuint(loaded.settings.policy.max_total_bytes, ==, 5ULL << 30);
+    auto invalid = loaded.settings;
+    invalid.policy.max_age_days = 3651;
+    const auto refused = trash::save_settings(invalid);
+    g_assert_false(refused.ok());
+    g_assert_true(refused.error().code == ErrorCode::FAILED);
+    assert_contents(path, corrupt);
+    const auto rename_failed = trash::testing::save_with_failed_rename(defaults.settings);
+    g_assert_false(rename_failed.ok());
+    g_assert_true(rename_failed.error().code == ErrorCode::IO);
+    assert_contents(path, corrupt);
+
+    write_file(path, "[policy]\nauto_cleanup=invalid\nmax_age_days=3651\n"
+                     "size_limit=true\nmax_total_bytes=17592186044417\n");
+    const auto outside = trash::load_settings();
+    g_assert_true(outside.warning.has_value());
+    g_assert_false(outside.settings.policy.auto_cleanup);
+    g_assert_true(outside.settings.policy.size_limit);
+    g_assert_cmpuint(outside.settings.policy.max_age_days, ==, 30);
+    g_assert_cmpuint(outside.settings.policy.max_total_bytes, ==, 5ULL << 30);
+    g_assert_cmpint(g_unlink(path.c_str()), ==, 0);
+}
+
+void test_trash_protection() {
+    make_trash();
+    const auto id = std::string(" [keep]%") + static_cast<char>(0xff);
+    write_file(entry(id), "protected");
+    dated_info(id, "2000-01-01T00:00:00");
+    write_file(entry("other"), "remove");
+    const auto missing = trash::set_protected("absent", true);
+    g_assert_false(missing.ok());
+    g_assert_true(missing.error().code == ErrorCode::NOT_FOUND);
+    g_assert_true(trash::set_protected(id, true).ok());
+    auto loaded = trash::load_settings();
+    g_assert_false(loaded.warning.has_value());
+    g_assert_cmpuint(loaded.settings.protected_items.size(), ==, 1);
+    g_assert_true(loaded.settings.protected_items[0].id == id);
+    g_assert_true(loaded.settings.protected_items[0].deletion_date == "2000-01-01T00:00:00");
+
+    job::JobQueue queue;
+    const auto emptied =
+        run_job(queue, [&] { return trash::empty(queue, Confirmation::CONFIRMED); });
+    g_assert_true(emptied.state == JobState::DONE);
+    g_assert_cmpuint(emptied.items.size(), ==, 2);
+    for (const auto &result : emptied.items) {
+        g_assert_false(result.error.has_value());
+        g_assert_true(result.skipped == (result.path == entry(id)));
+    }
+    g_assert_false(exists(entry("other")));
+    g_assert_true(exists(entry(id)));
+    g_assert_true(exists(info(id)));
+    const auto listed = list();
+    g_assert_true(listed.ok());
+    g_assert_cmpuint(listed.value().size(), ==, 1);
+    g_assert_true(listed.value()[0].is_protected);
+
+    const auto deleted =
+        run_job(queue, [&] { return trash::delete_items(queue, {id}, Confirmation::CONFIRMED); });
+    g_assert_true(deleted.state == JobState::DONE);
+    g_assert_false(exists(entry(id)));
+    g_assert_false(exists(info(id)));
+    write_file(entry(id), "replacement");
+    dated_info(id, "2000-01-02T00:00:00");
+    const auto replaced = list();
+    g_assert_true(replaced.ok());
+    g_assert_cmpuint(replaced.value().size(), ==, 1);
+    g_assert_false(replaced.value()[0].is_protected);
+    g_assert_true(trash::save_settings(loaded.settings).ok());
+    g_assert_true(trash::load_settings().settings.protected_items.empty());
+    g_assert_true(trash::set_protected(id, true).ok());
+    g_assert_true(trash::set_protected(id, false).ok());
+    g_assert_true(trash::load_settings().settings.protected_items.empty());
+
+    write_file(entry("no-date"), "protected without metadata");
+    g_assert_true(trash::set_protected("no-date", true).ok());
+    g_assert_true(trash::load_settings().settings.protected_items[0].deletion_date.empty());
+    const auto without_date =
+        run_job(queue, [&] { return trash::empty(queue, Confirmation::CONFIRMED); });
+    g_assert_true(without_date.state == JobState::DONE);
+    g_assert_true(exists(entry("no-date")));
+    g_assert_cmpint(g_unlink(trash::settings_path().c_str()), ==, 0);
+}
+
+void sparse_file(const std::string &path, off_t bytes) {
+    const core::UniqueFd fd(open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    g_assert_true(static_cast<bool>(fd));
+    g_assert_cmpint(ftruncate(fd.get(), bytes), ==, 0);
+}
+
+void test_cleanup() {
+    make_trash();
+    constexpr off_t kib = 1024;
+    create_dir(entry("tree"));
+    sparse_file(entry("tree") + "/a", 384 * kib);
+    create_dir(entry("tree") + "/child");
+    sparse_file(entry("tree") + "/child/b", 128 * kib);
+    dated_info("tree", "2000-01-01T00:00:00");
+    sparse_file(entry("keep"), 512 * kib);
+    dated_info("keep", "2000-01-02T00:00:00");
+    create_dir(entry("recent"));
+    sparse_file(entry("recent") + "/c", 256 * kib);
+    const auto outside = root + "/large-outside-trash";
+    sparse_file(outside, 2048 * kib);
+    g_assert_cmpint(symlink(outside.c_str(), (entry("recent") + "/link").c_str()), ==, 0);
+    dated_info("recent", "2099-01-01T00:00:00");
+    job::JobQueue queue;
+    trash::Policy policy;
+    const auto not_confirmed = trash::cleanup(queue, policy, Confirmation::NONE);
+    g_assert_false(not_confirmed.ok());
+    g_assert_true(not_confirmed.error().code == ErrorCode::NOT_CONFIRMED);
+    const auto disabled = trash::cleanup(queue, policy, Confirmation::CONFIRMED);
+    g_assert_false(disabled.ok());
+    g_assert_true(disabled.error().code == ErrorCode::FAILED);
+    policy.size_limit = true;
+    policy.max_total_bytes = 1024 * kib;
+    std::promise<void> unblock;
+    const auto blocker = queue.submit("Hold queue", [ready = unblock.get_future().share()](auto &) {
+        ready.wait();
+        return core::Result<void>{};
+    });
+    g_assert_true(blocker.ok());
+    const auto sized = run_job(queue, [&] {
+        const auto submitted = trash::cleanup(queue, policy, Confirmation::CONFIRMED);
+        g_assert_true(trash::set_protected("keep", true).ok());
+        unblock.set_value();
+        return submitted;
+    });
+    g_assert_true(sized.state == JobState::DONE);
+    g_assert_cmpuint(sized.items.size(), ==, 1);
+    g_assert_false(sized.items[0].error.has_value());
+    g_assert_false(sized.items[0].skipped);
+    g_assert_true(sized.items[0].path == entry("tree"));
+    g_assert_false(exists(entry("tree")));
+    g_assert_false(exists(info("tree")));
+
+    write_file(entry("old"), "remove");
+    dated_info("old", "2000-01-03T00:00:00");
+    write_file(entry("unknown"), "keep");
+    policy.size_limit = false;
+    policy.auto_cleanup = true;
+    const auto aged =
+        run_job(queue, [&] { return trash::cleanup(queue, policy, Confirmation::CONFIRMED); });
+    g_assert_true(aged.state == JobState::DONE);
+    g_assert_cmpuint(aged.items.size(), ==, 1);
+    g_assert_false(aged.items[0].error.has_value());
+    g_assert_true(aged.items[0].path == entry("old"));
+    g_assert_false(exists(entry("old")));
+    g_assert_false(exists(info("old")));
+    for (const auto *id : {"keep", "recent"}) {
+        g_assert_true(exists(entry(id)));
+        g_assert_true(exists(info(id)));
+    }
+    g_assert_true(exists(entry("unknown")));
+    g_assert_true(exists(outside));
+    g_assert_cmpint(g_unlink(trash::settings_path().c_str()), ==, 0);
+}
+
+void test_cancel_cleanup() {
+    make_trash();
+    write_file(entry("first"), "remove first");
+    dated_info("first", "2000-01-01T00:00:00");
+    const auto tree = entry("tree");
+    create_dir(tree);
+    dated_info("tree", "2000-01-02T00:00:00");
+    write_file(entry("last"), "remains after cancellation");
+    dated_info("last", "2000-01-03T00:00:00");
+    for (int i = 0; i < 12000; ++i) {
+        sparse_file(tree + "/" + std::to_string(i), 0);
+    }
+    const core::UniqueFd watcher(inotify_init1(IN_CLOEXEC | IN_NONBLOCK));
+    g_assert_true(static_cast<bool>(watcher));
+    g_assert_cmpint(inotify_add_watch(watcher.get(), tree.c_str(), IN_DELETE), >=, 0);
+
+    job::JobQueue queue;
+    job::JobId submitted = 0;
+    auto timeout = Glib::signal_timeout().connect(
+        [&] {
+            std::array<char, 4096> events{};
+            if (read(watcher.get(), events.data(), events.size()) <= 0) {
+                return true;
+            }
+            g_assert_true(queue.cancel(submitted));
+            return false;
+        },
+        1);
+    trash::Policy policy;
+    policy.auto_cleanup = true;
+    const auto terminal = run_job(queue, [&] {
+        const auto result = trash::cleanup(queue, policy, Confirmation::CONFIRMED);
+        g_assert_true(result.ok());
+        submitted = result.value();
+        return result;
+    });
+    timeout.disconnect();
+    g_assert_true(terminal.state == JobState::CANCELLED);
+    g_assert_true(terminal.error.value_or(core::Error{}).code == ErrorCode::CANCELLED);
+    g_assert_false(exists(entry("first")));
+    g_assert_false(exists(info("first")));
+    g_assert_true(exists(tree));
+    g_assert_true(exists(info("tree")));
+    g_assert_true(exists(entry("last")));
+    g_assert_true(exists(info("last")));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -579,5 +846,10 @@ int main(int argc, char **argv) {
     g_test_add_func("/trash/home/filter", test_filter);
     g_test_add_func("/trash/home/delete", test_delete);
     g_test_add_func("/trash/home/cancel-empty", test_cancel_empty);
+    g_test_add_func("/trash/home/plan-cleanup", test_plan_cleanup);
+    g_test_add_func("/trash/home/policy-settings", test_policy_settings);
+    g_test_add_func("/trash/home/protection", test_trash_protection);
+    g_test_add_func("/trash/home/cleanup", test_cleanup);
+    g_test_add_func("/trash/home/cancel-cleanup", test_cancel_cleanup);
     return g_test_run();
 }
