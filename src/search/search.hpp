@@ -71,8 +71,8 @@ class Searcher {
 };
 
 struct IndexLimits {
-    std::uint64_t max_body_bytes_per_file = 1u * 1024u * 1024u;
-    std::uint64_t max_total_body_bytes = 512u * 1024u * 1024u;
+    std::uint64_t max_body_bytes_per_file = std::uint64_t{1} * 1024 * 1024;
+    std::uint64_t max_total_body_bytes = std::uint64_t{512} * 1024 * 1024;
     std::uint32_t max_docs = 500000;
     std::uint32_t sync_delay_ms = 1000;
 };
