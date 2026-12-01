@@ -130,14 +130,15 @@ class TerminalPanel::Tab : public Gtk::Box {
                              }
                          }),
                          this);
-        g_signal_connect(
-            terminal, "child-exited", G_CALLBACK(+[](VteTerminal *, int status, gpointer data) {
-                const auto code = std::to_string(WIFEXITED(status) ? WEXITSTATUS(status)
-                                                                   : 128 + WTERMSIG(status));
-                static_cast<Tab *>(data)->show_result("셸이 종료됐습니다 (코드 " + code + ")",
-                                                      "종료됨 (코드 " + code + ")");
-            }),
-            this);
+        g_signal_connect(terminal, "child-exited",
+                         G_CALLBACK(+[](VteTerminal *, int status, gpointer data) {
+                             const auto code = std::to_string(
+                                 WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+                             auto &tab = *static_cast<Tab *>(data);
+                             tab.show_result("셸이 종료됐습니다 (코드 " + code + ")");
+                             tab.status_.get_accessible()->set_name("종료됨 (코드 " + code + ")");
+                         }),
+                         this);
         widget->show();
         panel_.refresh_header();
 
@@ -157,7 +158,7 @@ class TerminalPanel::Tab : public Gtk::Box {
                     if (tab) {
                         const auto message = "셸을 시작할 수 없습니다: " +
                                              Glib::filename_display_name(error->message);
-                        tab->show_result(message, message);
+                        tab->show_result(message);
                     }
                 }
             },
@@ -181,10 +182,10 @@ class TerminalPanel::Tab : public Gtk::Box {
         }
     }
 
-    void show_result(const Glib::ustring &message, const Glib::ustring &name) {
+    void show_result(const Glib::ustring &message) {
         vte_terminal_set_input_enabled(terminal, false);
         status_.set_text(message);
-        status_.get_accessible()->set_name(name);
+        status_.get_accessible()->set_name(message);
         result_.show();
     }
 
