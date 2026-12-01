@@ -1961,6 +1961,7 @@ class MainWindow::Impl : public sigc::trackable {
         search_status_->set_tooltip_text("");
         search_summary_.reset();
         indexed_result_ = false;
+        index_result_stale_ = false;
         index_pending_ = 0;
         search_index_tag_->hide();
         search_walk_->hide();
@@ -2010,7 +2011,7 @@ class MainWindow::Impl : public sigc::trackable {
               options.modified_after_ns >= options.modified_before_ns)) {
             const auto root = search_index_root();
             if (root && root->state != search::RootIndexState::SCANNING) {
-                start_index_search(options);
+                start_index_search(options, root->state == search::RootIndexState::STALE);
                 return;
             }
         }
@@ -2050,7 +2051,7 @@ class MainWindow::Impl : public sigc::trackable {
         return std::nullopt;
     }
 
-    void start_index_search(const search::Query &options) {
+    void start_index_search(const search::Query &options, bool was_stale) {
         search_active_options_ = options;
         set_search_status("");
         search_back_->set_label("취소 (Esc)");
@@ -2064,7 +2065,7 @@ class MainWindow::Impl : public sigc::trackable {
         index_->query_async({options.root, options.text, options.content, options.extensions,
                              options.show_hidden, options.min_size, options.max_size,
                              options.modified_after_ns, options.modified_before_ns, 5000},
-                            [this, generation = index_search_generation_](auto result) {
+                            [this, generation = index_search_generation_, was_stale](auto result) {
                                 if (generation != index_search_generation_) {
                                     return;
                                 }
@@ -2074,6 +2075,11 @@ class MainWindow::Impl : public sigc::trackable {
                                     return;
                                 }
                                 indexed_result_ = true;
+                                const auto root = search_index_root();
+                                index_result_stale_ =
+                                    was_stale ||
+                                    (result.value().stale &&
+                                     (!root || root->state != search::RootIndexState::LIMITED));
                                 index_pending_ = result.value().pending;
                                 search_index_tag_->show();
                                 append_search_hits(result.value().hits);
@@ -2086,6 +2092,9 @@ class MainWindow::Impl : public sigc::trackable {
 
     void update_index_banner() {
         if (indexed_result_ && search_summary_ && center_->get_visible_child_name() == "search") {
+            const auto root = search_index_root();
+            index_result_stale_ =
+                index_result_stale_ || !root || root->state == search::RootIndexState::STALE;
             show_search_summary(*search_summary_);
         }
     }
@@ -2227,12 +2236,9 @@ class MainWindow::Impl : public sigc::trackable {
         const bool content = !search_active_options_.content.empty();
         const auto skipped_content =
             content ? " · 내용 건너뜀 " + std::to_string(summary.content_skipped) : "";
-        const auto root = indexed_result_ ? search_index_root() : std::nullopt;
-        const bool stale =
-            indexed_result_ && (!root || root->state == search::RootIndexState::STALE);
         auto status = std::to_string(count) + "개 찾음";
         if (indexed_result_) {
-            if (stale) {
+            if (index_result_stale_) {
                 status += " · 색인이 오래됐을 수 있습니다 · 감시를 다시 시작하면 맞춥니다";
             }
             if (index_pending_ > 0) {
@@ -2242,7 +2248,7 @@ class MainWindow::Impl : public sigc::trackable {
             status += " · 폴더 " + std::to_string(summary.dirs_scanned) + "개 · 접근 불가 " +
                       denied + "개" + skipped_content;
         }
-        search_walk_->set_visible(stale);
+        search_walk_->set_visible(index_result_stale_);
         set_search_status(status + (summary.truncated ? " · 결과 한도 도달" : ""));
         search_details_->set_visible(content && summary.content_skipped > 0);
         std::string skipped;
@@ -5639,6 +5645,7 @@ class MainWindow::Impl : public sigc::trackable {
     std::uint64_t index_search_generation_ = 0;
     std::uint64_t index_pending_ = 0;
     bool indexed_result_ = false;
+    bool index_result_stale_ = false;
     Gtk::Label *search_index_tag_ = nullptr;
     Gtk::Button *search_walk_ = nullptr;
     std::optional<search::Summary> search_summary_;
