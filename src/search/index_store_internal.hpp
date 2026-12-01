@@ -51,8 +51,7 @@ class IndexStore {
     bool body_limited(std::int64_t root);
 
     std::optional<Doc> find(const std::string &path);
-    std::vector<std::string> existing_paths(std::int64_t root, const std::string &path,
-                                            const std::string &after);
+    std::vector<std::string> existing_paths(std::int64_t root, const std::string &after);
     std::int64_t put(std::int64_t root, const std::string &path, const core::Entry &entry,
                      bool hidden, Body state, const std::string &body);
     void erase(std::int64_t root, const std::string &path, bool subtree);

@@ -364,12 +364,10 @@ std::optional<Doc> IndexStore::find(const std::string &path) {
     return query.row() ? std::optional(query.doc()) : std::nullopt;
 }
 
-std::vector<std::string> IndexStore::existing_paths(std::int64_t root, const std::string &path,
-                                                    const std::string &after) {
+std::vector<std::string> IndexStore::existing_paths(std::int64_t root, const std::string &after) {
     auto query =
-        prepare("SELECT path FROM docs WHERE root_id=?1 AND path>?2 AND path>=?3 AND path<?4 "
-                "ORDER BY path LIMIT 500");
-    query.scope(root, path, false);
+        prepare("SELECT path FROM docs WHERE root_id=?1 AND path>?2 ORDER BY path LIMIT 500");
+    query.integer(1, root);
     query.blob(2, after);
     std::vector<std::string> result;
     while (query.row()) {

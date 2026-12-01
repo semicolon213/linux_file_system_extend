@@ -57,7 +57,9 @@ std::unique_ptr<Index> open(const Fixture &fixture, search::IndexLimits limits =
 template <typename Action> core::Status complete(Action action) {
     std::optional<core::Status> result;
     action([&](auto value) { result = std::move(value); });
-    g_assert_true(wait_until([&] { return result.has_value(); }, 5000));
+    if (!wait_until([&] { return result.has_value(); }, 5000) || !result) {
+        g_error("Index completion timed out");
+    }
     return *result;
 }
 
@@ -84,7 +86,9 @@ core::Result<IndexResult> request(Index &index, IndexQuery query) {
         g_assert_false(result.has_value());
         result = std::move(value);
     });
-    g_assert_true(wait_until([&] { return result.has_value(); }, 5000));
+    if (!wait_until([&] { return result.has_value(); }, 5000) || !result) {
+        g_error("Index query timed out");
+    }
     return std::move(*result);
 }
 

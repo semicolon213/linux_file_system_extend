@@ -244,7 +244,7 @@ class Index::Impl {
     core::Status start() {
         std::promise<core::Result<std::vector<IndexedRoot>>> open;
         auto ready = open.get_future();
-        worker_ = std::thread([this, &open] { run(open); });
+        worker_ = std::thread([this, open = std::move(open)]() mutable { run(open); });
         auto result = ready.get();
         if (!result) {
             return result.error();
@@ -943,7 +943,7 @@ class Index::Impl {
 
     bool scan_step(Root &root, Scan &scan) {
         if (scan.verify_after) {
-            const auto paths = store_.existing_paths(root.id, root.info.path, *scan.verify_after);
+            const auto paths = store_.existing_paths(root.id, *scan.verify_after);
             store_.transaction([&] {
                 for (const auto &path : paths) {
                     if (stopping_) {
