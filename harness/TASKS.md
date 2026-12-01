@@ -45,18 +45,18 @@
 | R2-F03 새 Ubuntu LTS 빌드 호환 (트레이 deprecated) | VERIFY (6b9f39a 병합, 사용자 VM 빌드 확인 대기) | 사용자 수동 점검 |
 | R2-F04 로그·집계 범위와 파일 메뉴 (사용자 결정) | VERIFY (ce62d5c 병합) | 사용자 수동 점검 |
 | R2-F05 수동 점검 결함 묶음 (취소·덮어쓰기·휴지통·갱신·번호·감시 해제) | VERIFY (ebfe104 병합) | R2-F04 |
-| R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2) | READY | R3 계약 (2026-11-30) |
-| R3-T01 R3 빌드 기반 | READY | R3 계약 |
-| R3-T02 search 조건 확장 | READY | R3 계약 |
-| R3-T03 trash 지정 위치 복원·충돌 정책 | READY | R3 계약 |
-| R3-T04 diff compare_binary | READY | R3 계약 |
-| R3-T05 his 타임라인·이름 추적·체크포인트 (DB v2) | READY (R3-T00 병합 뒤 착수) | R3-T00 |
-| R3-T06 disk | READY (R3-T01 병합 뒤 착수) | R3-T01 |
-| R3-T07 pre | READY (R3-T01 병합 뒤 착수) | R3-T01 |
-| R3-T08 dev | READY (R3-T01 병합 뒤 착수) | R3-T01 |
-| R3-T09 ui 검색·휴지통·이력 화면 | READY | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
-| R3-T10 ui 디스크 화면 | READY | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
-| R3-T11 ui 미리보기·개발 도구 화면 | READY | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2) | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 (2026-11-30) |
+| R3-T01 R3 빌드 기반 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
+| R3-T02 search 조건 확장 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
+| R3-T03 trash 지정 위치 복원·충돌 정책 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
+| R3-T04 diff compare_binary | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
+| R3-T05 his 타임라인·이름 추적·체크포인트 (DB v2) | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T00 |
+| R3-T06 disk | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T01 |
+| R3-T07 pre | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T01 |
+| R3-T08 dev | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T01 |
+| R3-T09 ui 검색·휴지통·이력 화면 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T10 ui 디스크 화면 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T11 ui 미리보기·개발 도구 화면 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T12 libarchive·GtkSourceView (선택) | 대체됨 → R4-B (R4-T10~T12) | - |
 | R4-T00 R4-A 빌드 기반 (automation 모듈, search SQLite 허용) | READY | R4 계약 (2026-12-01) |
 | R4-T01 search 색인·FTS5·이벤트 동기화 | READY (병합은 R4-T00 뒤) | R4 계약 |
@@ -66,7 +66,7 @@
 | R4-T05 automation 정리 규칙 | READY (병합은 R4-T00 뒤) | R4 계약 |
 | R4-T06 ui 색인 검색·스냅샷·휴지통 정책 화면 | BLOCKED (선행 모듈) | R4-T01, R4-T02, R4-T03, R3-T11 병합, R4 화면 시안(2026-12-01 추천안 채택, 이 계약 커밋) |
 | R4-T07 ui 파티션·중복·정리 규칙 화면 | BLOCKED (선행 모듈) | R4-T04, R4-T05, R4-T06, R4 화면 시안(2026-12-01 추천안 채택) |
-| R4-T10 R4-B 선택 의존성 빌드 기반 | BLOCKED (패키지 설치) | 사용자 apt 설치 확인 |
+| R4-T10 R4-B 선택 의존성 빌드 기반 | READY (WSL 패키지 설치 확인 2026-12-01) | 사용자 apt 설치 확인 |
 | R4-T11 arc (libarchive) | BLOCKED (패키지 설치) | R4-T10 |
 | R4-T12 ui 압축 탐색·문서 비교·코드 강조·PDF | BLOCKED (패키지 설치) | R4-T10, R4-T11, R4-T07 |
 | R4-T13 ui 내장 터미널 | BLOCKED (패키지 설치) | R4-T10, R4-T12 |
