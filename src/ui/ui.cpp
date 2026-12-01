@@ -718,6 +718,7 @@ class MainWindow::Impl : public sigc::trackable {
         Gtk::MenuItem *blank_paste = nullptr;
         Gtk::MenuItem *watch_action = nullptr;
         Gtk::MenuItem *checkpoint_action = nullptr;
+        Gtk::MenuItem *snapshot_action = nullptr;
         Gtk::MenuItem *blank_checkpoint_action = nullptr;
         Gtk::MenuItem *git_log_action = nullptr;
         Gtk::Menu *row_editors = nullptr;
@@ -962,7 +963,14 @@ class MainWindow::Impl : public sigc::trackable {
                 create_checkpoint(selected_folder(*tab).value_or(tab->history.current()));
             }
         });
-        create_menu->signal_map().connect([this, &checkpoint] {
+        auto &snapshot = append_menu_action(*create_menu, "스냅샷 만들기…", [this] {
+            if (auto *tab = current_tab()) {
+                create_snapshot(selected_folder(*tab).value_or(tab->history.current()));
+            }
+        });
+        create_menu->signal_map().connect([this, &checkpoint, &snapshot] {
+            snapshot.set_sensitive(history_ && history_->state() != his::State::DISABLED &&
+                                   center_->get_visible_child_name() == "folders" && current_tab());
             if (auto *tab = current_tab()) {
                 checkpoint.set_sensitive(
                     watched_root(selected_folder(*tab).value_or(tab->history.current()))
@@ -3451,6 +3459,11 @@ class MainWindow::Impl : public sigc::trackable {
         panel_->create_checkpoint(folder);
     }
 
+    void create_snapshot(const std::string &folder) {
+        panel_toggle_->set_active(true);
+        panel_->create_snapshot(folder);
+    }
+
     void popup_file_menu(Tab &tab, bool on_row, const GdkEvent *event = nullptr) {
         tab.row_paste->set_sensitive(!clipboard_.empty());
         tab.blank_paste->set_sensitive(!clipboard_.empty());
@@ -3461,6 +3474,8 @@ class MainWindow::Impl : public sigc::trackable {
         auto &menu = on_row ? *tab.menu : *tab.blank_menu;
         const auto folder = selected_folder(tab);
         tab.checkpoint_action->set_visible(folder.has_value());
+        tab.snapshot_action->set_visible(folder.has_value());
+        tab.snapshot_action->set_sensitive(history_ && history_->state() != his::State::DISABLED);
         tab.checkpoint_action->set_sensitive(folder && watched_root(*folder).has_value());
         tab.blank_checkpoint_action->set_sensitive(watched_root(tab.history.current()).has_value());
         const auto paths = selected_paths();
@@ -3523,6 +3538,11 @@ class MainWindow::Impl : public sigc::trackable {
             }
         });
         tab.checkpoint_action->set_tooltip_text("감시 중인 폴더에서만 만들 수 있습니다");
+        tab.snapshot_action = &append_menu_action(menu, "스냅샷 만들기…", [this, &tab] {
+            if (const auto folder = selected_folder(tab)) {
+                create_snapshot(*folder);
+            }
+        });
         menu.attach_to_widget(*tab.tree);
         menu.show_all();
 

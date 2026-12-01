@@ -48,6 +48,7 @@ class ChangePanel final : public Gtk::Box {
     void version_added(const his::Version &version);
     bool cancel_confirmation();
     void create_checkpoint(const std::string &folder);
+    void create_snapshot(const std::string &folder);
     void open_text(const std::string &path, bool edit);
     bool text_key(GdkEventKey *event);
     bool finish_text_job(job::JobId id, const std::optional<core::Error> &error);
