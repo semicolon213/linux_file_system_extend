@@ -17,17 +17,27 @@ using filescope::core::ErrorCode;
 
 void test_usage() {
     const filescope::test::TestEnvironment env;
-    struct statvfs expected {};
-    g_assert_cmpint(statvfs(env.root().c_str(), &expected), ==, 0);
+    struct statvfs before {};
+    struct statvfs after {};
+    g_assert_cmpint(statvfs(env.root().c_str(), &before), ==, 0);
     const auto result = disk::usage(env.root());
     g_assert_true(result.ok());
+    g_assert_cmpint(statvfs(env.root().c_str(), &after), ==, 0);
     const auto &usage = result.value();
-    g_assert_cmpuint(usage.total_bytes, ==, expected.f_blocks * expected.f_frsize);
-    g_assert_cmpuint(usage.free_bytes, ==, expected.f_bfree * expected.f_frsize);
-    g_assert_cmpuint(usage.available_bytes, ==, expected.f_bavail * expected.f_frsize);
-    g_assert_cmpuint(usage.total_inodes, ==, expected.f_files);
-    g_assert_cmpuint(usage.free_inodes, ==, expected.f_favail);
-    g_assert_cmpint(usage.read_only, ==, (expected.f_flag & ST_RDONLY) != 0);
+    const auto within = [](std::uint64_t value, std::uint64_t first, std::uint64_t second) {
+        const auto low = std::min(first, second);
+        const auto high = std::max(first, second);
+        return value >= low && value <= high;
+    };
+    g_assert_true(within(usage.total_bytes, before.f_blocks * before.f_frsize,
+                         after.f_blocks * after.f_frsize));
+    g_assert_true(
+        within(usage.free_bytes, before.f_bfree * before.f_frsize, after.f_bfree * after.f_frsize));
+    g_assert_true(within(usage.available_bytes, before.f_bavail * before.f_frsize,
+                         after.f_bavail * after.f_frsize));
+    g_assert_true(within(usage.total_inodes, before.f_files, after.f_files));
+    g_assert_true(within(usage.free_inodes, before.f_favail, after.f_favail));
+    g_assert_cmpint(usage.read_only, ==, (after.f_flag & ST_RDONLY) != 0);
     g_assert_cmpuint(usage.available_bytes, <=, usage.free_bytes);
     g_assert_cmpuint(usage.free_bytes, <=, usage.total_bytes);
     g_assert_true(disk::usage("relative").error().code == ErrorCode::INVALID_PATH);
@@ -48,6 +58,31 @@ void test_start_validation() {
     g_assert_false(analyzer.start({env.root(), disk::Metric::LOGICAL, true, 0}).ok());
     g_assert_false(analyzer.start({env.root(), disk::Metric::LOGICAL, true, 1001}).ok());
     g_assert_false(analyzer.cancel(0));
+}
+
+void test_empty_hardlink_once() {
+    const filescope::test::TestEnvironment env;
+    const auto first = env.root() + "/empty-a";
+    const auto second = env.root() + "/empty-b";
+    std::ofstream empty(first);
+    empty.close();
+    g_assert_true(static_cast<bool>(empty));
+    g_assert_cmpint(link(first.c_str(), second.c_str()), ==, 0);
+    disk::Analyzer analyzer;
+    std::optional<disk::Report> report;
+    analyzer.signal_done().connect([&](auto, const auto &result) {
+        g_assert_true(result.ok());
+        report = result.value();
+    });
+    g_assert_true(analyzer.start({env.root()}).ok());
+    g_assert_true(filescope::test::wait_until([&] { return report.has_value(); }, 1000));
+    if (!report) {
+        g_assert_not_reached();
+    }
+    g_assert_cmpuint(report->empty_files_count, ==, 1);
+    g_assert_cmpuint(report->empty_files.size(), ==, 1);
+    g_assert_true(report->empty_files[0] == first || report->empty_files[0] == second);
+    g_assert_cmpuint(report->hardlinks_deduplicated, ==, 1);
 }
 
 double area(const disk::TreemapRect &rect) { return rect.width * rect.height; }
@@ -113,6 +148,7 @@ int main(int argc, char **argv) {
     Glib::init();
     g_test_add_func("/disk/usage", test_usage);
     g_test_add_func("/disk/start_validation", test_start_validation);
+    g_test_add_func("/disk/empty_hardlink_once", test_empty_hardlink_once);
     g_test_add_func("/disk/treemap", test_treemap);
     return g_test_run();
 }
