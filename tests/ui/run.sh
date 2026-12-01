@@ -35,6 +35,7 @@ case "${2:-}" in
     r4-partition) run_suite r4_partition_interaction "$1" ;;
     r4-duplicate) run_suite r4_duplicate_interaction "$1" ;;
     r4-organize) run_suite r4_organize_interaction "$1" ;;
+    r4-preview) run_suite r4_preview_interaction "$1" ;;
     *)
         run_suite interaction "$1"
         run_suite history_interaction "$1"
@@ -53,5 +54,6 @@ case "${2:-}" in
         run_suite r4_partition_interaction "$1"
         run_suite r4_duplicate_interaction "$1"
         run_suite r4_organize_interaction "$1"
+        run_suite r4_preview_interaction "$1"
         ;;
 esac
