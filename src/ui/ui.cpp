@@ -217,8 +217,8 @@ entry.fs-invalid, .fs-search-conditions entry.fs-invalid { border-color: @fs_ink
 .fs-preview-notice { font-size: 12px; color: @fs_dim; }
 .fs-hex-error { border-color: @fs_ink; }
 .fs-preview-csv header button { min-height: 24px; color: @fs_dim; }
-.fs-preview-csv.view, .fs-change-diff { font-size: 13px; }
-.fs-quick-look .fs-change-diff { font-size: 12px; }
+.fs-preview-csv.view { font-size: 13px; }
+.fs-preview-code { font-size: 12px; }
 .fs-quick-look button.fs-quick-close { min-width: 28px; }
 button.fs-git-branch { min-height: 26px; font-family: monospace; font-size: 12px; }
 .fs-git-project { min-height: 22px; color: @fs_dim; border: 1px solid @fs_line; border-radius: 4px; padding: 0 4px; font-size: 12px; }
@@ -2799,7 +2799,7 @@ class MainWindow::Impl : public sigc::trackable {
         chart_ = Gtk::make_managed<CandleChart>(dash_);
         chart_page->pack_start(*chart_, true, true);
         bottom_stack_->add(*chart_page, "chart", "변경량 · 1분봉");
-        git_->build_log(*bottom_stack_);
+        git_->build_log(*bottom_stack_, *bottom_switcher_);
         const char *preview = g_getenv("FILESCOPE_UI_PREVIEW");
         if (preview != nullptr && std::string(preview) == "chart") {
             window_.signal_map().connect([this] { bottom_stack_->set_visible_child("chart"); });
@@ -3197,7 +3197,7 @@ class MainWindow::Impl : public sigc::trackable {
         tab.blank_checkpoint_action->set_sensitive(watched_root(tab.history.current()).has_value());
         const auto paths = selected_paths();
         const bool one = on_row && paths.size() == 1;
-        tab.git_log_action->set_visible(one && git_->contains(paths.front()));
+        tab.git_log_action->set_visible(one && !folder && git_->contains(paths.front()));
         tab.git_log_action->set_sensitive(git_->has_git());
         if (on_row) {
             tab.row_editors->get_attach_widget()->set_sensitive(one);

@@ -78,7 +78,7 @@ Content image_content(const std::string &path, std::uint64_t size, GCancellable 
     if (width > kImageSide || height > kImageSide) {
         return message("이미지가 커서 미리 보지 않습니다", facts, true, "이미지");
     }
-    if (width <= 0 || height <= 0) {
+    if (!format || width <= 0 || height <= 0) {
         return message("이미지를 읽을 수 없습니다", "이미지 머리글을 읽을 수 없습니다", false,
                        "이미지");
     }
@@ -198,9 +198,6 @@ Content read_content(const std::string &path, bool directory, bool deleted,
         } else {
             if (data.file_size > kReadLimit) {
                 return message("미리보기 한도(4 MiB)를 넘는 파일입니다", {}, true, "텍스트");
-            }
-            if (sample.empty()) {
-                return message("빈 파일입니다", {}, false, "텍스트");
             }
             content.view = View::TEXT;
             content.mode = "텍스트";
@@ -417,7 +414,11 @@ class Preview::Impl final {
                 show_text_();
                 return;
             }
-            draw_code(true);
+            if (content_.text.empty()) {
+                label("빈 파일입니다", "fs-empty-title");
+            } else {
+                draw_code(true);
+            }
             break;
         case View::IMAGE:
             render_image();
@@ -596,6 +597,7 @@ class Preview::Impl final {
         code->set_monospace(true);
         code->get_buffer()->set_text(content_.text);
         code->get_style_context()->add_class("fs-change-diff");
+        code->get_style_context()->add_class("fs-preview-code");
         name(*code, text ? "파일 내용" : "HEX");
         scroll->add(*code);
         body_.pack_start(*scroll);

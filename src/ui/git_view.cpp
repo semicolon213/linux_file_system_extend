@@ -180,8 +180,9 @@ class GitView::Impl final {
         bar.pack_end(*status_, false, false);
     }
 
-    void build_log(Gtk::Stack &stack) {
+    void build_log(Gtk::Stack &stack, Gtk::StackSwitcher &switcher) {
         stack_ = &stack;
+        switcher_ = &switcher;
         log_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
         log_->set_no_show_all(true);
         accessible(*log_, "Git 로그");
@@ -400,14 +401,17 @@ class GitView::Impl final {
         owner.render_header();
         if (owner.detected()) {
             owner.log_->show();
+            owner.log_->set_sensitive(owner.has_git());
+            for (auto *child : owner.switcher_->get_children()) {
+                if (child->get_accessible()->get_name() == "Git 로그") {
+                    child->set_sensitive(owner.has_git());
+                    break;
+                }
+            }
             if (!owner.has_git()) {
                 owner.set_status("git이 설치되어 있지 않습니다");
                 owner.log_label("git이 설치되어 있지 않습니다", "fs-dim");
-                if (auto *tab = owner.stack_->get_child_by_name("git")) {
-                    tab->set_sensitive(false);
-                }
             } else {
-                owner.log_->set_sensitive(true);
                 if (owner.manual()) {
                     owner.set_status("Git 상태: 수동");
                 } else {
@@ -531,7 +535,7 @@ class GitView::Impl final {
         const auto names = project_names();
         button_->get_accessible()->set_description(names.empty() ? "" : "프로젝트: " + names);
         erase_children(*projects_);
-        projects_->set_visible((!compact_ || !detected()) && !names.empty());
+        projects_->set_visible(!compact_ && !names.empty());
         for (const auto project : probe_.projects) {
             auto *chip =
                 Gtk::make_managed<Gtk::Label>(kProjects.at(static_cast<std::size_t>(project)));
@@ -551,7 +555,7 @@ class GitView::Impl final {
         menu_->append(*Gtk::make_managed<Gtk::SeparatorMenuItem>());
         auto *item = Gtk::make_managed<Gtk::MenuItem>("편집기로 열기");
         auto *editors = Gtk::make_managed<Gtk::Menu>();
-        fill_editors(*editors, probe_.root);
+        fill_editors(*editors, folder_);
         item->set_submenu(*editors);
         menu_->append(*item);
         menu_->append(*Gtk::make_managed<Gtk::SeparatorMenuItem>());
@@ -662,6 +666,7 @@ class GitView::Impl final {
     Gtk::Label *status_ = nullptr;
     Gtk::Box *log_ = nullptr;
     Gtk::Stack *stack_ = nullptr;
+    Gtk::StackSwitcher *switcher_ = nullptr;
     sigc::connection resize_;
     sigc::connection log_visibility_;
     sigc::connection refresh_;
@@ -683,7 +688,9 @@ GitView::GitView(Gtk::Window &window, Notify notify, Changed changed)
     : impl_(std::make_unique<Impl>(window, std::move(notify), std::move(changed))) {}
 GitView::~GitView() = default;
 void GitView::build_header(Gtk::Box &header) { impl_->build_header(header); }
-void GitView::build_log(Gtk::Stack &stack) { impl_->build_log(stack); }
+void GitView::build_log(Gtk::Stack &stack, Gtk::StackSwitcher &switcher) {
+    impl_->build_log(stack, switcher);
+}
 void GitView::build_status(Gtk::Box &bar) { impl_->build_status(bar); }
 void GitView::enter(const std::string &folder) { impl_->enter(folder); }
 void GitView::stop() { impl_->stop(); }

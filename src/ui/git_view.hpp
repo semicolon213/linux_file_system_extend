@@ -25,7 +25,7 @@ class GitView final {
     GitView(Gtk::Window &window, Notify notify, Changed changed);
     ~GitView();
     void build_header(Gtk::Box &header);
-    void build_log(Gtk::Stack &stack);
+    void build_log(Gtk::Stack &stack, Gtk::StackSwitcher &switcher);
     void build_status(Gtk::Box &bar);
     void enter(const std::string &folder);
     void stop();
