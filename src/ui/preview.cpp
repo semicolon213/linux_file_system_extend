@@ -220,6 +220,10 @@ Content read_content(const std::string &path, bool directory, bool deleted,
     content.text = hex.value();
     if (csv) {
         content.detail = "텍스트가 아니어서 HEX로 보입니다";
+    } else if (extension == ".txt") {
+        content.detail =
+            data.file_size > kReadLimit ? "텍스트 미리보기 한도(4 MiB)" : "텍스트로 열 수 없음";
+        content.open = true;
     }
     return content;
 }
@@ -236,14 +240,61 @@ void name(Gtk::Widget &widget, const Glib::ustring &value) {
 
 } // namespace
 
+void enable_preview_line_numbers(Gtk::TextView &editor) {
+    editor.set_border_window_size(Gtk::TEXT_WINDOW_LEFT, 38);
+    editor.signal_draw().connect(
+        [&editor](const Cairo::RefPtr<Cairo::Context> &cr) {
+            const auto gutter = editor.get_window(Gtk::TEXT_WINDOW_LEFT);
+            if (!gutter || !gtk_cairo_should_draw_window(cr->cobj(), gutter->gobj())) {
+                return false;
+            }
+            cr->save();
+            gtk_cairo_transform_to_window(cr->cobj(), GTK_WIDGET(editor.gobj()), gutter->gobj());
+            const auto style = editor.get_style_context();
+            Gdk::RGBA color;
+            if (style->lookup_color("fs_bg", color)) {
+                cr->set_source_rgba(color.get_red(), color.get_green(), color.get_blue(),
+                                    color.get_alpha());
+                cr->rectangle(0, 0, 38, editor.get_allocated_height());
+                cr->fill();
+            }
+            if (!style->lookup_color("fs_dim", color)) {
+                color = style->get_color(Gtk::STATE_FLAG_NORMAL);
+            }
+            cr->set_source_rgba(color.get_red(), color.get_green(), color.get_blue(),
+                                color.get_alpha());
+            Gdk::Rectangle visible;
+            editor.get_visible_rect(visible);
+            Gtk::TextBuffer::iterator line;
+            int y = 0;
+            editor.get_line_at_y(line, visible.get_y(), y);
+            auto layout = editor.create_pango_layout("");
+            do {
+                layout->set_text(std::to_string(line.get_line() + 1));
+                int width = 0, height = 0;
+                layout->get_pixel_size(width, height);
+                int line_height = 0, window_x = 0, window_y = 0;
+                editor.get_line_yrange(line, y, line_height);
+                editor.buffer_to_window_coords(Gtk::TEXT_WINDOW_LEFT, 0, y, window_x, window_y);
+                cr->move_to(34 - width, window_y + (line_height - height) / 2.0);
+                layout->show_in_cairo_context(cr);
+            } while (y < visible.get_y() + visible.get_height() && line.forward_line());
+            cr->restore();
+            return false;
+        },
+        true);
+}
+
 class Preview::Impl final {
   public:
     Impl(Gtk::Box &box, Action open_default, Action show_text)
         : box_(box), open_default_(std::move(open_default)), show_text_(std::move(show_text)) {
         box_.pack_start(mode_, false, false);
         mode_.pack_start(view_, false, false);
-        mode_.pack_start(detail_, false, false);
+        mode_.pack_start(detail_, true, true);
         mode_.pack_start(header_, false, false);
+        detail_.set_xalign(0);
+        detail_.set_line_wrap(true);
         view_.get_style_context()->add_class("fs-preview-mode");
         detail_.get_style_context()->add_class("fs-dim");
         header_.set_active(true);
@@ -403,11 +454,6 @@ class Preview::Impl final {
             if (!content_.detail.empty()) {
                 label(content_.detail, "fs-change-path");
             }
-            if (content_.open) {
-                auto *open = Gtk::make_managed<Gtk::Button>("기본 프로그램으로 열기");
-                open->signal_clicked().connect(open_default_);
-                body_.pack_start(*open, false, false);
-            }
             break;
         case View::TEXT:
             if (show_text_) {
@@ -429,6 +475,11 @@ class Preview::Impl final {
         case View::HEX:
             render_hex();
             break;
+        }
+        if (content_.open && (content_.view != View::HEX || show_text_)) {
+            auto *open = Gtk::make_managed<Gtk::Button>("기본 프로그램으로 열기");
+            open->signal_clicked().connect(open_default_);
+            body_.pack_start(*open, false, false);
         }
         body_.show_all();
     }
@@ -598,6 +649,9 @@ class Preview::Impl final {
         code->get_buffer()->set_text(content_.text);
         code->get_style_context()->add_class("fs-change-diff");
         code->get_style_context()->add_class("fs-preview-code");
+        if (text) {
+            enable_preview_line_numbers(*code);
+        }
         name(*code, text ? "파일 내용" : "HEX");
         scroll->add(*code);
         body_.pack_start(*scroll);

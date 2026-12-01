@@ -2,6 +2,7 @@
 
 #include <giomm/cancellable.h>
 #include <gtkmm/box.h>
+#include <gtkmm/textview.h>
 
 #include <cstdint>
 #include <functional>
@@ -9,6 +10,8 @@
 #include <string>
 
 namespace filescope::ui {
+
+void enable_preview_line_numbers(Gtk::TextView &editor);
 
 class Preview final : public Gtk::Box {
   public:

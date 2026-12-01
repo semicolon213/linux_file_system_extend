@@ -710,8 +710,7 @@ class ChangePanel::Impl : public sigc::trackable {
         text_editor_->get_style_context()->add_class("fs-change-diff");
         text_editor_->set_monospace(true);
         text_editor_->set_editable(false);
-        text_editor_->set_border_window_size(Gtk::TEXT_WINDOW_LEFT, 38);
-        text_editor_->signal_draw().connect(sigc::mem_fun(*this, &Impl::draw_line_numbers), true);
+        enable_preview_line_numbers(*text_editor_);
         text_editor_->get_buffer()->signal_modified_changed().connect([this] {
             if (showing_text() && text_editing_) {
                 update_text_mode();
@@ -733,47 +732,6 @@ class ChangePanel::Impl : public sigc::trackable {
                                           text_confirmation_, text_scroll_}) {
             widget->set_no_show_all(true);
         }
-    }
-
-    bool draw_line_numbers(const Cairo::RefPtr<Cairo::Context> &cr) {
-        const auto gutter = text_editor_->get_window(Gtk::TEXT_WINDOW_LEFT);
-        if (!gutter || !gtk_cairo_should_draw_window(cr->cobj(), gutter->gobj())) {
-            return false;
-        }
-        cr->save();
-        gtk_cairo_transform_to_window(cr->cobj(), GTK_WIDGET(text_editor_->gobj()), gutter->gobj());
-        const auto style = text_editor_->get_style_context();
-        Gdk::RGBA color;
-        if (style->lookup_color("fs_bg", color)) {
-            cr->set_source_rgba(color.get_red(), color.get_green(), color.get_blue(),
-                                color.get_alpha());
-            cr->rectangle(0, 0, 38, text_editor_->get_allocated_height());
-            cr->fill();
-        }
-        if (!style->lookup_color("fs_dim", color)) {
-            color = style->get_color(Gtk::STATE_FLAG_NORMAL);
-        }
-        cr->set_source_rgba(color.get_red(), color.get_green(), color.get_blue(),
-                            color.get_alpha());
-        Gdk::Rectangle visible;
-        text_editor_->get_visible_rect(visible);
-        Gtk::TextBuffer::iterator line;
-        int y = 0;
-        text_editor_->get_line_at_y(line, visible.get_y(), y);
-        auto layout = text_editor_->create_pango_layout("");
-        do {
-            const auto value = std::to_string(line.get_line() + 1);
-            layout->set_text(value);
-            int width = 0, height = 0;
-            layout->get_pixel_size(width, height);
-            int line_height = 0, window_x = 0, window_y = 0;
-            text_editor_->get_line_yrange(line, y, line_height);
-            text_editor_->buffer_to_window_coords(Gtk::TEXT_WINDOW_LEFT, 0, y, window_x, window_y);
-            cr->move_to(34 - width, window_y + (line_height - height) / 2.0);
-            layout->show_in_cairo_context(cr);
-        } while (y < visible.get_y() + visible.get_height() && line.forward_line());
-        cr->restore();
-        return false;
     }
 
     void read_text(bool edit) {
