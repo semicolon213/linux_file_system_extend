@@ -1,0 +1,19 @@
+27 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw
+29 27 8:2 /team\040files /mnt/team\040files nosuid,ro shared:4 master:1 - ext4 /dev/sda2 rw
+30 27 8:2 /team\040files /mnt/bind rw shared:5 - ext4 /dev/sda2 rw
+31 27 0:31 / /r4t04/ssh rw - fuse.sshfs user@host:/team\040files rw
+32 27 0:32 / /r4t04/nfs rw - nfs4 host:/share rw
+33 27 8:9 / /r4t04/ntfs rw - fuseblk /dev/sda9 rw
+34 27 0:34 / /tmp rw - tmpfs tmpfs rw
+35 27 0:35 / /dev/shm rw - tmpfs tmpfs rw
+36 27 0:36 / /r4t04/other-tmp ro - tmpfs tmpfs rw
+37 27 0:37 / /proc rw - proc proc rw
+38 27 0:38 / /sys rw - sysfs sysfs rw
+39 27 0:39 /a\011b /r4t04/esc\134apes\012line rw - fuse.example\040name host:/a\011b rw
+bad line
+40 27 8:2 / /empty-options  - ext4 /dev/sda2 rw
+41 27 8:2 / /missing-separator rw ext4 /dev/sda2 rw
+42 27 8:x / /bad-device rw - ext4 /dev/sda2 rw
+43 27 8:2 / /bad\04xescape rw - ext4 /dev/sda2 rw
+44 27 8:2 / /missing-super rw - ext4 /dev/sda2
+4294967296 27 8:2 / /overflow rw - ext4 /dev/sda2 rw
