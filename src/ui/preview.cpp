@@ -492,16 +492,22 @@ class Preview::Impl final {
         name(*well,
              "이미지 미리보기: " + presentation::display_path(Glib::path_get_basename(path_)) +
                  ", " + std::to_string(width) + "×" + std::to_string(height));
-        well->signal_draw().connect([well, image, width,
-                                     height](const Cairo::RefPtr<Cairo::Context> &cr) {
+        well->signal_draw().connect([well, image, width, height, fitted = image](
+                                        const Cairo::RefPtr<Cairo::Context> &cr) mutable {
             const auto w = well->get_allocated_width();
             const auto h = well->get_allocated_height();
             const auto ratio =
                 std::min({1.0, static_cast<double>(w) / width, static_cast<double>(h) / height});
+            const int fitted_width = std::max(1, static_cast<int>(width * ratio));
+            const int fitted_height = std::max(1, static_cast<int>(height * ratio));
+            if (fitted->get_width() != fitted_width || fitted->get_height() != fitted_height) {
+                fitted = ratio == 1.0 ? image
+                                      : image->scale_simple(fitted_width, fitted_height,
+                                                            Gdk::INTERP_BILINEAR);
+            }
             gtk_render_background(well->get_style_context()->gobj(), cr->cobj(), 0, 0, w, h);
-            cr->translate((w - width * ratio) / 2, (h - height * ratio) / 2);
-            cr->scale(ratio, ratio);
-            Gdk::Cairo::set_source_pixbuf(cr, image, 0, 0);
+            Gdk::Cairo::set_source_pixbuf(cr, fitted, (w - fitted_width) / 2.0,
+                                          (h - fitted_height) / 2.0);
             cr->paint();
             return true;
         });

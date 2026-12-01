@@ -1,5 +1,8 @@
 """Drive rename history, folder pagination, checkpoints and binary comparison."""
+from contextlib import closing
+import os
 from pathlib import Path
+import sqlite3
 import sys
 
 from history_interaction import diff_text, label, select_file
@@ -32,6 +35,12 @@ def exercise(app, home):
          lambda: renamed.read_text() == "original notes\n")
     assert not note.exists()
 
+    # Folder history freezes its contents when opened. The scan follows readdir order.
+    database = Path(os.environ["XDG_DATA_HOME"]) / "filescope/history.db"
+    with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as history:
+        wait("folder baseline has all 501 files", lambda: history.execute(
+            "SELECT count(*) FROM versions WHERE CAST(path AS TEXT) GLOB ? AND number = 1",
+            (str(home / "project" / "entry-*.txt"),)).fetchone()[0] == 501, timeout=30)
     select_file(app, "project")
     click(find(app, "폴더 이력"))
     folder = find(app, "폴더 이력 타임라인")

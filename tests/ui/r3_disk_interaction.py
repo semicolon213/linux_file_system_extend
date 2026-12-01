@@ -72,19 +72,22 @@ def exercise(app, root, large):
     match = re.fullmatch(r"디스크 사용량: 전체 .+ 중 (.+) 사용, (.+) 사용 가능", usage)
     assert match, usage
     amounts = []
+    rounding_error = 0
     for shown, counts in zip(match.groups(), (
             (before.f_blocks - before.f_bfree, after.f_blocks - after.f_bfree),
             (before.f_bavail, after.f_bavail))):
         units = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3}
         amount, unit = shown.split()
-        rounded = float(amount) * units[unit]
+        rounded = round(float(amount) * units[unit])
         amounts.append(rounded)
+        half_step = units[unit] // 20
+        rounding_error += half_step
         # Other processes share the tmpfs and can change its free blocks between reads.
-        tolerance = units[unit] / 20 + 4 * 1024**2
+        tolerance = half_step + 4 * 1024**2
         assert min(counts) * before.f_frsize - tolerance <= rounded <= (
             max(counts) * before.f_frsize + tolerance), (usage, counts, before.f_frsize)
     volume = (before.f_blocks - before.f_bfree + before.f_bavail) * before.f_frsize
-    assert abs(sum(amounts) - volume) < 100_000, (usage, volume)
+    assert abs(sum(amounts) - volume) <= rounding_error, (usage, volume)
     action(app, "분석 시작")
     title = summary(app, 5, 5)
     assert f" · 논리 {size(17_411)} · " in title, title

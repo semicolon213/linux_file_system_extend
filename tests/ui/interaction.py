@@ -340,7 +340,19 @@ def exercise(app, home, fixture):
     wait("external file triggers the second reload", lambda: model.get_n_rows() == 402)
     assert model.get_selected_rows() == [401], model.get_selected_rows()
     assert last.get_state_set().contains(Atspi.StateType.SELECTED), last.get_name()
-    print("PASS unwatched refresh preserves scroll position, selection and keyboard cursor", flush=True)
+    (scroll_folder / "item-399").unlink()
+    (scroll_folder / "item-398").unlink()
+    (scroll_folder / "aac-reload-marker").touch()
+    file("aac-reload-marker")
+    assert row(table, "item-398") is None
+    retained = row(table, "item-399")
+    assert retained and retained.get_state_set().contains(Atspi.StateType.SELECTED)
+    assert table.get_selection_iface().clear_selection()
+    (scroll_folder / "aad-reload-marker").touch()
+    file("aad-reload-marker")
+    assert row(table, "item-399") is None
+    print("PASS unwatched refresh preserves scroll, cursor and selected rows missing on disk",
+          flush=True)
 
     navigate(fixture / "job-origin")
     select("job-source")

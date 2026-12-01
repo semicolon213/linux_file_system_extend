@@ -3455,14 +3455,17 @@ class MainWindow::Impl : public sigc::trackable {
         const double scroll_offset = adjustment->get_value();
         if (background) {
             tab->selection_changed.block();
+            const auto selection = tab->tree->get_selection();
             std::unordered_set<std::string> present;
             present.reserve(result.value().size());
             for (const auto &entry : result.value()) {
                 present.insert(core::path_join(tab->history.current(), entry.name));
             }
             for (auto iter = tab->rows.begin(); iter != tab->rows.end();) {
-                if (present.count(iter->first) == 0U) {
-                    tab->model->erase(iter->second);
+                const auto &row = iter->second;
+                if (present.count(iter->first) == 0U && !(*row)[file_columns_.deleted] &&
+                    !selection->is_selected(row)) {
+                    tab->model->erase(row);
                     iter = tab->rows.erase(iter);
                 } else {
                     ++iter;
@@ -3513,8 +3516,9 @@ class MainWindow::Impl : public sigc::trackable {
                 update_panel_target(*tab);
             }
         }
-        tab->state->set_visible_child(entries.empty() ? "empty" : "list");
-        if (background && !entries.empty() && !tab->pending_selection && !tab->pending_change) {
+        const bool empty = tab->model->children().empty();
+        tab->state->set_visible_child(empty ? "empty" : "list");
+        if (background && !empty && !tab->pending_selection && !tab->pending_change) {
             // shortcut: GTK may validate inserted rows across frames, use a layout completion
             // notification if GTK exposes one.
             tab->scroll_restore = Glib::signal_timeout().connect(
@@ -3818,7 +3822,7 @@ class MainWindow::Impl : public sigc::trackable {
         }
         const auto rows = tab->tree->get_selection()->get_selected_rows();
         if (rows.empty()) {
-            close_quick_look(true);
+            close_quick_look(false);
             return false;
         }
         Gtk::TreeModel::Path cursor;
@@ -3831,7 +3835,7 @@ class MainWindow::Impl : public sigc::trackable {
         }
         const auto row = tab->model->get_iter(cursor);
         if (!row) {
-            close_quick_look(true);
+            close_quick_look(false);
             return false;
         }
         const std::string path = (*row)[file_columns_.path];
