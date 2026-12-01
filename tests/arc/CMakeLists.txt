@@ -1,0 +1,5 @@
+add_executable(test_arc test_arc.cpp)
+target_link_libraries(test_arc PRIVATE filescope_arc filescope_opt_libarchive filescope_test_support)
+filescope_configure_target(test_arc)
+filescope_add_test(arc test_arc)
+set_tests_properties(arc PROPERTIES LABELS unit)
