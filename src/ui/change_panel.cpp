@@ -2250,7 +2250,7 @@ class ChangePanel::Impl : public sigc::trackable {
             return;
         }
         if (snapshot_) {
-            draw_snapshot_preview();
+            draw_snapshot_preview(*snapshot_);
             return;
         }
         append_button(*body_, "← 변경 내용으로", [this] { switch_history(HistoryPage::CHANGES); });
@@ -2341,27 +2341,27 @@ class ChangePanel::Impl : public sigc::trackable {
             });
     }
 
-    void draw_snapshot_preview() {
+    void draw_snapshot_preview(const his::DirSnapshot &snapshot) {
         append_button(*body_, "← 스냅샷 목록", [this] {
             snapshot_.reset();
             snapshot_failures_.reset();
             refresh();
         });
-        append_label(*body_, "◫ " + snapshot_->label + "로 되돌리기", "fs-empty-title");
+        append_label(*body_, "◫ " + snapshot.label + "로 되돌리기", "fs-empty-title");
         auto *extra = Gtk::make_managed<Gtk::CheckButton>("스냅샷에 없는 새 파일은 휴지통으로");
         extra->get_accessible()->set_name(extra->get_label());
         extra->set_active(snapshot_trash_extra_);
         body_->pack_start(*extra, false, false);
         extra->show();
         if (snapshot_failures_) {
-            draw_snapshot_failures(*snapshot_failures_);
+            draw_snapshot_failures(snapshot.root, *snapshot_failures_);
         }
         auto &loading = history_skeleton();
-        auto plan = [this, extra, &loading] {
+        auto plan = [this, extra, &loading, id = snapshot.id] {
             snapshot_trash_extra_ = extra->get_active();
             extra->set_sensitive(false);
             history_->plan_dir_restore_async(
-                snapshot_->id, snapshot_trash_extra_,
+                id, snapshot_trash_extra_,
                 sigc::bind(sigc::mem_fun(*this, &Impl::snapshot_plan_loaded), generation_, &loading,
                            extra));
         };
@@ -2421,7 +2421,7 @@ class ChangePanel::Impl : public sigc::trackable {
             for (const auto &item : plan.items) {
                 const auto row = *model->append();
                 row[snapshot_columns_.action] = actions.at(static_cast<std::size_t>(item.action));
-                row[snapshot_columns_.path] = relative_path(snapshot_->root, item.path);
+                row[snapshot_columns_.path] = relative_path(target_.path, item.path);
                 row[snapshot_columns_.size] =
                     item.action == his::DirRestoreAction::RESTORE ? format_bytes(item.size) : "—";
                 row[snapshot_columns_.reason] = Glib::Markup::escape_text(item.reason);
@@ -2459,7 +2459,7 @@ class ChangePanel::Impl : public sigc::trackable {
     }
 
     void confirm_snapshot_restore(std::uint32_t files, std::uint32_t trash) {
-        if (confirmation_ || snapshot_work_) {
+        if (confirmation_ || snapshot_work_ || !snapshot_) {
             return;
         }
         confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
@@ -2478,11 +2478,10 @@ class ChangePanel::Impl : public sigc::trackable {
         auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
         confirmation_->pack_start(*buttons, false, false);
         auto &back = append_button(*buttons, "돌아가기", [this] { cancel_confirmation(); });
-        auto &restore = append_button(*buttons, "되돌리기", [this] {
+        auto &restore = append_button(*buttons, "되돌리기", [this, id = snapshot_->id] {
             snapshot_work_ = target_.path;
             snapshot_restoring_ = true;
             snapshot_failures_.reset();
-            const auto id = snapshot_->id;
             const bool extra = snapshot_trash_extra_;
             refresh();
             history_->restore_dir_async(id, extra, fs::Confirmation::CONFIRMED,
@@ -2520,7 +2519,7 @@ class ChangePanel::Impl : public sigc::trackable {
         }
     }
 
-    void draw_snapshot_failures(const his::DirRestoreResult &result) {
+    void draw_snapshot_failures(const std::string &root, const his::DirRestoreResult &result) {
         auto *band = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
         band->get_style_context()->add_class("fs-band");
         body_->pack_start(*band, false, false);
@@ -2530,7 +2529,7 @@ class ChangePanel::Impl : public sigc::trackable {
         details->get_accessible()->set_name("복원 실패 자세히");
         auto *rows = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
         for (const auto &[path, reason] : result.failed) {
-            append_label(*rows, relative_path(snapshot_->root, path) + " · " + reason.message);
+            append_label(*rows, relative_path(root, path) + " · " + reason.message);
         }
         details->add(*rows);
         band->pack_start(*details, false, false);

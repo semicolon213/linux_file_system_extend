@@ -1333,10 +1333,11 @@ class MainWindow::Impl : public sigc::trackable {
                 status = "색인 일부";
                 break;
             }
+            const auto last_scan = found->last_scan_us;
             details = (status.empty() ? Glib::ustring("색인 준비됨") : status) + " · 항목 " +
                       std::to_string(found->docs) + "개 · 마지막 색인 " +
-                      (found->last_scan_us ? format_time(*found->last_scan_us, true) : "—") +
-                      " · 반영 대기 " + std::to_string(found->pending) + "개";
+                      (last_scan ? format_time(*last_scan, true) : "—") + " · 반영 대기 " +
+                      std::to_string(found->pending) + "개";
         }
         if (Glib::ustring((*row)[tree_columns_.index_details]) != details) {
             (*row)[tree_columns_.index_status] = status;
@@ -2808,7 +2809,7 @@ class MainWindow::Impl : public sigc::trackable {
         const auto unit = trash_policy_gb_ ? kTrashGb : kTrashMb;
         trash_size_value_->set_digits(trash_policy_gb_ ? 3 : 0);
         trash_size_value_->set_range(static_cast<double>(kTrashMb) / static_cast<double>(unit),
-                                     static_cast<double>((16ULL << 40) / unit));
+                                     static_cast<double>(16ULL << 40) / static_cast<double>(unit));
         trash_size_value_->set_value(static_cast<double>(trash_policy_.max_total_bytes) /
                                      static_cast<double>(unit));
         trash_policy_syncing_ = false;
