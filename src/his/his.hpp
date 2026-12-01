@@ -98,7 +98,7 @@ struct Limits {
     std::uint32_t event_retention_days = 30;
     std::uint32_t max_pending_events = 50000;
     std::uint32_t snapshot_max_files = 20000;
-    std::uint64_t snapshot_max_bytes = 256u * 1024u * 1024u;
+    std::uint64_t snapshot_max_bytes = 256ULL * 1024U * 1024U;
     std::uint32_t snapshots_per_root = 20;
 };
 
@@ -115,6 +115,7 @@ struct DirSnapshot {
     std::uint64_t total_bytes = 0;
 };
 
+// NOLINTNEXTLINE(performance-enum-size): keep the underlying type in the public contract.
 enum class DirRestoreAction { RESTORE, CREATE_DIR, TRASH_EXTRA, UNRESTORABLE };
 
 struct DirRestoreItem {
