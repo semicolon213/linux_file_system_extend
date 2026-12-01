@@ -1,5 +1,7 @@
 #include "arc/arc.hpp"
 
+#if FILESCOPE_HAVE_LIBARCHIVE
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -114,23 +116,24 @@ core::Status FileReader::open(const std::string &path, const Limits &limits,
     return {};
 }
 
-// A null entry means the archive ended normally.
-core::Result<archive_entry *> next_entry(archive *reader, const Cancellable &cancellable = {}) {
+// A successful call with a null entry means the archive ended normally.
+core::Status next_entry(archive *reader, archive_entry *&entry,
+                        const Cancellable &cancellable = {}) {
     if (cancelled(cancellable)) {
         return cancel_error();
     }
-    archive_entry *entry = nullptr;
     const int status = archive_read_next_header(reader, &entry);
     if (status == ARCHIVE_EOF) {
         if (archive_format(reader) == ARCHIVE_FORMAT_EMPTY) {
             return make_error(ErrorCode::NOT_SUPPORTED, "empty input is not an archive");
         }
-        return nullptr;
+        entry = nullptr;
+        return {};
     }
     if (status != ARCHIVE_OK) {
         return archive_error(reader);
     }
-    return entry;
+    return {};
 }
 
 FileType entry_type(archive_entry *entry) {
@@ -186,15 +189,14 @@ Entry describe_entry(archive_entry *raw) {
     return entry;
 }
 
-core::Result<std::string> read_data(archive *reader, archive_entry *entry, std::uint64_t limit,
-                                    const Cancellable &cancellable = {}) {
+core::Status read_data(archive *reader, archive_entry *entry, std::uint64_t limit,
+                       std::string &bytes, const Cancellable &cancellable = {}) {
     if (archive_entry_is_encrypted(entry)) {
         return make_error(ErrorCode::NOT_SUPPORTED, "encrypted");
     }
     if (entry_type(entry) != FileType::REGULAR || !is_safe_entry_name(entry_name(entry))) {
         return make_error(ErrorCode::NOT_SUPPORTED, "entry is not a safe regular file");
     }
-    std::string bytes;
     std::array<char, block_size> buffer{};
     for (;;) {
         if (cancelled(cancellable)) {
@@ -207,7 +209,7 @@ core::Result<std::string> read_data(archive *reader, archive_entry *entry, std::
             return archive_error(reader);
         }
         if (count == 0) {
-            return bytes;
+            return {};
         }
         if (static_cast<std::uint64_t>(count) > remaining) {
             return make_error(ErrorCode::TOO_LARGE, "entry exceeds uncompressed size limit");
@@ -262,18 +264,18 @@ core::Result<Listing> list(const std::string &path, const Limits &limits,
     }
     auto *archive = source.reader.get();
     Listing listing;
+    archive_entry *entry = nullptr;
     for (;;) {
-        const auto entry = next_entry(archive, cancellable);
-        if (!entry) {
-            return entry.error();
+        if (const auto next = next_entry(archive, entry, cancellable); !next) {
+            return next.error();
         }
-        if (!entry.value() || listing.entries.size() == limits.max_entries) {
+        if (!entry || listing.entries.size() == limits.max_entries) {
             const char *format = archive_format_name(archive);
             listing.format = format ? format : "";
-            listing.truncated = entry.value() != nullptr;
+            listing.truncated = entry != nullptr;
             return listing;
         }
-        listing.entries.push_back(describe_entry(entry.value()));
+        listing.entries.push_back(describe_entry(entry));
     }
 }
 
@@ -285,16 +287,22 @@ core::Result<std::string> read_entry(const std::string &path, const std::string 
         return opened.error();
     }
     auto *archive = source.reader.get();
+    archive_entry *entry = nullptr;
     for (;;) {
-        const auto entry = next_entry(archive, cancellable);
-        if (!entry) {
-            return entry.error();
+        if (const auto next = next_entry(archive, entry, cancellable); !next) {
+            return next.error();
         }
-        if (!entry.value()) {
+        if (!entry) {
             return make_error(ErrorCode::NOT_FOUND, "entry not found");
         }
-        if (entry_name(entry.value()) == name) {
-            return read_data(archive, entry.value(), limits.max_entry_bytes, cancellable);
+        if (entry_name(entry) == name) {
+            std::string bytes;
+            if (const auto read =
+                    read_data(archive, entry, limits.max_entry_bytes, bytes, cancellable);
+                !read) {
+                return read.error();
+            }
+            return bytes;
         }
     }
 }
@@ -315,24 +323,28 @@ core::Result<std::vector<std::string>> document_paragraphs(std::string_view byte
     if (archive_read_open_memory(reader.get(), bytes.data(), bytes.size()) != ARCHIVE_OK) {
         return archive_error(reader.get(), zip_signature(bytes));
     }
+    archive_entry *entry = nullptr;
     for (;;) {
-        const auto entry = next_entry(reader.get());
-        if (!entry) {
-            return entry.error();
+        if (const auto next = next_entry(reader.get(), entry); !next) {
+            return next.error();
         }
-        if (!entry.value()) {
+        if (!entry) {
             return make_error(ErrorCode::NOT_SUPPORTED, "archive has no docx or odt body");
         }
-        const auto name = entry_name(entry.value());
+        const auto name = entry_name(entry);
         const bool docx = name == "word/document.xml";
         if (docx || name == "content.xml") {
-            const auto xml = read_data(reader.get(), entry.value(), limits.max_document_xml_bytes);
-            if (!xml) {
-                return xml.error();
+            std::string xml;
+            if (const auto read =
+                    read_data(reader.get(), entry, limits.max_document_xml_bytes, xml);
+                !read) {
+                return read.error();
             }
-            return parse_paragraphs(xml.value(), docx);
+            return parse_paragraphs(xml, docx);
         }
     }
 }
 
 } // namespace filescope::arc
+
+#endif
