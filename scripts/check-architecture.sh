@@ -81,6 +81,59 @@ while IFS= read -r file; do
     done < <(sed -nE 's/^[[:space:]]*#include[[:space:]]*[<"]([^>"]+)[>"].*/\1/p' "$file")
 done < <(find src tests -type f \( -name '*.cpp' -o -name '*.hpp' \) -print 2>/dev/null)
 
+report_matches "arc may depend only on core, GLib, and libarchive" src/arc \
+    '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]((gtk|gdk)(mm)?([/.]|[>"])|(gdk-pixbuf|sigc\+\+|job|fs|mon|nav|dash|his|diff|search|trash|disk|pre|dev|automation|ui)/)'
+
+if ! find src -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec awk '
+    FNR == 1 { depth = 0 }
+    /^[[:space:]]*#[[:space:]]*/ {
+        directive = $0
+        sub(/^[[:space:]]*#[[:space:]]*/, "", directive)
+        gsub(/\/\*([^*]|\*+[^*/])*\*+\//, " ", directive)
+        sub(/\/\/.*$/, "", directive)
+        if (directive ~ /^(if|ifdef|ifndef)([[:space:]]|$)/) {
+            condition = directive
+            sub(/[[:space:]]+$/, "", condition)
+            sub(/^if[[:space:]]+/, "", condition)
+            guards[++depth] = condition
+        } else if (directive ~ /^(elif|else)([[:space:]]|$)/ && depth > 0) {
+            guards[depth] = ""
+        } else if (directive ~ /^endif([[:space:]]|$)/ && depth > 0) {
+            --depth
+        } else if (directive ~ /^include[[:space:]]*[<"]/) {
+            header = directive
+            sub(/^include[[:space:]]*[<"]/, "", header)
+            sub(/[>"].*$/, "", header)
+
+            owner = "ui"
+            if (header ~ /^archive(_entry)?\.h$/) {
+                owner = "arc"
+                feature = "LIBARCHIVE"
+            } else if (header ~ /^gtksourceview\//) {
+                feature = "GTKSOURCEVIEW"
+            } else if (header ~ /^(glib\/)?poppler\.h$/) {
+                feature = "POPPLER"
+            } else if (header ~ /^vte\//) {
+                feature = "VTE"
+            } else {
+                next
+            }
+
+            guard = "FILESCOPE_HAVE_" feature
+            level = depth
+            while (level > 0 && guards[level] != guard) --level
+            if (index(FILENAME, "src/" owner "/") != 1 || level == 0) {
+                printf "%s:%d: architecture: %s requires src/%s and #if %s\n", \
+                       FILENAME, FNR, header, owner, guard
+                failed = 1
+            }
+        }
+    }
+    END { exit failed }
+' {} + >&2; then
+    failed=1
+fi
+
 if ((failed)); then
     exit 1
 fi

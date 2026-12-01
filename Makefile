@@ -1,4 +1,4 @@
-.PHONY: build test format-check lint architecture asan ubsan tsan e2e ui-interaction integration stress benchmark verify
+.PHONY: build test format-check lint architecture asan ubsan tsan e2e ui-interaction integration stress benchmark verify minimal
 
 build:
 	cmake --preset debug
@@ -48,3 +48,11 @@ benchmark: build
 	ctest --preset debug -L benchmark --no-tests=error
 
 verify: build test format-check lint architecture asan ubsan tsan e2e
+
+minimal:
+	cmake --preset minimal
+	cmake --build --preset minimal
+	ctest --preset minimal
+	$(MAKE) architecture
+	FILESCOPE_SCREENSHOT_DIR="$(CURDIR)/build/minimal/ui-screenshots" \
+		./scripts/e2e-smoke.sh ./build/minimal/filescope
