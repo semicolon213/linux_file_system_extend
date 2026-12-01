@@ -1475,10 +1475,9 @@ class Store::Impl {
         return result;
     }
 
-    static std::optional<RestoreChange> compare_entry(const std::string &root,
-                                                      const SnapshotRoot &opened,
-                                                      const std::string &rel,
-                                                      const SnapshotEntry &entry) {
+    std::optional<RestoreChange> compare_entry(const std::string &root, const SnapshotRoot &opened,
+                                               const std::string &rel,
+                                               const SnapshotEntry &entry) const {
         RestoreChange change{
             {core::path_join(root, rel), DirRestoreAction::RESTORE, entry.type, 0, {}},
             rel,
@@ -1489,8 +1488,13 @@ class Store::Impl {
             change.item.action = DirRestoreAction::UNRESTORABLE;
             change.item.reason = reason;
         };
-        if (!entry.stored || (entry.type == core::FileType::REGULAR && entry.digest.size() != 32)) {
+        if (!entry.stored) {
             unavailable("No saved content for this item");
+            return change;
+        }
+        if (entry.type == core::FileType::REGULAR &&
+            (entry.digest.size() != 32 || !blob_present(entry.digest))) {
+            unavailable("Saved content is missing");
             return change;
         }
         const auto parent = open_descendant(opened.fd.get(), rel_parent(rel), opened.info.st_dev);
@@ -1555,12 +1559,6 @@ class Store::Impl {
         for (const auto &[rel, entry] : entries) {
             progress.check();
             if (auto change = compare_entry(root, opened, rel, entry)) {
-                if (change->item.action == DirRestoreAction::RESTORE &&
-                    !blob_present(change->digest)) {
-                    change->item.action = DirRestoreAction::UNRESTORABLE;
-                    change->item.size = 0;
-                    change->item.reason = "Saved content is missing";
-                }
                 add(std::move(*change));
             } else {
                 ++unchanged;
@@ -1760,14 +1758,17 @@ class Store::Impl {
 
   private:
     std::vector<HistoryPath> history_paths(const std::string &path) {
-        std::vector<HistoryPath> paths{{path, std::numeric_limits<std::int64_t>::max()}};
+        std::vector<HistoryPath> paths{{path, std::nullopt}};
         constexpr std::size_t max_renames = 32;
         while (paths.size() <= max_renames) {
             const auto &step = paths.back();
             auto match = sql("SELECT at_us,id,from_path FROM renames WHERE to_path=?1 "
                              "AND (?2 OR is_dir=1) AND (?3 IS NULL OR at_us<?3) "
                              "ORDER BY at_us DESC,id DESC LIMIT 1");
+            auto departure = sql("SELECT at_us,id FROM renames WHERE from_path=?1 "
+                                 "AND (?2 OR is_dir=1) ORDER BY at_us DESC,id DESC LIMIT 1");
             std::pair<std::int64_t, std::int64_t> newest{};
+            std::optional<std::pair<std::int64_t, std::int64_t>> last_departure;
             std::string previous;
             auto candidate = step.path;
             for (;;) {
@@ -1786,13 +1787,23 @@ class Store::Impl {
                     }
                 }
                 match.reset();
+                if (!step.before) {
+                    departure.bind(1, candidate);
+                    departure.bind(2, candidate == step.path);
+                    if (departure.row()) {
+                        const auto key = std::make_pair(departure.integer(0), departure.integer(1));
+                        last_departure = std::max(last_departure, std::optional{key});
+                    }
+                    departure.reset();
+                }
                 if (candidate == "/") {
                     break;
                 }
                 const auto slash = candidate.find_last_of('/');
                 candidate.resize(std::max<std::size_t>(1, slash));
             }
-            if (!core::validate_absolute(previous) ||
+            // An older arrival belongs to the name before its last departure.
+            if (last_departure >= std::optional{newest} || !core::validate_absolute(previous) ||
                 std::any_of(paths.begin(), paths.end(),
                             [&](const auto &seen) { return seen.path == previous; })) {
                 break;

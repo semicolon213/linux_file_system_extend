@@ -1,10 +1,16 @@
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <random>
+#include <string_view>
 #include <thread>
 
+#include <giomm/init.h>
 #include <glib.h>
-#include <glibmm/init.h>
 #include <glibmm/miscutils.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -73,7 +79,7 @@ struct Fixture {
     }
 };
 
-template <typename T, typename F> core::Result<T> await(F request) {
+template <typename T, typename F> core::Result<T> await(F request, unsigned timeout_ms = 3000) {
     std::optional<core::Result<T>> result;
     const auto main = std::this_thread::get_id();
     request([&](core::Result<T> value) {
@@ -81,7 +87,7 @@ template <typename T, typename F> core::Result<T> await(F request) {
         g_assert_false(result.has_value());
         result = std::move(value);
     });
-    g_assert_true(test::wait_until([&] { return result.has_value(); }, 3000));
+    g_assert_true(test::wait_until([&] { return result.has_value(); }, timeout_ms));
     if (result) {
         return std::move(*result);
     }
@@ -98,15 +104,20 @@ his::FileHistory load(his::History &history, const std::string &path) {
 his::DirSnapshot snapshot(his::History &history, const std::string &root,
                           const std::string &label = "snapshot") {
     auto result = await<his::DirSnapshot>(
-        [&](his::DirSnapshotSlot done) { history.create_dir_snapshot_async(root, label, done); });
+        [&](his::DirSnapshotSlot done) {
+            history.create_dir_snapshot_async(root, label, std::move(done));
+        },
+        30000);
     g_assert_true(result.ok());
     return std::move(result).value();
 }
 
 his::DirRestorePlan restore_plan(his::History &history, his::DirSnapshotId id, bool extras) {
-    auto result = await<his::DirRestorePlan>([&](his::DirRestorePlanSlot done) {
-        history.plan_dir_restore_async(id, extras, done);
-    });
+    auto result = await<his::DirRestorePlan>(
+        [&](his::DirRestorePlanSlot done) {
+            history.plan_dir_restore_async(id, extras, std::move(done));
+        },
+        30000);
     g_assert_true(result.ok());
     return std::move(result).value();
 }
@@ -122,6 +133,473 @@ core::Event event(core::EventKind kind, const std::string &path, std::uint64_t s
     return result;
 }
 
+using Action = his::DirRestoreAction;
+
+std::map<std::string, std::string> tree_contents(const std::string &root) {
+    std::map<std::string, std::string> contents;
+    for (const auto &entry : disk::recursive_directory_iterator(root)) {
+        const auto path = entry.path().lexically_relative(root).string();
+        if (entry.is_symlink()) {
+            contents.emplace(path + "@", disk::read_symlink(entry).string());
+        } else if (entry.is_directory()) {
+            contents.emplace(path + "/", "");
+        } else {
+            contents.emplace(path, read_file(entry.path().string()));
+        }
+    }
+    return contents;
+}
+
+std::vector<std::string> actions(const his::DirRestorePlan &plan, Action action) {
+    std::vector<std::string> paths;
+    for (const auto &item : plan.items) {
+        if (item.action == action) {
+            paths.push_back(item.path);
+        }
+    }
+    return paths;
+}
+
+std::vector<his::DirSnapshot> snapshots(const Fixture &fixture, const std::string &root) {
+    auto result = await<std::vector<his::DirSnapshot>>([&](his::DirSnapshotListSlot done) {
+        fixture.history->list_dir_snapshots_async(root, std::move(done));
+    });
+    g_assert_true(result.ok());
+    return std::move(result).value();
+}
+
+core::Result<his::DirRestoreResult> restore(const Fixture &fixture, his::DirSnapshotId id,
+                                            bool extras, fs::Confirmation confirmation) {
+    return await<his::DirRestoreResult>([&](his::DirRestoreSlot done) {
+        fixture.history->restore_dir_async(id, extras, confirmation, std::move(done));
+    });
+}
+
+void expect_no_restore_changes(const his::DirRestorePlan &plan) {
+    g_assert_cmpuint(plan.restore_count, ==, 0);
+    g_assert_cmpuint(plan.create_dir_count, ==, 0);
+    g_assert_cmpuint(plan.trash_count, ==, 0);
+}
+
+void test_snapshot_restore() {
+    Fixture fixture;
+    g_assert_true(std::string(g_get_user_data_dir()) == fixture.path("data"));
+    fixture.open();
+    const auto root = fixture.path("snapshot-root");
+    for (const auto *dir : {"/d", "/empty", "/.git"}) {
+        disk::create_directories(root + dir);
+    }
+    const auto a = root + "/a.txt";
+    const auto b = root + "/d/b.txt";
+    write_file(a, "1");
+    write_file(b, "2");
+    write_file(root + "/.git/config", "excluded");
+    write_file(root + "/.env", "secret");
+    write_file(root + "/large", "");
+    disk::resize_file(root + "/large", 9ULL * 1024U * 1024U);
+    disk::create_symlink("a.txt", root + "/link");
+    g_assert_cmpint(chmod(a.c_str(), 0640), ==, 0);
+
+    const auto saved = snapshot(*fixture.history, root, "전");
+    g_assert_cmpuint(saved.files, ==, 2);
+    g_assert_cmpuint(saved.dirs, ==, 2);
+    g_assert_cmpuint(saved.not_stored, ==, 4);
+    g_assert_cmpuint(saved.total_bytes, ==, 2);
+    g_assert_true(fixture.sql("SELECT rel_path FROM dir_snapshot_entries WHERE sha256 IS NOT NULL "
+                              "ORDER BY rel_path") == (Rows{{"a.txt"}, {"d/b.txt"}}));
+    g_assert_true(fixture.sql("SELECT ref_count FROM blobs") == (Rows{{"1"}, {"1"}}));
+    const auto listing = snapshots(fixture, root);
+    g_assert_cmpuint(listing.size(), ==, 1);
+    g_assert_cmpint(listing.front().id, ==, saved.id);
+    g_assert_cmpstr(listing.front().label.c_str(), ==, "전");
+    g_assert_true(snapshots(fixture, root + "/d").empty());
+    for (const auto &label : {std::string{}, std::string(201, 'a'), std::string(1, '\xff')}) {
+        const auto result = await<his::DirSnapshot>([&](his::DirSnapshotSlot done) {
+            fixture.history->create_dir_snapshot_async(root, label, std::move(done));
+        });
+        g_assert_false(result.ok());
+        g_assert_true(result.error().code == core::ErrorCode::FAILED);
+    }
+
+    write_file(a, "x");
+    disk::remove(b);
+    disk::remove(root + "/empty");
+    disk::remove(root + "/.env");
+    write_file(root + "/new.txt", "new");
+    disk::create_directory(root + "/extra");
+    write_file(root + "/extra/a", "extra a");
+    write_file(root + "/extra/b", "extra b");
+    const auto before = tree_contents(root);
+    for (const bool extras : {false, true}) {
+        const auto plan = restore_plan(*fixture.history, saved.id, extras);
+        g_assert_true(actions(plan, Action::RESTORE) == (std::vector<std::string>{a, b}));
+        g_assert_true(actions(plan, Action::CREATE_DIR) ==
+                      std::vector<std::string>{root + "/empty"});
+        const auto extras_expected =
+            extras ? std::vector{root + "/extra", root + "/new.txt"} : std::vector<std::string>{};
+        g_assert_true(actions(plan, Action::TRASH_EXTRA) == extras_expected);
+        const auto unavailable = actions(plan, Action::UNRESTORABLE);
+        g_assert_true(std::find(unavailable.begin(), unavailable.end(), root + "/.env") !=
+                      unavailable.end());
+    }
+    g_assert_true(tree_contents(root) == before);
+    const auto refused = restore(fixture, saved.id, true, fs::Confirmation::NONE);
+    g_assert_false(refused.ok());
+    g_assert_true(refused.error().code == core::ErrorCode::NOT_CONFIRMED);
+    g_assert_true(tree_contents(root) == before);
+
+    const auto restored = restore(fixture, saved.id, true, fs::Confirmation::CONFIRMED);
+    g_assert_true(restored.ok());
+    g_assert_true(restored.value().failed.empty());
+    g_assert_cmpuint(restored.value().restored, ==, 2);
+    g_assert_cmpuint(restored.value().created_dirs, ==, 1);
+    g_assert_cmpuint(restored.value().trashed, ==, 2);
+    g_assert_true(read_file(a) == "1");
+    g_assert_true(read_file(b) == "2");
+    g_assert_cmpuint(permissions(a), ==, 0640);
+    g_assert_true(disk::is_directory(root + "/empty"));
+    g_assert_false(disk::exists(root + "/new.txt"));
+    g_assert_false(disk::exists(root + "/extra"));
+    const auto trash = fixture.path("data/Trash/files");
+    g_assert_true(read_file(trash + "/new.txt") == "new");
+    g_assert_true(read_file(trash + "/extra/a") == "extra a");
+    g_assert_true(read_file(trash + "/extra/b") == "extra b");
+    const auto history = load(*fixture.history, a);
+    g_assert_cmpuint(history.versions.size(), ==, 1);
+    g_assert_true(history.versions.front().origin == his::Origin::PRE_RESTORE);
+    const auto content = await<std::string>([&](his::ContentSlot done) {
+        fixture.history->read_content_async(history.versions.front().id, std::move(done));
+    });
+    g_assert_true(content.ok());
+    g_assert_true(content.value() == "x");
+    expect_no_restore_changes(restore_plan(*fixture.history, saved.id, true));
+    g_assert_cmpint(chmod(a.c_str(), 0600), ==, 0);
+    g_assert_true(actions(restore_plan(*fixture.history, saved.id, true), Action::RESTORE) ==
+                  std::vector<std::string>{a});
+    g_assert_cmpint(chmod(a.c_str(), 0640), ==, 0);
+
+    disk::remove(a);
+    disk::create_directory(a);
+    write_file(a + "/keep", "untouched");
+    const auto conflict = restore_plan(*fixture.history, saved.id, true);
+    const auto unavailable = actions(conflict, Action::UNRESTORABLE);
+    g_assert_true(std::find(unavailable.begin(), unavailable.end(), a) != unavailable.end());
+    expect_no_restore_changes(conflict);
+    g_assert_true(restore(fixture, saved.id, true, fs::Confirmation::CONFIRMED).ok());
+    g_assert_true(read_file(a + "/keep") == "untouched");
+}
+
+void test_snapshot_restore_failures() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = fixture.path("snapshot-root");
+    const auto blocked = root + "/blocked";
+    const auto allowed = root + "/restore-me";
+    disk::create_directories(blocked);
+    write_file(blocked + "/child", "blocked");
+    write_file(allowed, "restored");
+    const auto saved = snapshot(*fixture.history, root);
+    disk::remove(blocked + "/child");
+    disk::remove(allowed);
+    if (geteuid() != 0) {
+        g_assert_cmpint(chmod(blocked.c_str(), 0000), ==, 0);
+        const auto result = restore(fixture, saved.id, false, fs::Confirmation::CONFIRMED);
+        g_assert_cmpint(chmod(blocked.c_str(), 0700), ==, 0);
+        g_assert_true(result.ok());
+        g_assert_cmpuint(result.value().failed.size(), ==, 1);
+        g_assert_true(result.value().failed.front().first == blocked + "/child");
+        g_assert_true(result.value().failed.front().second.code ==
+                      core::ErrorCode::PERMISSION_DENIED);
+        g_assert_cmpuint(result.value().restored, ==, 1);
+        g_assert_true(read_file(allowed) == "restored");
+        g_assert_false(disk::exists(blocked + "/child"));
+    } else {
+        g_test_message("Permission-denied case skipped for root");
+    }
+}
+
+void test_snapshot_protected_restore() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = fixture.path("snapshot-root");
+    disk::create_directory(root);
+    const auto name = disk::path(fixture.environment.root()).filename().string();
+    write_file(root + "/" + name, "protected fixture");
+    const auto saved = snapshot(*fixture.history, root);
+    fixture.sql("UPDATE dir_snapshots SET root=x'2f757372'"); // Place the fixture at /usr.
+    const auto path = "/usr/" + name;
+    g_assert_false(disk::exists(path));
+    const auto plan = restore_plan(*fixture.history, saved.id, false);
+    g_assert_true(actions(plan, Action::RESTORE) == std::vector<std::string>{path});
+    const auto result = restore(fixture, saved.id, false, fs::Confirmation::CONFIRMED);
+    g_assert_true(result.ok());
+    g_assert_cmpuint(result.value().restored, ==, 0);
+    g_assert_cmpuint(result.value().failed.size(), ==, 1);
+    g_assert_true(result.value().failed.front().first == path);
+    g_assert_true(result.value().failed.front().second.code == core::ErrorCode::PROTECTED_PATH);
+    g_assert_false(disk::exists(path));
+}
+
+void test_snapshot_retention_and_refs() {
+    Fixture fixture;
+    fixture.limits.max_versions_per_file = 1;
+    fixture.open();
+    const auto root = fixture.path("snapshot-root");
+    disk::create_directory(root);
+    const auto file = root + "/file";
+    fixture.capture(file, "original");
+    const auto first = snapshot(*fixture.history, root);
+    const auto blobs = fixture.data + "/blobs";
+    const auto original = tree_contents(blobs);
+    g_assert_cmpuint(original.size(), ==, 2); // The shard and the blob.
+    const auto old_blob = blobs + '/' + original.rbegin()->first;
+    fixture.capture(file, "new");
+    g_assert_cmpuint(load(*fixture.history, file).versions.size(), ==, 1);
+    g_assert_true(read_file(old_blob) == "original");
+    g_assert_true(fixture.sql("SELECT ref_count FROM blobs ORDER BY size") == (Rows{{"1"}, {"1"}}));
+
+    his::DirSnapshot last;
+    for (unsigned i = 0; i < 20; ++i) {
+        last = snapshot(*fixture.history, root);
+    }
+    const auto list = snapshots(fixture, root);
+    g_assert_cmpuint(list.size(), ==, 20);
+    g_assert_cmpint(list.front().id, ==, last.id);
+    g_assert_cmpint(list.back().id, >, first.id);
+    g_assert_false(disk::exists(old_blob));
+    g_assert_true(fixture.sql("SELECT ref_count FROM blobs") == Rows{{"21"}});
+
+    fixture.history.reset();
+    fixture.sql("UPDATE blobs SET ref_count=123");
+    fixture.open();
+    g_assert_true(fixture.sql("SELECT ref_count FROM blobs") == Rows{{"21"}});
+    const auto remove = [&](his::DirSnapshotId id) {
+        return await<void>([&](his::DoneSlot done) {
+            fixture.history->delete_dir_snapshot_async(id, std::move(done));
+        });
+    };
+    g_assert_true(remove(last.id).ok());
+    g_assert_true(fixture.sql("SELECT ref_count FROM blobs") == Rows{{"20"}});
+    const auto missing = remove(last.id);
+    g_assert_false(missing.ok());
+    g_assert_true(missing.error().code == core::ErrorCode::NOT_FOUND);
+
+    const auto stored = tree_contents(blobs);
+    const auto new_blob = std::find_if(stored.begin(), stored.end(),
+                                       [](const auto &entry) { return entry.second == "new"; });
+    g_assert_true(new_blob != stored.end());
+    disk::remove(blobs + '/' + new_blob->first);
+    g_assert_true(actions(restore_plan(*fixture.history, list.back().id, true),
+                          Action::UNRESTORABLE) == std::vector<std::string>{file});
+    fixture.history.reset();
+    fixture.open();
+    g_assert_true(fixture.sql("SELECT DISTINCT stored,sha256 FROM dir_snapshot_entries") ==
+                  (Rows{{"0", std::nullopt}}));
+    g_assert_true(fixture.sql("SELECT * FROM blobs").empty());
+    g_assert_true(actions(restore_plan(*fixture.history, list.back().id, true),
+                          Action::UNRESTORABLE) == std::vector<std::string>{file});
+
+    const auto unshared = snapshot(*fixture.history, root);
+    g_assert_true(disk::exists(blobs + '/' + new_blob->first));
+    g_assert_true(remove(unshared.id).ok());
+    g_assert_false(disk::exists(blobs + '/' + new_blob->first));
+}
+
+void test_snapshot_limit(gconstpointer kind) {
+    Fixture fixture;
+    if (kind) {
+        fixture.limits.snapshot_max_bytes = 1;
+    } else {
+        fixture.limits.snapshot_max_files = 3;
+    }
+    fixture.open();
+    const auto root = fixture.path("snapshot-root");
+    disk::create_directory(root);
+    fixture.capture(root + "/a", "kept");
+    write_file(root + "/b", "b");
+    write_file(root + "/c", "c");
+    write_file(root + "/d", "d");
+    const auto before = tree_contents(fixture.data + "/blobs");
+    const auto result = await<his::DirSnapshot>([&](his::DirSnapshotSlot done) {
+        fixture.history->create_dir_snapshot_async(root, "over limit", std::move(done));
+    });
+    g_assert_false(result.ok());
+    g_assert_true(result.error().code == core::ErrorCode::TOO_LARGE);
+    g_assert_true(snapshots(fixture, root).empty());
+    g_assert_true(fixture.sql("SELECT * FROM dir_snapshot_entries").empty());
+    const auto after = tree_contents(fixture.data + "/blobs");
+    for (const auto &[path, bytes] : after) {
+        if (path.back() != '/') {
+            g_assert_true(before.count(path) == 1 && before.at(path) == bytes);
+        }
+    }
+    g_assert_true(fixture.sql("SELECT ref_count FROM blobs") == Rows{{"1"}});
+}
+
+void test_snapshot_extra_property() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = fixture.path("snapshot-root");
+    disk::create_directories(root + "/.git");
+    disk::create_symlink("absent", root + "/link");
+    write_file(root + "/.env", "secret");
+    const auto id = snapshot(*fixture.history, root).id;
+    const std::vector<std::string> unavailable{root + "/.git", root + "/link", root + "/.env"};
+    std::mt19937 random(14014);
+    for (unsigned trial = 0; trial < 50; ++trial) {
+        for (const auto &path : unavailable) {
+            disk::remove_all(path);
+            switch (random() % 4) {
+            case 0:
+                break;
+            case 1:
+                write_file(path, "file now");
+                break;
+            case 2:
+                disk::create_symlink("absent", path);
+                break;
+            default:
+                disk::create_directories(path + "/child");
+                write_file(path + "/child/file", "under unavailable item");
+                break;
+            }
+        }
+        write_file(root + "/extra", std::to_string(random()));
+        const auto before = tree_contents(root);
+        const auto plan = restore_plan(*fixture.history, id, true);
+        g_assert_true(actions(plan, Action::TRASH_EXTRA) ==
+                      std::vector<std::string>{root + "/extra"});
+        g_assert_true(tree_contents(root) == before);
+    }
+}
+
+void test_snapshot_kill_before_commit() {
+    Fixture fixture;
+    const auto root = fixture.path("snapshot-root");
+    disk::create_directory(root);
+    write_file(root + "/a", "new blob");
+    for (unsigned attempt = 0; attempt <= 20; ++attempt) {
+        const bool kill = attempt < 20;
+        std::array<std::string, 5> args{"/proc/self/exe", "--snapshot-crash-child", fixture.data,
+                                        root, kill ? "kill" : "exit"};
+        std::array<char *, 6> child{};
+        std::transform(args.begin(), args.end(), child.begin(),
+                       [](auto &arg) { return arg.data(); });
+        int status = 0;
+        g_assert_true(g_spawn_sync(nullptr, child.data(), nullptr, G_SPAWN_DEFAULT, nullptr,
+                                   nullptr, nullptr, nullptr, &status, nullptr));
+        if (kill) {
+            g_assert_true(WIFSIGNALED(status));
+            g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
+        } else {
+            g_assert_true(WIFEXITED(status));
+            g_assert_cmpint(WEXITSTATUS(status), ==, 77);
+        }
+        const auto orphan = tree_contents(fixture.data + "/blobs");
+        g_assert_cmpuint(orphan.size(), ==, 2);
+        g_assert_true(orphan.rbegin()->second == "new blob");
+        fixture.open();
+        g_assert_true(fixture.sql("PRAGMA integrity_check") == Rows{{"ok"}});
+        g_assert_true(fixture.sql("PRAGMA foreign_key_check").empty());
+        g_assert_true(fixture.sql("SELECT * FROM dir_snapshots").empty());
+        g_assert_true(fixture.sql("SELECT * FROM dir_snapshot_entries").empty());
+        g_assert_true(fixture.sql("SELECT * FROM blobs").empty());
+        for (const auto &entry : disk::recursive_directory_iterator(fixture.data + "/blobs")) {
+            g_assert_true(entry.is_directory());
+        }
+        fixture.history.reset();
+    }
+}
+
+constexpr unsigned lifetime_files = 2000;
+
+std::string make_snapshot_tree(const Fixture &fixture, unsigned files) {
+    const auto root = fixture.path("snapshot-root");
+    disk::create_directory(root);
+    for (unsigned i = 0; i < files; ++i) {
+        write_file(root + "/" + std::to_string(i), "saved");
+    }
+    return root;
+}
+
+void test_snapshot_shutdown() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = make_snapshot_tree(fixture, lifetime_files);
+    const auto event_path = root + "/absent";
+    bool callback = false;
+    fixture.history->create_dir_snapshot_async(root, "interrupted", [&](auto) { callback = true; });
+    fixture.history->record_events(
+        {core::make_event(event(core::EventKind::DELETE, event_path, 1, g_get_real_time()))});
+    g_assert_true(load(*fixture.history, event_path).versions.empty());
+    fixture.history->shutdown();
+    while (g_main_context_iteration(nullptr, FALSE)) {
+    }
+    g_assert_false(callback);
+    g_assert_true(fixture.sql("SELECT * FROM dir_snapshots").empty());
+    g_assert_true(fixture.sql("SELECT count(*) FROM events") == Rows{{"1"}});
+}
+
+void test_snapshot_restore_shutdown() {
+    Fixture fixture;
+    fixture.open();
+    const auto root = make_snapshot_tree(fixture, lifetime_files);
+    const auto id = snapshot(*fixture.history, root).id;
+    for (const auto &entry : disk::directory_iterator(root)) {
+        write_file(entry.path().string(), "changed");
+    }
+    bool callback = false;
+    unsigned captured = 0;
+    fixture.history->signal_version_added().connect([&](const his::Version &version) {
+        g_assert_true(version.origin == his::Origin::PRE_RESTORE);
+        ++captured;
+    });
+    fixture.history->restore_dir_async(id, false, fs::Confirmation::CONFIRMED,
+                                       [&](auto) { callback = true; });
+    const auto event_path = root + "/absent";
+    fixture.history->record_events(
+        {core::make_event(event(core::EventKind::DELETE, event_path, 1, g_get_real_time()))});
+    g_assert_true(load(*fixture.history, event_path).versions.empty());
+    g_assert_true(test::wait_until([&] { return captured > 0; }, 3000));
+    fixture.history->shutdown();
+    const auto delivered = captured;
+    while (g_main_context_iteration(nullptr, FALSE)) {
+    }
+    g_assert_false(callback);
+    g_assert_cmpuint(captured, ==, delivered);
+    unsigned restored = 0;
+    for (const auto &entry : disk::directory_iterator(root)) {
+        const auto bytes = read_file(entry.path().string());
+        g_assert_true(bytes == "saved" || bytes == "changed");
+        restored += bytes == "saved";
+    }
+    g_assert_cmpuint(restored, >, 0);
+    g_assert_cmpuint(restored, <, lifetime_files);
+    g_assert_true(fixture.sql("SELECT count(*) FROM events") == Rows{{"1"}});
+}
+
+void test_snapshot_benchmark() {
+    if (!g_test_perf()) {
+        g_test_skip("Run with -m perf to measure directory snapshot and planning");
+        return;
+    }
+    for (const unsigned files : {lifetime_files, 20000U}) {
+        Fixture fixture;
+        fixture.open();
+        const auto root = make_snapshot_tree(fixture, files);
+        const auto started = g_get_monotonic_time();
+        const auto saved = snapshot(*fixture.history, root);
+        const auto captured = g_get_monotonic_time();
+        const auto plan = restore_plan(*fixture.history, saved.id, true);
+        const auto planned = g_get_monotonic_time();
+        g_assert_cmpuint(saved.files, ==, files);
+        g_assert_cmpuint(plan.unchanged, ==, files);
+        expect_no_restore_changes(plan);
+        g_test_message("files=%u create_us=%" G_GINT64_FORMAT " plan_us=%" G_GINT64_FORMAT, files,
+                       captured - started, planned - captured);
+    }
+}
+
 void test_open_migration_permissions() {
     Fixture fixture;
     fixture.open();
@@ -132,12 +610,26 @@ void test_open_migration_permissions() {
         g_assert_cmpuint(permissions(fixture.database + suffix), ==, 0600);
     }
     const Rows version{{"3"}};
-    const Rows required{
-        {"blobs"},        {"checkpoints"}, {"checkpoints_root"}, {"dir_snapshot_entries"},
-        {"dir_snapshot_entries_blob"}, {"dir_snapshots"}, {"dir_snapshots_root"}, {"events"},   {"events_path"},
-        {"events_time"},  {"files"},       {"files_deleted"},    {"gaps"},     {"renames"},
-        {"renames_from"}, {"renames_to"},  {"sessions"},         {"versions"}, {"versions_age"},
-        {"versions_path"}};
+    const Rows required{{"blobs"},
+                        {"checkpoints"},
+                        {"checkpoints_root"},
+                        {"dir_snapshot_entries"},
+                        {"dir_snapshot_entries_blob"},
+                        {"dir_snapshots"},
+                        {"dir_snapshots_root"},
+                        {"events"},
+                        {"events_path"},
+                        {"events_time"},
+                        {"files"},
+                        {"files_deleted"},
+                        {"gaps"},
+                        {"renames"},
+                        {"renames_from"},
+                        {"renames_to"},
+                        {"sessions"},
+                        {"versions"},
+                        {"versions_age"},
+                        {"versions_path"}};
     g_assert_true(fixture.sql("PRAGMA user_version") == version);
     g_assert_true(fixture.sql("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' "
                               "ORDER BY name") == required);
@@ -280,7 +772,8 @@ void test_v2_migration_rollback() {
     g_assert_true(WIFEXITED(status));
     g_assert_cmpint(WEXITSTATUS(status), ==, 77);
     g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"2"}});
-    g_assert_true(fixture.sql("SELECT name FROM sqlite_master WHERE name LIKE 'dir_snapshot%'").empty());
+    g_assert_true(
+        fixture.sql("SELECT name FROM sqlite_master WHERE name LIKE 'dir_snapshot%'").empty());
     fixture.open();
     g_assert_true(fixture.sql("PRAGMA user_version") == Rows{{"3"}});
     g_assert_true(fixture.sql("SELECT * FROM versions") == versions);
@@ -632,21 +1125,6 @@ void test_rename_depth_cycle_and_retention() {
     const auto cycle = load(*fixture.history, fixture.path("a"));
     g_assert_true(cycle.previous_paths == std::vector<std::string>{fixture.path("b")});
 
-    const auto second_path = fixture.path("second");
-    const auto third_path = fixture.path("third");
-    fixture.capture(second_path, "second-version");
-    const auto rename_at = g_get_real_time();
-    auto second_to_third = event(core::EventKind::RENAME, third_path, 36, rename_at + 20);
-    second_to_third.old_path = second_path;
-    auto first_to_second = event(core::EventKind::RENAME, second_path, 37, rename_at + 10);
-    first_to_second.old_path = fixture.path("first");
-    fixture.history->record_events(
-        {core::make_event(std::move(second_to_third)), core::make_event(std::move(first_to_second))});
-    const auto bounded = load(*fixture.history, second_path);
-    g_assert_cmpuint(bounded.versions.size(), ==, 1);
-    g_assert_cmpstr(bounded.versions.front().path.c_str(), ==, second_path.c_str());
-    g_assert_true(bounded.previous_paths.empty());
-
     fixture.history.reset();
     const auto versions = fixture.sql("SELECT * FROM versions");
     fixture.sql(R"sql(
@@ -657,6 +1135,32 @@ void test_rename_depth_cycle_and_retention() {
     const Rows count_and_first{{"50000", "36"}};
     g_assert_true(fixture.sql("SELECT count(*),min(at_us) FROM renames") == count_and_first);
     g_assert_true(fixture.sql("SELECT * FROM versions") == versions);
+}
+
+void test_rename_current_path_bound() {
+    Fixture fixture;
+    fixture.open();
+    const auto second_path = fixture.path("second");
+    const auto third_path = fixture.path("third");
+    const auto first_path = fixture.path("first");
+    fixture.capture(first_path, "first-version");
+    fixture.capture(second_path, "second-version");
+    const auto rename_at = g_get_real_time();
+    auto second_to_third = event(core::EventKind::RENAME, third_path, 36, rename_at + 20);
+    second_to_third.old_path = second_path;
+    auto first_to_second = event(core::EventKind::RENAME, second_path, 37, rename_at + 10);
+    first_to_second.old_path = first_path;
+    fixture.history->record_events({core::make_event(std::move(second_to_third)),
+                                    core::make_event(std::move(first_to_second))});
+    const auto bounded = load(*fixture.history, second_path);
+    g_assert_cmpuint(bounded.versions.size(), ==, 1);
+    g_assert_cmpstr(bounded.versions.front().path.c_str(), ==, second_path.c_str());
+    g_assert_true(bounded.previous_paths.empty());
+    auto reuse = event(core::EventKind::RENAME, second_path, 38, rename_at + 30);
+    reuse.old_path = first_path;
+    fixture.history->record_events({core::make_event(std::move(reuse))});
+    g_assert_true(load(*fixture.history, second_path).previous_paths ==
+                  std::vector<std::string>{first_path});
 }
 
 void test_excluded_paths() {
@@ -866,8 +1370,32 @@ void test_baseline_depth_limit() {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 5 && std::string_view(argv[1]) == "--snapshot-crash-child") {
+        Gio::init();
+        auto history = his::History::open({argv[2], {}});
+        if (!history) {
+            return 1;
+        }
+        using his::testing::FaultPoint;
+        his::testing::set_fault(*history.value(), std::string_view(argv[4]) == "kill"
+                                                      ? FaultPoint::KILL_BEFORE_SNAPSHOT_COMMIT
+                                                      : FaultPoint::BEFORE_SNAPSHOT_COMMIT);
+        static_cast<void>(snapshot(*history.value(), argv[3]));
+        return 1;
+    }
     g_test_init(&argc, &argv, nullptr);
-    Glib::init();
+    Gio::init();
+    g_test_add_func("/his/snapshot/restore", test_snapshot_restore);
+    g_test_add_func("/his/snapshot/restore-failures", test_snapshot_restore_failures);
+    g_test_add_func("/his/snapshot/protected-restore", test_snapshot_protected_restore);
+    g_test_add_func("/his/snapshot/retention-and-refs", test_snapshot_retention_and_refs);
+    g_test_add_data_func("/his/snapshot/entry-limit", nullptr, test_snapshot_limit);
+    g_test_add_data_func("/his/snapshot/byte-limit", GINT_TO_POINTER(1), test_snapshot_limit);
+    g_test_add_func("/his/snapshot/extra-property", test_snapshot_extra_property);
+    g_test_add_func("/his/snapshot/kill-before-commit", test_snapshot_kill_before_commit);
+    g_test_add_func("/his/snapshot/shutdown", test_snapshot_shutdown);
+    g_test_add_func("/his/snapshot/restore-shutdown", test_snapshot_restore_shutdown);
+    g_test_add_func("/his/snapshot/benchmark", test_snapshot_benchmark);
     g_test_add_func("/his/open/schema-and-modes", test_open_migration_permissions);
     g_test_add_func("/his/open/v0-and-newer", test_existing_v0_and_newer);
     g_test_add_func("/his/open/v1-migration-rollback", test_v1_migration_rollback);
@@ -881,6 +1409,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/his/query/timeline-subtree-gaps", test_timeline_subtree_gaps);
     g_test_add_func("/his/query/rename-depth-cycle-retention",
                     test_rename_depth_cycle_and_retention);
+    g_test_add_func("/his/query/rename-current-path-bound", test_rename_current_path_bound);
     g_test_add_func("/his/excluded/rules", test_excluded_paths);
     g_test_add_func("/his/events/synthetic-create", test_synthetic_create);
     g_test_add_data_func("/his/baseline/subdirectory-removed", nullptr, test_baseline_subdirectory);
