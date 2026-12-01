@@ -97,7 +97,9 @@ void test_live_partitions() {
     g_assert_true(parts.ok());
     const auto *root = find(parts.value(), "/");
     g_assert_nonnull(root);
-    g_assert_true(root->usage.has_value());
+    if (!root->usage) {
+        g_assert_not_reached();
+    }
     g_assert_false(root->usage_error.has_value());
     const auto actual = disk::usage("/");
     g_assert_true(actual.ok());

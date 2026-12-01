@@ -1,4 +1,4 @@
-#include "disk/disk_testing.hpp"
+#include "disk/disk.hpp"
 
 #include <algorithm>
 #include <array>
@@ -152,7 +152,7 @@ MountTable parse_mountinfo(std::string_view text) {
 
 core::Result<std::vector<Partition>> list_partitions(const PartitionOptions &options) {
     constexpr auto path = "/proc/self/mountinfo";
-    constexpr std::size_t limit = 4U * 1024U * 1024U;
+    constexpr std::size_t limit = std::size_t{4} * 1024 * 1024;
     int fd = -1;
     do {
         fd = open(path, O_RDONLY | O_CLOEXEC);

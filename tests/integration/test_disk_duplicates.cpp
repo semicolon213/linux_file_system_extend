@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <fstream>
 #include <optional>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,7 +16,7 @@ namespace {
 namespace disk = filescope::disk;
 using filescope::core::ErrorCode;
 
-void write_file(const std::string &path, const std::string &contents) {
+void write_file(const std::string &path, std::string_view contents) {
     std::ofstream file(path, std::ios::binary);
     file << contents;
     file.close();
@@ -34,7 +35,10 @@ disk::DuplicateReport scan(disk::DuplicateOptions options) {
         report = result.value();
     });
     g_assert_true(filescope::test::wait_until([&] { return report.has_value(); }, 5000));
-    return std::move(report.value());
+    if (report) {
+        return std::move(*report);
+    }
+    g_assert_not_reached();
 }
 
 void test_duplicates() {
@@ -49,8 +53,8 @@ void test_duplicates() {
     write_file(root + "/short-x", "xxxxx");
     write_file(root + "/short-y", "yyyyy");
 
-    constexpr std::size_t mib = 1024U * 1024U;
-    constexpr std::size_t prefix = 64U * 1024U;
+    constexpr std::size_t mib = std::size_t{1024} * 1024;
+    constexpr std::size_t prefix = std::size_t{64} * 1024;
     std::string large(mib, 'x');
     write_file(root + "/prefix-x", large);
     large.back() = 'y';
@@ -111,7 +115,7 @@ void test_duplicates() {
 void test_changed() {
     const filescope::test::TestEnvironment env;
     const auto changed = env.root() + "/changed";
-    const std::string contents(128U * 1024U, 'x');
+    const std::string contents(std::size_t{128} * 1024, 'x');
     write_file(changed, contents);
     write_file(env.root() + "/stable-a", contents);
     write_file(env.root() + "/stable-b", contents);

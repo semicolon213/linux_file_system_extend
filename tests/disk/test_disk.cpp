@@ -64,7 +64,9 @@ void test_empty_hardlink_once() {
     const filescope::test::TestEnvironment env;
     const auto first = env.root() + "/empty-a";
     const auto second = env.root() + "/empty-b";
-    std::ofstream{first};
+    std::ofstream empty(first);
+    empty.close();
+    g_assert_true(static_cast<bool>(empty));
     g_assert_cmpint(link(first.c_str(), second.c_str()), ==, 0);
     disk::Analyzer analyzer;
     std::optional<disk::Report> report;
@@ -74,6 +76,9 @@ void test_empty_hardlink_once() {
     });
     g_assert_true(analyzer.start({env.root()}).ok());
     g_assert_true(filescope::test::wait_until([&] { return report.has_value(); }, 1000));
+    if (!report) {
+        g_assert_not_reached();
+    }
     g_assert_cmpuint(report->empty_files_count, ==, 1);
     g_assert_cmpuint(report->empty_files.size(), ==, 1);
     g_assert_true(report->empty_files[0] == first || report->empty_files[0] == second);

@@ -1,4 +1,4 @@
-#include "disk/disk_testing.hpp"
+#include "disk/disk.hpp"
 
 #include <algorithm>
 #include <array>
@@ -576,7 +576,7 @@ class DuplicateScan {
         return core::UniqueFd(fd);
     }
 
-    bool unchanged(const Candidate &file, int fd, std::uint64_t size) {
+    bool unchanged(int fd, const Candidate &file, std::uint64_t size) {
         struct stat status {};
         if (fstat(fd, &status) != 0) {
             record_walk_error(report_, errno);
@@ -595,7 +595,7 @@ class DuplicateScan {
     std::optional<std::string> hash(const Candidate &file, std::uint64_t size,
                                     std::uint64_t limit) {
         const auto fd = open_candidate(file.relative);
-        if (!fd || !unchanged(file, fd.get(), size)) {
+        if (!fd || !unchanged(fd.get(), file, size)) {
             return std::nullopt;
         }
         Glib::Checksum checksum(Glib::Checksum::CHECKSUM_SHA256);
@@ -627,7 +627,7 @@ class DuplicateScan {
             report_.bytes_hashed = size_sum(report_.bytes_hashed, bytes);
             publish_progress();
         }
-        if (!unchanged(file, fd.get(), size) || read_bytes != limit) {
+        if (!unchanged(fd.get(), file, size) || read_bytes != limit) {
             return std::nullopt;
         }
         return checksum.get_string();
@@ -739,7 +739,7 @@ class DuplicateScan {
     dev_t physical_root_device_ = 0;
     std::map<std::uint64_t, Candidates> sizes_;
     std::unordered_set<Inode, InodeHash> inodes_;
-    std::array<unsigned char, 64U * 1024U> buffer_{};
+    std::array<unsigned char, std::size_t{64} * 1024> buffer_{};
 };
 
 core::Status validate_options(Options &options) {
