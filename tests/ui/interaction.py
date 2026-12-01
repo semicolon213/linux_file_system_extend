@@ -596,12 +596,15 @@ def force_overflow(app, first_file, second_file):
         os.kill(pid, signal.SIGCONT)
 
 
-def close(app):
+def close(app, *, via_action=False):
     frame = find(app, "FileScope", Atspi.Role.FRAME)
     control = wait("window close control", lambda: next(
         (n for n in descendants(frame) if showing(n)
          and n.get_role() == Atspi.Role.PUSH_BUTTON and n.get_name() in ("Close", "닫기")), None))
-    click(control)
+    if via_action:
+        assert control.get_action_iface().do_action(0)
+    else:
+        click(control)
 
 
 def run(binary, scenario):
