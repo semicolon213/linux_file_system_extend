@@ -739,6 +739,7 @@ class MainWindow::Impl : public sigc::trackable {
         build_window();
         connect_models();
         open_history();
+        open_index();
         refresh_trash();
         load_bookmarks();
         create_tab(nav::home());
@@ -793,6 +794,7 @@ class MainWindow::Impl : public sigc::trackable {
         metrics_timer_.disconnect();
         toast_timer_.disconnect();
         search_timer_.disconnect();
+        cancel_index_search();
         if (completion_cancel_) {
             completion_cancel_->cancel();
         }
@@ -818,6 +820,7 @@ class MainWindow::Impl : public sigc::trackable {
         searcher_.reset();
         disk_view_->close();
         disk_analyzer_.reset();
+        index_.reset();
         panel_->shutdown();
         if (history_) {
             history_->shutdown();
@@ -1118,9 +1121,36 @@ class MainWindow::Impl : public sigc::trackable {
         tree_model_ = Gtk::TreeStore::create(tree_columns_);
         tree_cancel_ = Gio::Cancellable::create();
         auto *tree = Gtk::make_managed<Gtk::TreeView>(tree_model_);
+        folder_tree_ = tree;
         tree->set_headers_visible(false);
         tree->set_enable_search(false);
         tree->append_column("폴더", tree_columns_.name);
+        const auto status = tree->append_column("색인 상태", tree_columns_.index_status) - 1;
+        auto *renderer =
+            static_cast<Gtk::CellRendererText *>(tree->get_column(status)->get_first_cell());
+        renderer->property_family() = "monospace";
+        renderer->property_size_points() = 11;
+        Gdk::RGBA dim;
+        if (tree->get_style_context()->lookup_color("fs_dim", dim)) {
+            renderer->property_foreground_rgba() = dim;
+        }
+        tree->get_column(status)->set_visible(false);
+        tree->set_tooltip_column(tree_columns_.index_details.index());
+        tree->signal_cursor_changed().connect(sigc::mem_fun(*this, &Impl::describe_index_row));
+        tree->signal_button_press_event().connect(
+            [this, tree](GdkEventButton *event) {
+                Gtk::TreeModel::Path path;
+                if (event->button != 3 ||
+                    !tree->get_path_at_pos(static_cast<int>(event->x), static_cast<int>(event->y),
+                                           path)) {
+                    return false;
+                }
+                tree->set_cursor(path);
+                return popup_index_menu(*tree, reinterpret_cast<GdkEvent *>(event));
+            },
+            false);
+        tree->signal_popup_menu().connect(
+            [this, tree] { return popup_index_menu(*tree, nullptr); });
         set_accessible(*tree, "폴더 트리");
         const auto home = tree_model_->append();
         append_folder(home, nav::home());
@@ -1157,6 +1187,9 @@ class MainWindow::Impl : public sigc::trackable {
     void append_folder(const Gtk::TreeModel::iterator &iter, const std::string &path) {
         (*iter)[tree_columns_.path] = path;
         (*iter)[tree_columns_.name] = display_path(basename(path));
+        if (index_) {
+            update_index_row(iter, index_->roots());
+        }
         (*tree_model_->append(iter->children()))[tree_columns_.name] = "불러오는 중…";
     }
 
@@ -1191,6 +1224,128 @@ class MainWindow::Impl : public sigc::trackable {
                           core::path_join(parent, entry.name));
         }
         tree_model_->erase(iter->children().begin());
+    }
+
+    static bool watch_active(const mon::WatchInfo &info) {
+        return info.state == mon::WatchState::ACTIVE || info.state == mon::WatchState::DEGRADED;
+    }
+
+    void open_index() {
+        const auto *unavailable = g_getenv("FILESCOPE_TEST_INDEX_NOT_SUPPORTED");
+        auto opened = unavailable ? core::Result<std::unique_ptr<search::Index>>(core::Error{
+                                        core::ErrorCode::NOT_SUPPORTED, "Index unavailable"})
+                                  : search::Index::open({history_dir_, {}});
+        if (opened.ok()) {
+            index_ = std::move(opened).value();
+            folder_tree_->get_column(1)->set_visible(true);
+            index_->signal_root_changed().connect([this](const search::IndexedRoot &) {
+                refresh_index_rows();
+                update_index_banner();
+            });
+            refresh_index_rows();
+        }
+    }
+
+    bool popup_index_menu(Gtk::TreeView &tree, GdkEvent *event) {
+        const auto row = tree.get_selection()->get_selected();
+        if (!index_ || !row) {
+            return false;
+        }
+        const std::string path = (*row)[tree_columns_.path];
+        if (path.empty()) {
+            return false;
+        }
+        const auto indexed = index_->roots();
+        const bool remove = std::any_of(indexed.begin(), indexed.end(),
+                                        [&path](const auto &root) { return root.path == path; });
+        const auto watched = watcher_ ? watcher_->list_roots() : std::vector<mon::WatchInfo>{};
+        const bool can_add = std::any_of(watched.begin(), watched.end(), [&path](const auto &root) {
+            return root.path == path && watch_active(root);
+        });
+        if (!index_menu_) {
+            index_menu_ = std::make_unique<Gtk::Menu>();
+            index_menu_->attach_to_widget(tree);
+        }
+        for (auto *child : index_menu_->get_children()) {
+            index_menu_->remove(*child);
+        }
+        auto &item = append_menu_action(
+            *index_menu_, remove ? "색인 끄기" : "이 폴더 색인하기", [this, path, remove] {
+                const auto done = [this, remove](const core::Result<void> &result) {
+                    if (!result.ok()) {
+                        show_toast(result.error().message);
+                    } else if (remove) {
+                        show_toast("색인을 지웠습니다(파일은 그대로입니다)");
+                    }
+                    refresh_index_rows();
+                    update_index_banner();
+                };
+                if (remove) {
+                    index_->remove_root(path, done);
+                } else {
+                    index_->add_root(path, done);
+                }
+            });
+        item.set_sensitive(remove || can_add);
+        if (!item.get_sensitive()) {
+            item.set_tooltip_text("감시 중인 폴더만 색인할 수 있습니다");
+        }
+        index_menu_->show_all();
+        if (event) {
+            index_menu_->popup_at_pointer(event);
+        } else {
+            index_menu_->popup_at_widget(&tree, Gdk::GRAVITY_CENTER, Gdk::GRAVITY_NORTH_WEST,
+                                         nullptr);
+            index_menu_->select_first(true);
+        }
+        return true;
+    }
+
+    void update_index_row(const Gtk::TreeModel::const_iterator &row,
+                          const std::vector<search::IndexedRoot> &roots) {
+        const std::string path = (*row)[tree_columns_.path];
+        const auto found = std::find_if(roots.begin(), roots.end(),
+                                        [&path](const auto &root) { return root.path == path; });
+        Glib::ustring status, details;
+        if (found != roots.end()) {
+            using State = search::RootIndexState;
+            switch (found->state) {
+            case State::SCANNING:
+                status = "색인 " + std::to_string(found->docs);
+                break;
+            case State::READY:
+                break;
+            case State::STALE:
+                status = "색인 오래됨";
+                break;
+            case State::LIMITED:
+                status = "색인 일부";
+                break;
+            }
+            details = (status.empty() ? Glib::ustring("색인 준비됨") : status) + " · 항목 " +
+                      std::to_string(found->docs) + "개 · 마지막 색인 " +
+                      (found->last_scan_us ? format_time(*found->last_scan_us, true) : "—") +
+                      " · 반영 대기 " + std::to_string(found->pending) + "개";
+        }
+        if (Glib::ustring((*row)[tree_columns_.index_details]) != details) {
+            (*row)[tree_columns_.index_status] = status;
+            (*row)[tree_columns_.index_details] = details;
+        }
+    }
+
+    void describe_index_row() {
+        const auto row = folder_tree_->get_selection()->get_selected();
+        const Glib::ustring details = row ? Glib::ustring((*row)[tree_columns_.index_details]) : "";
+        folder_tree_->get_accessible()->set_description(details);
+    }
+
+    void refresh_index_rows() {
+        const auto indexed = index_->roots();
+        tree_model_->foreach_iter([this, &indexed](const Gtk::TreeModel::iterator &row) {
+            update_index_row(row, indexed);
+            return false;
+        });
+        describe_index_row();
     }
 
     void build_main_area() {
@@ -1481,6 +1636,16 @@ class MainWindow::Impl : public sigc::trackable {
         search_spinner_ = Gtk::make_managed<Gtk::Spinner>();
         search_spinner_->set_no_show_all(true);
         bar->pack_start(*search_spinner_, false, false);
+        search_index_tag_ = Gtk::make_managed<Gtk::Label>("색인");
+        add_class(*search_index_tag_, "fs-chip");
+        add_class(*search_index_tag_, "fs-dim");
+        search_index_tag_->set_size_request(-1, 22);
+        search_index_tag_->set_no_show_all(true);
+        bar->pack_start(*search_index_tag_, false, false);
+        search_walk_ = Gtk::make_managed<Gtk::Button>("순회로 다시 검색");
+        search_walk_->set_no_show_all(true);
+        search_walk_->signal_clicked().connect([this] { run_search(true); });
+        bar->pack_end(*search_walk_, false, false);
         search_status_ = Gtk::make_managed<Gtk::Label>();
         search_status_->set_xalign(0);
         search_status_->set_line_wrap(true);
@@ -1672,6 +1837,7 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         search_timer_.disconnect();
+        cancel_index_search();
         update_search_conditions();
         reset_search_input(*search_, search_->get_text().empty() ? "" : "view-more-symbolic");
         for (auto *entry :
@@ -1704,6 +1870,7 @@ class MainWindow::Impl : public sigc::trackable {
             disk_view_->close();
         }
         search_timer_.disconnect();
+        cancel_index_search();
         if (search_id_ != 0) {
             searcher_->cancel(std::exchange(search_id_, 0));
             if (focus) {
@@ -1731,8 +1898,16 @@ class MainWindow::Impl : public sigc::trackable {
         return true;
     }
 
-    void start_search() {
+    void cancel_index_search() {
+        ++index_search_generation_;
+        index_spinner_timer_.disconnect();
+    }
+
+    void start_search() { run_search(false); }
+
+    void run_search(bool force_walk) {
         search_timer_.disconnect();
+        cancel_index_search();
         const auto query = search_->get_text();
         auto *tab = current_tab();
         if (shutdown_ || !tab) {
@@ -1777,6 +1952,12 @@ class MainWindow::Impl : public sigc::trackable {
         search_count_ = 0;
         search_status_->set_tooltip_text("");
         search_summary_.reset();
+        indexed_result_ = false;
+        index_pending_ = 0;
+        search_index_tag_->hide();
+        search_walk_->hide();
+        search_spinner_->stop();
+        search_spinner_->hide();
         search_state_->set_visible_child("list");
         search_bar_->get_style_context()->add_class("quiet");
         search_retry_->hide();
@@ -1814,6 +1995,17 @@ class MainWindow::Impl : public sigc::trackable {
             invalid(*search_dates_[1], message);
             return;
         }
+        if (!force_walk && index_ && options.name_mode == search::NameMode::SUBSTRING &&
+            (options.content.empty() || options.content.size() >= 3) &&
+            !(options.min_size && options.max_size && options.min_size > options.max_size) &&
+            !(options.modified_after_ns && options.modified_before_ns &&
+              options.modified_after_ns >= options.modified_before_ns)) {
+            const auto root = search_index_root();
+            if (root && root->state != search::RootIndexState::SCANNING) {
+                start_index_search(options);
+                return;
+            }
+        }
         const auto started = searcher_->start(options);
         if (!started.ok()) {
             const auto &message = started.error().message;
@@ -1837,6 +2029,57 @@ class MainWindow::Impl : public sigc::trackable {
         search_spinner_->start();
         search_back_->set_label("취소 (Esc)");
         set_search_status("찾는 중… · 0개 찾음");
+    }
+
+    std::optional<search::IndexedRoot> search_index_root() const {
+        if (index_) {
+            for (const auto &root : index_->roots()) {
+                if (core::is_ancestor(root.path, search_root_)) {
+                    return root;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    void start_index_search(const search::Query &options) {
+        search_active_options_ = options;
+        set_search_status("");
+        search_back_->set_label("취소 (Esc)");
+        index_spinner_timer_ = Glib::signal_timeout().connect(
+            [this] {
+                search_spinner_->show();
+                search_spinner_->start();
+                return false;
+            },
+            300);
+        index_->query_async({options.root, options.text, options.content, options.extensions,
+                             options.show_hidden, options.min_size, options.max_size,
+                             options.modified_after_ns, options.modified_before_ns, 5000},
+                            [this, generation = index_search_generation_](auto result) {
+                                if (generation != index_search_generation_) {
+                                    return;
+                                }
+                                index_spinner_timer_.disconnect();
+                                if (!result.ok()) {
+                                    run_search(true);
+                                    return;
+                                }
+                                indexed_result_ = true;
+                                index_pending_ = result.value().pending;
+                                search_index_tag_->show();
+                                append_search_hits(result.value().hits);
+                                search::Summary summary;
+                                summary.hits = result.value().hits.size();
+                                summary.truncated = result.value().truncated;
+                                complete_search(summary);
+                            });
+    }
+
+    void update_index_banner() {
+        if (indexed_result_ && search_summary_ && center_->get_visible_child_name() == "search") {
+            show_search_summary(*search_summary_);
+        }
     }
 
     void set_search_status(const Glib::ustring &text) {
@@ -1869,6 +2112,11 @@ class MainWindow::Impl : public sigc::trackable {
         if (id != search_id_) {
             return;
         }
+        append_search_hits(hits);
+        set_search_status("찾는 중… · " + std::to_string(search_count_) + "개 찾음");
+    }
+
+    void append_search_hits(const std::vector<search::Hit> &hits) {
         for (const auto &hit : hits) {
             const auto &entry = hit.entry;
             const auto name = Glib::ustring(display_path(entry.name));
@@ -1910,7 +2158,6 @@ class MainWindow::Impl : public sigc::trackable {
             chip.first->set_label(extension + " " + std::to_string(chip.second));
         }
         search_count_ += hits.size();
-        set_search_status("찾는 중… · " + std::to_string(search_count_) + "개 찾음");
     }
 
     Glib::ustring matched_name(const Glib::ustring &name) const {
@@ -1943,10 +2190,10 @@ class MainWindow::Impl : public sigc::trackable {
             return;
         }
         search_id_ = 0;
-        search_spinner_->stop();
-        search_spinner_->hide();
-        search_back_->set_label("폴더로 돌아가기 (Esc)");
         if (!result.ok()) {
+            search_spinner_->stop();
+            search_spinner_->hide();
+            search_back_->set_label("폴더로 돌아가기 (Esc)");
             if (result.error().code == core::ErrorCode::CANCELLED) {
                 set_search_status("검색을 취소했습니다");
             } else {
@@ -1954,9 +2201,16 @@ class MainWindow::Impl : public sigc::trackable {
             }
             return;
         }
+        complete_search(result.value());
+    }
+
+    void complete_search(const search::Summary &summary) {
+        search_spinner_->stop();
+        search_spinner_->hide();
+        search_back_->set_label("폴더로 돌아가기 (Esc)");
         search_model_->set_sort_column(result_columns_.name, Gtk::SORT_ASCENDING);
-        search_summary_ = result.value();
-        show_search_summary(result.value());
+        search_summary_ = summary;
+        show_search_summary(summary);
     }
 
     void show_search_summary(const search::Summary &summary) {
@@ -1965,9 +2219,23 @@ class MainWindow::Impl : public sigc::trackable {
         const bool content = !search_active_options_.content.empty();
         const auto skipped_content =
             content ? " · 내용 건너뜀 " + std::to_string(summary.content_skipped) : "";
-        set_search_status(std::to_string(count) + "개 찾음 · 폴더 " +
-                          std::to_string(summary.dirs_scanned) + "개 · 접근 불가 " + denied + "개" +
-                          (summary.truncated ? " · 결과 한도 도달" : "") + skipped_content);
+        const auto root = indexed_result_ ? search_index_root() : std::nullopt;
+        const bool stale =
+            indexed_result_ && (!root || root->state == search::RootIndexState::STALE);
+        auto status = std::to_string(count) + "개 찾음";
+        if (indexed_result_) {
+            if (stale) {
+                status += " · 색인이 오래됐을 수 있습니다 · 감시를 다시 시작하면 맞춥니다";
+            }
+            if (index_pending_ > 0) {
+                status += " · 반영 대기 " + std::to_string(index_pending_) + "개";
+            }
+        } else {
+            status += " · 폴더 " + std::to_string(summary.dirs_scanned) + "개 · 접근 불가 " +
+                      denied + "개" + skipped_content;
+        }
+        search_walk_->set_visible(stale);
+        set_search_status(status + (summary.truncated ? " · 결과 한도 도달" : ""));
         search_details_->set_visible(content && summary.content_skipped > 0);
         std::string skipped;
         for (const auto &path : summary.denied) {
@@ -4038,7 +4306,7 @@ class MainWindow::Impl : public sigc::trackable {
                 return true;
             }
         }
-        if (focus != nullptr && focus->is_ancestor(*panel_)) {
+        if (focus == folder_tree_ || (focus != nullptr && focus->is_ancestor(*panel_))) {
             return false;
         }
         if (focus != nullptr && focus->is_ancestor(*bottom_switcher_) &&
@@ -4542,6 +4810,9 @@ class MainWindow::Impl : public sigc::trackable {
         if (history_) {
             history_->record_events(events);
         }
+        if (index_) {
+            index_->apply_events(events);
+        }
         std::vector<core::EventPtr> visible_events;
         visible_events.reserve(events.size());
         bool log_changed = false;
@@ -4835,6 +5106,25 @@ class MainWindow::Impl : public sigc::trackable {
             (previous == mon::WatchState::REGISTERING || previous == mon::WatchState::RESYNCING ||
              previous == mon::WatchState::PAUSED)) {
             history_->scan_root(info.path, info.mode == mon::WatchMode::RECURSIVE);
+        }
+        if (index_ && previous != info.state) {
+            if (watch_active(info) && !core::is_ancestor(nav::home(), info.path)) {
+                const auto rows = tree_model_->children();
+                const bool exists =
+                    std::any_of(rows.begin(), rows.end(), [this, &info](const auto &row) {
+                        return std::string(row[tree_columns_.path]) == info.path;
+                    });
+                if (!exists) {
+                    append_folder(tree_model_->append(), info.path);
+                }
+            }
+            if (watch_active(info)) {
+                index_->set_watched(info.path, true);
+            } else if (info.state == mon::WatchState::STOPPED ||
+                       info.state == mon::WatchState::ERROR ||
+                       info.state == mon::WatchState::PAUSED) {
+                index_->set_watched(info.path, false);
+            }
         }
         previous = info.state;
         if (info.state == mon::WatchState::STOPPED) {
@@ -5324,6 +5614,13 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::Stack *center_ = nullptr;
     std::unique_ptr<search::Searcher> searcher_ = std::make_unique<search::Searcher>();
     search::SearchId search_id_ = 0;
+    std::unique_ptr<search::Index> index_;
+    sigc::connection index_spinner_timer_;
+    std::uint64_t index_search_generation_ = 0;
+    std::uint64_t index_pending_ = 0;
+    bool indexed_result_ = false;
+    Gtk::Label *search_index_tag_ = nullptr;
+    Gtk::Button *search_walk_ = nullptr;
     std::optional<search::Summary> search_summary_;
     std::map<Glib::ustring, std::pair<Gtk::ToggleButton *, std::size_t>> search_extensions_;
     Gtk::Box *search_chips_ = nullptr;
@@ -5405,13 +5702,17 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::Paned *content_ = nullptr;
     Gtk::Box *sidebar_ = nullptr;
     Gtk::ListBox *bookmarks_box_ = nullptr;
+    Gtk::TreeView *folder_tree_ = nullptr;
+    std::unique_ptr<Gtk::Menu> index_menu_;
     struct FolderColumns : Gtk::TreeModel::ColumnRecord {
         FolderColumns() {
             add(name);
             add(path);
             add(loaded);
+            add(index_status);
+            add(index_details);
         }
-        Gtk::TreeModelColumn<Glib::ustring> name;
+        Gtk::TreeModelColumn<Glib::ustring> name, index_status, index_details;
         Gtk::TreeModelColumn<std::string> path;
         Gtk::TreeModelColumn<bool> loaded;
     } tree_columns_;
