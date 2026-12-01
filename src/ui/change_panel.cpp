@@ -11,6 +11,10 @@
 #include "diff/diff.hpp"
 #include "pre/pre.hpp"
 
+#if FILESCOPE_HAVE_LIBARCHIVE
+#include "arc/arc.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -51,6 +55,10 @@ struct Comparison {
     Pixbuf after;
     diff::ImageDiff image;
     std::optional<diff::BinaryDiff> binary;
+#if FILESCOPE_HAVE_LIBARCHIVE
+    bool paragraphs = false;
+    std::string document_error;
+#endif
 };
 
 // The stored byte limit alone cannot bound the memory needed to decode a PNG.
@@ -169,16 +177,61 @@ Comparison compare_text(const std::string &before, const std::string &after, boo
     return comparison;
 }
 
+#if FILESCOPE_HAVE_LIBARCHIVE
+core::Result<std::string> read_paragraph_lines(const std::string &bytes) {
+    const auto paragraphs = arc::document_paragraphs(bytes);
+    if (!paragraphs) {
+        return paragraphs.error();
+    }
+    std::string lines;
+    for (const auto &paragraph : paragraphs.value()) {
+        // Keep document line breaks inside the paragraph's diff line.
+        for (const char ch : paragraph) {
+            if (ch == '\n' || ch == '\r') {
+                lines += "\u2028";
+            } else {
+                lines += ch;
+            }
+        }
+        lines += '\n';
+    }
+    return lines;
+}
+#endif
+
 Comparison compare_content(const std::optional<std::string> &old_bytes, const std::string &after,
+#if FILESCOPE_HAVE_LIBARCHIVE
+                           bool document,
+#endif
                            GCancellable *cancel) {
     const std::string empty;
     const auto &before = old_bytes ? *old_bytes : empty;
     const auto kind = diff::classify(after);
-    if (kind == diff::ContentKind::TEXT && diff::classify(before) == kind) {
+    const auto old_kind = diff::classify(before);
+    if (kind == diff::ContentKind::TEXT && old_kind == kind) {
         return compare_text(before, after, !old_bytes, cancel);
     }
     Comparison comparison;
-    if (kind == diff::ContentKind::IMAGE && (!old_bytes || diff::classify(before) == kind)) {
+#if FILESCOPE_HAVE_LIBARCHIVE
+    if (document && old_bytes && kind == diff::ContentKind::BINARY && old_kind == kind) {
+        auto old_lines = read_paragraph_lines(before);
+        if (g_cancellable_is_cancelled(cancel)) {
+            return {};
+        }
+        if (!old_lines) {
+            comparison.document_error = old_lines.error().message;
+        } else {
+            auto new_lines = read_paragraph_lines(after);
+            if (new_lines) {
+                comparison = compare_text(old_lines.value(), new_lines.value(), false, cancel);
+                comparison.paragraphs = true;
+                return comparison;
+            }
+            comparison.document_error = new_lines.error().message;
+        }
+    }
+#endif
+    if (kind == diff::ContentKind::IMAGE && (!old_bytes || old_kind == kind)) {
         comparison.kind = kind;
         comparison.before = old_bytes ? decode_image(before) : Pixbuf{};
         if (!g_cancellable_is_cancelled(cancel)) {
@@ -610,7 +663,10 @@ class ChangePanel::Impl : public sigc::trackable {
             auto file = std::move(*text_file_result_);
             text_file_result_.reset();
             if (file && !error) {
-                text_editor_->get_buffer()->set_text(file->contents);
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+                text_language_ = set_preview_language(*text_editor_, text_path_);
+#endif
+                set_preview_text(*text_editor_, file->contents);
                 text_file_ = std::move(file);
                 text_editor_->get_buffer()->set_modified(false);
                 text_scroll_->show();
@@ -708,7 +764,7 @@ class ChangePanel::Impl : public sigc::trackable {
         text_save_ = &append_button(*actions, "저장 (Ctrl+S)", [this] { save_text(false); });
         text_cancel_ = &append_button(*actions, "편집 취소", [this] {
             if (text_file_) {
-                text_editor_->get_buffer()->set_text(text_file_->contents);
+                set_preview_text(*text_editor_, text_file_->contents);
                 text_editor_->get_buffer()->set_modified(false);
             }
             text_editing_ = false;
@@ -725,12 +781,11 @@ class ChangePanel::Impl : public sigc::trackable {
         page->pack_start(*text_confirmation_, false, false);
 
         text_scroll_ = Gtk::make_managed<Gtk::ScrolledWindow>();
-        text_editor_ = Gtk::make_managed<Gtk::TextView>();
+        text_editor_ = &make_preview_text_view();
         text_editor_->get_accessible()->set_name("파일 내용");
         text_editor_->get_style_context()->add_class("fs-change-diff");
         text_editor_->set_monospace(true);
         text_editor_->set_editable(false);
-        enable_preview_line_numbers(*text_editor_);
         text_editor_->get_buffer()->signal_modified_changed().connect([this] {
             if (showing_text() && text_editing_) {
                 update_text_mode();
@@ -872,6 +927,11 @@ class ChangePanel::Impl : public sigc::trackable {
                                  std::to_string(text_editor_->get_buffer()->get_line_count()) +
                                  "줄 · " + format_bytes(stamp->size));
         }
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+        if (!text_language_.empty()) {
+            text_mode_->set_text(text_mode_->get_text() + " · " + text_language_);
+        }
+#endif
     }
 
     std::string text_facts(const fs::FileStamp &stamp) const {
@@ -1015,6 +1075,9 @@ class ChangePanel::Impl : public sigc::trackable {
     struct Input {
         std::optional<std::string> before;
         std::string after;
+#if FILESCOPE_HAVE_LIBARCHIVE
+        bool document = false;
+#endif
     };
 
     struct Request {
@@ -1265,7 +1328,16 @@ class ChangePanel::Impl : public sigc::trackable {
         if (!result.ok()) {
             progress_->set_text("이전 버전을 읽을 수 없습니다 · " + result.error().message);
         } else {
-            start_comparison({std::move(result).value(), std::move(after)});
+            Input input{std::move(result).value(), std::move(after)};
+#if FILESCOPE_HAVE_LIBARCHIVE
+            const auto dot = file_.path.find_last_of('.');
+            if (dot != std::string::npos) {
+                const auto *extension = file_.path.c_str() + dot;
+                input.document = g_ascii_strcasecmp(extension, ".docx") == 0 ||
+                                 g_ascii_strcasecmp(extension, ".odt") == 0;
+            }
+#endif
+            start_comparison(std::move(input));
         }
     }
 
@@ -1295,8 +1367,12 @@ class ChangePanel::Impl : public sigc::trackable {
         g_assert_true(request.submitted.load(std::memory_order_acquire));
         try {
             if (!g_cancellable_is_cancelled(cancel)) {
-                request.comparison.emplace(
-                    compare_content(request.input.before, request.input.after, cancel));
+                request.comparison.emplace(compare_content(request.input.before,
+                                                           request.input.after,
+#if FILESCOPE_HAVE_LIBARCHIVE
+                                                           request.input.document,
+#endif
+                                                           cancel));
             }
         } catch (const std::exception &error) {
             g_debug("FileScope comparison failed: %s", error.what());
@@ -1354,6 +1430,18 @@ class ChangePanel::Impl : public sigc::trackable {
         const auto &latest = file_.versions.front();
         const auto *before = previous_version();
         const std::string first = before ? "" : "새 파일 · 이전 버전 없음 · ";
+#if FILESCOPE_HAVE_LIBARCHIVE
+        if (comparison.paragraphs) {
+            auto &mode = append_label(*body_, "문단 비교", "fs-preview-mode");
+            mode.set_tooltip_text("글자만 비교합니다. 서식·그림은 비교하지 않습니다");
+        } else if (!comparison.document_error.empty()) {
+            append_label(*body_,
+                         "문서 내용을 읽지 못해 바이트로 비교합니다: " +
+                             display_path(comparison.document_error.substr(
+                                 0, comparison.document_error.find('\n'))),
+                         "fs-dim");
+        }
+#endif
         switch (comparison.kind) {
         case diff::ContentKind::TEXT:
             progress_->set_text(comparison.summary);
@@ -2733,6 +2821,9 @@ class ChangePanel::Impl : public sigc::trackable {
     job::JobQueue &queue_;
     Gtk::Stack *views_ = nullptr;
     Gtk::TextView *text_editor_ = nullptr;
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+    std::string text_language_;
+#endif
     Gtk::ScrolledWindow *text_scroll_ = nullptr;
     Preview *preview_ = nullptr;
     bool preview_mode_ = false;

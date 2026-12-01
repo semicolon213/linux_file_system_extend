@@ -11,7 +11,11 @@
 
 namespace filescope::ui {
 
-void enable_preview_line_numbers(Gtk::TextView &editor);
+Gtk::TextView &make_preview_text_view();
+void set_preview_text(Gtk::TextView &editor, const Glib::ustring &text);
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+std::string set_preview_language(Gtk::TextView &editor, const std::string &path);
+#endif
 
 class Preview final : public Gtk::Box {
   public:
@@ -20,6 +24,9 @@ class Preview final : public Gtk::Box {
     ~Preview() override;
     void show_file(std::string path, bool directory, bool deleted);
     void clear();
+#if FILESCOPE_HAVE_LIBARCHIVE
+    bool archive_list_has_focus() const;
+#endif
 
   private:
     class Impl;

@@ -5,8 +5,20 @@
 #include "diff/diff.hpp"
 #include "pre/pre.hpp"
 
+#if FILESCOPE_HAVE_LIBARCHIVE
+#include "arc/arc.hpp"
+#endif
+
 #include <giomm/appinfo.h>
 #include <gtkmm.h>
+
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+#include <gtksourceview/gtksource.h>
+#endif
+#if FILESCOPE_HAVE_POPPLER
+#include <cmath>
+#include <poppler.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -29,7 +41,19 @@ constexpr std::size_t kReadLimit = std::size_t{4} * 1024 * 1024;
 constexpr std::size_t kImageLimit = std::size_t{32} * 1024 * 1024;
 constexpr int kImageSide = 8192;
 
-enum class View : std::uint8_t { MESSAGE, TEXT, IMAGE, CSV, HEX };
+enum class View : std::uint8_t {
+    MESSAGE,
+    TEXT,
+    IMAGE,
+    CSV,
+    HEX,
+#if FILESCOPE_HAVE_LIBARCHIVE
+    ARCHIVE,
+#endif
+#if FILESCOPE_HAVE_POPPLER
+    PDF,
+#endif
+};
 
 struct Content {
     View view = View::MESSAGE;
@@ -42,6 +66,14 @@ struct Content {
     std::uint64_t size = 0;
     std::uint64_t offset = 0;
     bool open = false;
+#if FILESCOPE_HAVE_LIBARCHIVE
+    arc::Listing archive;
+#endif
+#if FILESCOPE_HAVE_POPPLER
+    Cairo::RefPtr<Cairo::ImageSurface> pdf;
+    int page = 0;
+    int pages = 0;
+#endif
 };
 
 Content message(std::string title, std::string detail = {}, bool open = false,
@@ -57,6 +89,68 @@ Content message(std::string title, std::string detail = {}, bool open = false,
 std::string dimensions(int width, int height) {
     return std::to_string(width) + " × " + std::to_string(height);
 }
+
+#if FILESCOPE_HAVE_POPPLER
+Content pdf_content(const std::string &path, int requested) {
+    const core::UniqueFd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    struct stat info {};
+    if (!fd || fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
+        return message("PDF를 읽을 수 없습니다", {}, true, "PDF");
+    }
+    const auto size = static_cast<std::uint64_t>(info.st_size);
+    const auto bytes = presentation::format_bytes(size);
+    if (size > std::uint64_t{64} * 1024 * 1024) {
+        return message("PDF가 커서 미리 보지 않습니다", bytes, true, "PDF");
+    }
+    const auto uri = "file:///proc/self/fd/" + std::to_string(fd.get());
+    GError *raw_error = nullptr;
+    const auto unref = [](void *object) { g_object_unref(object); };
+    const std::unique_ptr<PopplerDocument, decltype(unref)> doc(
+        poppler_document_new_from_file(uri.c_str(), nullptr, &raw_error), unref);
+    const std::unique_ptr<GError, decltype(&g_error_free)> error(raw_error, g_error_free);
+    if (!doc) {
+        if (g_error_matches(error.get(), POPPLER_ERROR, POPPLER_ERROR_ENCRYPTED)) {
+            return message("암호로 보호된 PDF입니다", {}, true, "PDF");
+        }
+        return message("PDF를 읽을 수 없습니다", error ? error->message : "", true, "PDF");
+    }
+    Content content;
+    content.pages = poppler_document_get_n_pages(doc.get());
+    if (content.pages <= 0) {
+        return message("빈 PDF입니다", {}, true, "PDF");
+    }
+    content.page = std::clamp(requested, 0, content.pages - 1);
+    const std::unique_ptr<PopplerPage, decltype(unref)> page(
+        poppler_document_get_page(doc.get(), content.page), unref);
+    double width = 0, height = 0;
+    if (page) {
+        poppler_page_get_size(page.get(), &width, &height);
+    }
+    if (!std::isfinite(width) || width <= 0 || !std::isfinite(height) || height <= 0) {
+        return message("PDF 페이지를 읽을 수 없습니다", {}, true, "PDF");
+    }
+    const auto scale = std::min(2048 / std::max(1.0, width), 4096 / std::max(1.0, height));
+    content.pdf = Cairo::ImageSurface::create(Cairo::FORMAT_RGB24,
+                                              std::max(1, static_cast<int>(width * scale)),
+                                              std::max(1, static_cast<int>(height * scale)));
+    const auto context = Cairo::Context::create(content.pdf);
+    context->set_source_rgb(1, 1, 1);
+    context->paint();
+    context->scale(scale, scale);
+    poppler_page_render(page.get(), context->cobj());
+    content.pdf->flush();
+    content.view = View::PDF;
+    content.mode = "PDF";
+    const bool a4 = (std::abs(width - 595) < 2 && std::abs(height - 842) < 2) ||
+                    (std::abs(height - 595) < 2 && std::abs(width - 842) < 2);
+    const auto paper = a4 ? "A4"
+                          : dimensions(static_cast<int>(std::min(width, 1000000.0)),
+                                       static_cast<int>(std::min(height, 1000000.0))) +
+                                " pt";
+    content.detail = paper + " · " + bytes;
+    return content;
+}
+#endif
 
 Content image_content(const std::string &path, std::uint64_t size, GCancellable *cancel) {
     if (size > kImageLimit) {
@@ -135,36 +229,16 @@ Content image_content(const std::string &path, std::uint64_t size, GCancellable 
     return message("이미지를 읽을 수 없습니다", "이미지 데이터가 없습니다", false, "이미지");
 }
 
-Content read_content(const std::string &path, bool directory, bool deleted,
-                     std::optional<std::uint64_t> hex_offset, GCancellable *cancel) {
-    if (deleted) {
-        return message("파일이 없어졌습니다");
-    }
-    if (directory) {
-        std::error_code error;
-        std::filesystem::directory_iterator next(path, error), end;
-        std::size_t count = 0;
-        while (!error && next != end && !g_cancellable_is_cancelled(cancel)) {
-            ++count;
-            next.increment(error);
-        }
-        return message("폴더는 미리 보지 않습니다" +
-                           (error ? std::string{} : " · 항목 " + std::to_string(count) + "개"),
-                       error ? error.message() : "");
-    }
+std::string lower_extension(const std::string &path) {
     auto extension = std::filesystem::path(path).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(), g_ascii_tolower);
+    return extension;
+}
+
+Content window_content(pre::Window data, const std::string &extension, bool hex_only) {
     const bool csv = extension == ".csv" || extension == ".tsv";
-    const auto window =
-        pre::read_window(path, hex_offset.value_or(0), hex_offset ? kPage : kReadLimit);
-    if (!window) {
-        return window.error().code == core::ErrorCode::NOT_FOUND
-                   ? message("파일이 없어졌습니다")
-                   : message("파일을 열 수 없습니다", window.error().message, true);
-    }
-    const auto &data = window.value();
     auto sample = std::string_view(data.bytes);
-    if (!hex_offset && data.file_size > sample.size()) {
+    if (!hex_only && data.file_size > sample.size()) {
         const char *end = nullptr;
         if (!g_utf8_validate_len(sample.data(), sample.size(), &end) &&
             sample.data() + sample.size() - end < 4 &&
@@ -172,12 +246,8 @@ Content read_content(const std::string &path, bool directory, bool deleted,
             sample = sample.substr(0, end - sample.data());
         }
     }
-    const auto kind = diff::classify(sample);
-    if (!hex_offset && kind == diff::ContentKind::IMAGE) {
-        return image_content(path, data.file_size, cancel);
-    }
     Content content;
-    if (!hex_offset && kind == diff::ContentKind::TEXT) {
+    if (!hex_only && diff::classify(sample) == diff::ContentKind::TEXT) {
         if (csv) {
             pre::CsvOptions options;
             options.delimiter = extension == ".tsv" ? '\t' : ',';
@@ -200,7 +270,7 @@ Content read_content(const std::string &path, bool directory, bool deleted,
             }
             content.view = View::TEXT;
             content.mode = "텍스트";
-            content.text = data.bytes;
+            content.text = std::move(data.bytes);
             return content;
         }
     }
@@ -227,6 +297,127 @@ Content read_content(const std::string &path, bool directory, bool deleted,
     return content;
 }
 
+Content read_content(const std::string &path, bool directory, bool deleted,
+                     std::optional<std::uint64_t> hex_offset, GCancellable *cancel) {
+    if (deleted) {
+        return message("파일이 없어졌습니다");
+    }
+    if (directory) {
+        std::error_code error;
+        std::filesystem::directory_iterator next(path, error), end;
+        std::size_t count = 0;
+        while (!error && next != end && !g_cancellable_is_cancelled(cancel)) {
+            ++count;
+            next.increment(error);
+        }
+        return message("폴더는 미리 보지 않습니다" +
+                           (error ? std::string{} : " · 항목 " + std::to_string(count) + "개"),
+                       error ? error.message() : "");
+    }
+    const auto extension = lower_extension(path);
+#if FILESCOPE_HAVE_POPPLER
+    if (!hex_offset && extension == ".pdf") {
+        return pdf_content(path, 0);
+    }
+#endif
+    auto window = pre::read_window(path, hex_offset.value_or(0), hex_offset ? kPage : kReadLimit);
+    if (!window) {
+        return window.error().code == core::ErrorCode::NOT_FOUND
+                   ? message("파일이 없어졌습니다")
+                   : message("파일을 열 수 없습니다", window.error().message, true);
+    }
+    auto data = std::move(window).value();
+    if (!hex_offset) {
+#if FILESCOPE_HAVE_POPPLER
+        if (data.bytes.compare(0, 5, "%PDF-") == 0) {
+            return pdf_content(path, 0);
+        }
+#endif
+        if (diff::classify(data.bytes) == diff::ContentKind::IMAGE) {
+            return image_content(path, data.file_size, cancel);
+        }
+#if FILESCOPE_HAVE_LIBARCHIVE
+        const bool archive_extension = extension == ".zip" || extension == ".tar" ||
+                                       extension == ".7z" || extension == ".gz" ||
+                                       extension == ".xz" || extension == ".rar";
+        const auto cancellable = Glib::wrap(cancel, true);
+        auto listing = arc::list(path, {}, cancellable);
+        // A zero-filled file is indistinguishable from an empty, uncompressed tar.
+        if (listing && (archive_extension || !listing.value().entries.empty() ||
+                        data.bytes.find_first_not_of('\0') != std::string::npos)) {
+            Content content;
+            content.view = View::ARCHIVE;
+            content.mode = "압축 목록";
+            content.archive = std::move(listing).value();
+            content.detail = presentation::display_path(content.archive.format);
+            if (content.detail.compare(0, 3, "ZIP") == 0) {
+                content.detail = "ZIP";
+            }
+            return content;
+        }
+        if (!listing && archive_extension &&
+            listing.error().code != core::ErrorCode::NOT_SUPPORTED) {
+            return message("압축 목록을 읽을 수 없습니다",
+                           presentation::display_path(listing.error().message), true, "압축 목록");
+        }
+#endif
+    }
+    return window_content(std::move(data), extension, hex_offset.has_value());
+}
+
+#if FILESCOPE_HAVE_LIBARCHIVE
+Content read_archive_entry(const std::string &path, const std::string &entry,
+                           std::optional<std::uint64_t> offset, GCancellable *cancel) {
+    const auto cancellable = Glib::wrap(cancel, true);
+    auto result = arc::read_entry(path, entry, {}, cancellable);
+    if (!result) {
+        return message(result.error().code == core::ErrorCode::TOO_LARGE
+                           ? "미리보기 한도(4 MiB)를 넘는 항목입니다"
+                           : "압축 항목을 읽을 수 없습니다",
+                       presentation::display_path(result.error().message));
+    }
+    auto bytes = std::move(result).value();
+    const auto size = bytes.size();
+    if (!offset && diff::classify(bytes) == diff::ContentKind::IMAGE) {
+        try {
+            auto loader = Gdk::PixbufLoader::create();
+            int width = 0, height = 0;
+            loader->signal_size_prepared().connect([&](int w, int h) {
+                width = w;
+                height = h;
+                if (w > kImageSide || h > kImageSide) {
+                    loader->set_size(1, 1);
+                }
+            });
+            const bool written = gdk_pixbuf_loader_write(
+                loader->gobj(), reinterpret_cast<const guchar *>(bytes.data()), size, nullptr);
+            const bool closed = gdk_pixbuf_loader_close(loader->gobj(), nullptr);
+            if (width > kImageSide || height > kImageSide) {
+                return message("이미지가 커서 미리 보지 않습니다", dimensions(width, height), false,
+                               "이미지");
+            }
+            if (written && closed && loader->get_pixbuf()) {
+                Content content;
+                content.view = View::IMAGE;
+                content.mode = "이미지";
+                content.image = loader->get_pixbuf();
+                content.detail =
+                    dimensions(width, height) + " · " + presentation::format_bytes(size);
+                return content;
+            }
+        } catch (const Glib::Error &error) {
+            return message("이미지를 읽을 수 없습니다", error.what(), false, "이미지");
+        }
+        return message("이미지를 읽을 수 없습니다", {}, false, "이미지");
+    }
+    if (offset) {
+        bytes.erase(0, std::min<std::uint64_t>(*offset, size));
+    }
+    return window_content({std::move(bytes), offset.value_or(0), size}, lower_extension(entry),
+                          offset.has_value());
+}
+#endif
+
 std::string hex_address(std::uint64_t value) {
     std::ostringstream text;
     text << "0x" << std::hex << std::setfill('0') << std::setw(8) << value;
@@ -239,7 +430,45 @@ void name(Gtk::Widget &widget, const Glib::ustring &value) {
 
 } // namespace
 
-void enable_preview_line_numbers(Gtk::TextView &editor) {
+void set_preview_text(Gtk::TextView &editor, const Glib::ustring &text) {
+    const auto buffer = editor.get_buffer();
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+    auto *source = GTK_SOURCE_BUFFER(buffer->gobj());
+    gtk_source_buffer_begin_not_undoable_action(source);
+#endif
+    buffer->set_text(text);
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+    gtk_source_buffer_end_not_undoable_action(source);
+#endif
+}
+
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+Gtk::TextView &make_preview_text_view() {
+    auto *source = GTK_SOURCE_VIEW(gtk_source_view_new());
+    gtk_source_view_set_show_line_numbers(source, true);
+    gtk_source_view_set_highlight_current_line(source, true);
+    auto *manager = gtk_source_style_scheme_manager_get_default();
+    auto *scheme = gtk_source_style_scheme_manager_get_scheme(manager, "oblivion");
+    if (!scheme) {
+        scheme = gtk_source_style_scheme_manager_get_scheme(manager, "classic");
+    }
+    auto *buffer = GTK_SOURCE_BUFFER(gtk_text_view_get_buffer(GTK_TEXT_VIEW(source)));
+    gtk_source_buffer_set_style_scheme(buffer, scheme);
+    auto &editor = *Gtk::manage(Glib::wrap(GTK_TEXT_VIEW(source)));
+    editor.get_style_context()->add_class("fs-source-preview");
+    return editor;
+}
+
+std::string set_preview_language(Gtk::TextView &editor, const std::string &path) {
+    auto *language = gtk_source_language_manager_guess_language(
+        gtk_source_language_manager_get_default(), path.c_str(), nullptr);
+    auto *buffer = GTK_SOURCE_BUFFER(gtk_text_view_get_buffer(editor.gobj()));
+    gtk_source_buffer_set_language(buffer, language);
+    return language ? gtk_source_language_get_name(language) : "";
+}
+#else
+Gtk::TextView &make_preview_text_view() {
+    auto &editor = *Gtk::make_managed<Gtk::TextView>();
     editor.set_border_window_size(Gtk::TEXT_WINDOW_LEFT, 38);
     editor.signal_draw().connect(
         [&editor](const Cairo::RefPtr<Cairo::Context> &cr) {
@@ -282,7 +511,9 @@ void enable_preview_line_numbers(Gtk::TextView &editor) {
             return false;
         },
         true);
+    return editor;
 }
+#endif
 
 class Preview::Impl final {
   public:
@@ -297,7 +528,15 @@ class Preview::Impl final {
         view_.get_style_context()->add_class("fs-preview-mode");
         detail_.get_style_context()->add_class("fs-dim");
         header_.set_active(true);
-        header_.signal_toggled().connect([this] { render_csv(); });
+        header_.signal_toggled().connect([this] {
+            if (content_.view == View::CSV) {
+                reset_body();
+#if FILESCOPE_HAVE_LIBARCHIVE
+                render_entry_header();
+#endif
+                render_csv();
+            }
+        });
         box_.pack_start(body_);
     }
 
@@ -310,7 +549,19 @@ class Preview::Impl final {
         cancel_request();
         reset_body();
         content_ = {};
+#if FILESCOPE_HAVE_LIBARCHIVE
+        entry_.clear();
+#endif
     }
+
+#if FILESCOPE_HAVE_LIBARCHIVE
+    bool archive_list_has_focus() const {
+        const auto *window = dynamic_cast<const Gtk::Window *>(box_.get_toplevel());
+        const auto *focus = window ? window->get_focus() : nullptr;
+        return content_.view == View::ARCHIVE && dynamic_cast<const Gtk::TreeView *>(focus) &&
+               focus->is_ancestor(box_);
+    }
+#endif
 
     void cancel_request() {
         pending_.reset();
@@ -320,32 +571,64 @@ class Preview::Impl final {
         }
     }
 
-    void load(std::string path, bool directory, bool deleted,
-              std::optional<std::uint64_t> offset = {}) {
-        cancel_request();
+    void load(std::string path, bool directory, bool deleted) {
         path_ = std::move(path);
+        directory_ = directory;
+        deleted_ = deleted;
+#if FILESCOPE_HAVE_LIBARCHIVE
+        entry_.clear();
+        focus_archive_ = false;
+#endif
+#if FILESCOPE_HAVE_POPPLER
+        pdf_focus_ = PdfFocus::NONE;
+#endif
+        request_content();
+    }
+
+  private:
+    void request_content(std::optional<std::uint64_t> offset = {}
+#if FILESCOPE_HAVE_POPPLER
+                         ,
+                         std::optional<int> pdf_page = {}
+#endif
+    ) {
+        cancel_request();
         if (path_.empty()) {
             return;
         }
-        directory_ = directory;
-        deleted_ = deleted;
         if (!offset) {
             content_ = {};
             focus_hex_ = false;
-            show_loading();
+#if FILESCOPE_HAVE_POPPLER
+            if (pdf_page || (!directory_ && !deleted_ && lower_extension(preview_path()) == ".pdf"
+#if FILESCOPE_HAVE_LIBARCHIVE
+                             && entry_.empty()
+#endif
+                                 )) {
+                show_pdf_loading();
+            } else
+#endif
+            {
+                show_loading();
+            }
         }
         auto request = std::make_unique<Request>();
         request->owner = this;
         request->life = life_;
         request->path = path_;
-        request->directory = directory;
-        request->deleted = deleted;
+        request->directory = directory_;
+        request->deleted = deleted_;
         request->offset = offset;
+#if FILESCOPE_HAVE_LIBARCHIVE
+        request->entry = entry_;
+#endif
+#if FILESCOPE_HAVE_POPPLER
+        request->pdf_page = pdf_page;
+#endif
         pending_ = std::move(request);
         start_pending();
     }
 
-  private:
     struct Request {
         Impl *owner = nullptr;
         std::weak_ptr<int> life;
@@ -353,6 +636,12 @@ class Preview::Impl final {
         bool directory = false;
         bool deleted = false;
         std::optional<std::uint64_t> offset;
+#if FILESCOPE_HAVE_LIBARCHIVE
+        std::string entry;
+#endif
+#if FILESCOPE_HAVE_POPPLER
+        std::optional<int> pdf_page;
+#endif
         Content content;
         std::atomic<bool> submitted{false};
         std::atomic<bool> completed{false};
@@ -378,8 +667,21 @@ class Preview::Impl final {
         g_assert_true(request.submitted.load(std::memory_order_acquire));
         try {
             if (!g_cancellable_is_cancelled(cancel)) {
-                request.content = read_content(request.path, request.directory, request.deleted,
-                                               request.offset, cancel);
+#if FILESCOPE_HAVE_LIBARCHIVE
+                if (!request.entry.empty()) {
+                    request.content =
+                        read_archive_entry(request.path, request.entry, request.offset, cancel);
+                } else
+#endif
+#if FILESCOPE_HAVE_POPPLER
+                    if (request.pdf_page) {
+                    request.content = pdf_content(request.path, *request.pdf_page);
+                } else
+#endif
+                {
+                    request.content = read_content(request.path, request.directory, request.deleted,
+                                                   request.offset, cancel);
+                }
             }
         } catch (const std::exception &error) {
             request.content = message("파일을 열 수 없습니다", error.what(), true);
@@ -430,6 +732,9 @@ class Preview::Impl final {
     void show_loading() {
         reset_body();
         set_mode({}, {}, false);
+#if FILESCOPE_HAVE_LIBARCHIVE
+        render_entry_header();
+#endif
         auto *skeleton = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
         name(*skeleton, "불러오는 중…");
         for (int i = 0; i < 6; ++i) {
@@ -441,12 +746,296 @@ class Preview::Impl final {
         body_.show_all();
     }
 
+#if FILESCOPE_HAVE_LIBARCHIVE
+    struct ArchiveColumns : Gtk::TreeModel::ColumnRecord {
+        Gtk::TreeModelColumn<unsigned> index;
+        Gtk::TreeModelColumn<Glib::ustring> path, folder_icon, size, time, status_icon, reason;
+        Gtk::TreeModelColumn<bool> unsafe;
+
+        ArchiveColumns() {
+            add(index);
+            add(path);
+            add(folder_icon);
+            add(size);
+            add(time);
+            add(status_icon);
+            add(reason);
+            add(unsafe);
+        }
+    };
+
+    void render_entry_header() {
+        if (entry_.empty()) {
+            return;
+        }
+        auto *bar = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        auto *back = Gtk::make_managed<Gtk::Button>("← 압축 목록");
+        name(*back, "압축 목록으로 돌아가기");
+        back->signal_clicked().connect([this] {
+            entry_.clear();
+            focus_archive_ = true;
+            request_content();
+        });
+        auto *path = Gtk::make_managed<Gtk::Label>(presentation::display_path(entry_));
+        path->set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
+        path->set_xalign(0);
+        path->get_style_context()->add_class("fs-data");
+        bar->pack_start(*back, false, false);
+        bar->pack_start(*path);
+        body_.pack_start(*bar, false, false);
+    }
+
+    void render_archive() {
+        if (content_.archive.truncated) {
+            label("처음 10,000개 항목만 보입니다", "fs-preview-notice");
+        }
+        auto *table = Gtk::make_managed<Gtk::TreeView>();
+        auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+        const auto model = Gtk::ListStore::create(archive_columns_);
+        table->set_model(model);
+        table->get_style_context()->add_class("fs-preview-csv");
+        name(*table,
+             "압축 파일 목록: " + presentation::display_path(Glib::path_get_basename(path_)) +
+                 ", " + std::to_string(content_.archive.entries.size()) + "개");
+
+        auto *path = Gtk::make_managed<Gtk::TreeViewColumn>("이름");
+        auto *folder = Gtk::make_managed<Gtk::CellRendererPixbuf>();
+        auto *name_cell = Gtk::make_managed<Gtk::CellRendererText>();
+        name_cell->set_fixed_size(-1, 24);
+        name_cell->property_ellipsize() = Pango::ELLIPSIZE_MIDDLE;
+        path->pack_start(*folder, false);
+        path->add_attribute(*folder, "icon-name", archive_columns_.folder_icon);
+        path->pack_start(*name_cell);
+        path->add_attribute(*name_cell, "text", archive_columns_.path);
+        Gdk::RGBA dim;
+        if (table->get_style_context()->lookup_color("fs_dim", dim)) {
+            name_cell->property_foreground_rgba() = dim;
+            path->add_attribute(*name_cell, "foreground-set", archive_columns_.unsafe);
+        }
+        path->set_expand(true);
+        table->append_column(*path);
+        table->append_column("크기", archive_columns_.size);
+        table->append_column("수정 시각", archive_columns_.time);
+        auto columns = table->get_columns();
+        for (auto *column : {columns[1], columns[2]}) {
+            static_cast<Gtk::CellRendererText *>(column->get_first_cell())->property_family() =
+                "monospace";
+        }
+        if (table->get_style_context()->lookup_color("fs_dim", dim)) {
+            static_cast<Gtk::CellRendererText *>(columns[2]->get_first_cell())
+                ->property_foreground_rgba() = dim;
+        }
+        auto *status = Gtk::make_managed<Gtk::CellRendererPixbuf>();
+        auto *flags = Gtk::make_managed<Gtk::TreeViewColumn>("표시", *status);
+        flags->add_attribute(*status, "icon-name", archive_columns_.status_icon);
+        flags->set_sizing(Gtk::TREE_VIEW_COLUMN_FIXED);
+        flags->set_fixed_width(22);
+        table->append_column(*flags);
+        table->set_tooltip_column(archive_columns_.reason.index());
+
+        for (unsigned i = 0; i < content_.archive.entries.size(); ++i) {
+            const auto &entry = content_.archive.entries[i];
+            const auto row = *model->append();
+            row[archive_columns_.index] = i;
+            row[archive_columns_.path] = presentation::display_path(entry.name);
+            row[archive_columns_.folder_icon] =
+                entry.type == core::FileType::DIRECTORY ? "folder-symbolic" : "";
+            row[archive_columns_.size] = presentation::format_bytes(entry.size);
+            row[archive_columns_.time] =
+                entry.mtime_ns ? presentation::format_time(*entry.mtime_ns / 1000, false) : "";
+            row[archive_columns_.unsafe] = entry.unsafe;
+            row[archive_columns_.reason] = entry.unsafe ? "위험한 경로: " + entry.unsafe_reason
+                                           : entry.encrypted ? "암호화된 항목"
+                                                             : "";
+            row[archive_columns_.status_icon] = entry.unsafe      ? "dialog-warning-symbolic"
+                                                : entry.encrypted ? "changes-prevent-symbolic"
+                                                                  : "";
+        }
+        table->get_selection()->signal_changed().connect([this, table] {
+            const auto row = table->get_selection()->get_selected();
+            const Glib::ustring reason = row ? Glib::ustring((*row)[archive_columns_.reason]) : "";
+            table->get_accessible()->set_description(reason);
+            set_mode(content_.mode,
+                     reason.empty() ? content_.detail : "이 항목은 열지 않습니다: " + reason.raw(),
+                     false);
+        });
+        table->signal_row_activated().connect(
+            [this, model](const Gtk::TreeModel::Path &selected, Gtk::TreeViewColumn *) {
+                const auto row = model->get_iter(selected);
+                const auto &entry = content_.archive.entries[(*row)[archive_columns_.index]];
+                if (!entry.unsafe && !entry.encrypted && entry.type == core::FileType::REGULAR) {
+                    entry_ = entry.name;
+                    request_content();
+                }
+            });
+        scroll->add(*table);
+        body_.pack_start(*scroll);
+        if (std::exchange(focus_archive_, false)) {
+            body_.show_all();
+            table->grab_focus();
+        }
+    }
+#endif
+
+#if FILESCOPE_HAVE_POPPLER
+    enum class PdfFocus : std::uint8_t { NONE, WELL, PREVIOUS, NEXT };
+
+    void show_pdf_loading() {
+        reset_body();
+        set_mode("PDF", {}, false);
+        auto *well = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        well->get_style_context()->add_class("fs-preview-image");
+        auto *spinner = Gtk::make_managed<Gtk::Spinner>();
+        spinner->set_halign(Gtk::ALIGN_CENTER);
+        spinner->set_valign(Gtk::ALIGN_CENTER);
+        name(*spinner, "PDF 페이지를 그리는 중");
+        spinner->start();
+        well->pack_start(*spinner);
+        body_.pack_start(*well);
+        body_.show_all();
+    }
+
+    void move_pdf(int page, PdfFocus focus) {
+        if (page >= 0 && page < content_.pages && page != content_.page) {
+            pdf_focus_ = focus;
+            request_content({}, page);
+        }
+    }
+
+    void render_pdf() {
+        auto *well = Gtk::make_managed<Gtk::DrawingArea>();
+        well->get_style_context()->add_class("fs-preview-image");
+        well->set_can_focus(true);
+        const auto page = std::to_string(content_.page + 1);
+        const auto pages = std::to_string(content_.pages);
+        name(*well, "PDF 미리보기: " + presentation::display_path(Glib::path_get_basename(path_)) +
+                        ", " + pages + "쪽 중 " + page + "쪽");
+        well->signal_draw().connect(
+            [well, surface = content_.pdf](const Cairo::RefPtr<Cairo::Context> &cr) {
+                const auto w = well->get_allocated_width();
+                const auto h = well->get_allocated_height();
+                const auto width = surface->get_width();
+                const auto height = surface->get_height();
+                const auto scale =
+                    std::min(static_cast<double>(w) / width, static_cast<double>(h) / height);
+                auto *style = well->get_style_context()->gobj();
+                gtk_render_background(style, cr->cobj(), 0, 0, w, h);
+                cr->save();
+                cr->translate((w - width * scale) / 2, (h - height * scale) / 2);
+                cr->scale(scale, scale);
+                cr->set_source(surface, 0, 0);
+                cr->paint();
+                cr->restore();
+                if (well->has_visible_focus()) {
+                    gtk_render_focus(style, cr->cobj(), 0, 0, w, h);
+                }
+                return true;
+            });
+        well->signal_key_press_event().connect(
+            [this](GdkEventKey *event) {
+                switch (event->keyval) {
+                case GDK_KEY_Page_Up:
+                case GDK_KEY_Left:
+                    move_pdf(content_.page - 1, PdfFocus::WELL);
+                    return true;
+                case GDK_KEY_Page_Down:
+                case GDK_KEY_Right:
+                    move_pdf(content_.page + 1, PdfFocus::WELL);
+                    return true;
+                case GDK_KEY_Home:
+                    move_pdf(0, PdfFocus::WELL);
+                    return true;
+                case GDK_KEY_End:
+                    move_pdf(content_.pages - 1, PdfFocus::WELL);
+                    return true;
+                default:
+                    return false;
+                }
+            },
+            false);
+        body_.pack_start(*well);
+
+        auto *bar = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+        bar->set_size_request(-1, 30);
+        auto *prev = Gtk::make_managed<Gtk::Button>("이전");
+        prev->set_size_request(26, -1);
+        name(*prev, "이전 페이지");
+        prev->set_sensitive(content_.page > 0);
+        prev->signal_clicked().connect([this] { move_pdf(content_.page - 1, PdfFocus::PREVIOUS); });
+        bar->pack_start(*prev, false, false);
+
+        auto *number = Gtk::make_managed<Gtk::Stack>();
+        auto *counter = Gtk::make_managed<Gtk::Button>(page + " / " + pages);
+        name(*counter, page + " / " + pages);
+        counter->get_accessible()->set_description("페이지 번호로 이동");
+        counter->get_style_context()->add_class("fs-data");
+        auto *entry = Gtk::make_managed<Gtk::Entry>();
+        entry->set_width_chars(3);
+        entry->set_size_request(56, -1);
+        entry->set_input_purpose(Gtk::INPUT_PURPOSE_DIGITS);
+        name(*entry, "페이지 번호로 이동");
+        number->add(*counter, "counter");
+        number->add(*entry, "entry");
+        counter->signal_clicked().connect([number, entry, page] {
+            entry->set_text(page);
+            entry->unset_icon(Gtk::ENTRY_ICON_SECONDARY);
+            number->set_visible_child("entry");
+            entry->grab_focus();
+            entry->select_region(0, -1);
+        });
+        entry->signal_activate().connect([this, entry, number, counter] {
+            const auto input = entry->get_text().raw();
+            const auto end = input.data() + input.size();
+            int value = 0;
+            const auto parsed = std::from_chars(input.data(), end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || value < 1 ||
+                value > content_.pages) {
+                entry->set_icon_from_icon_name("dialog-warning-symbolic",
+                                               Gtk::ENTRY_ICON_SECONDARY);
+                entry->set_icon_tooltip_text("페이지 번호가 범위를 벗어났습니다",
+                                             Gtk::ENTRY_ICON_SECONDARY);
+            } else if (value - 1 == content_.page) {
+                number->set_visible_child("counter");
+                counter->grab_focus();
+            } else {
+                move_pdf(value - 1, PdfFocus::WELL);
+            }
+        });
+        bar->pack_start(*number, false, false);
+        auto *next = Gtk::make_managed<Gtk::Button>("다음");
+        name(*next, "다음 페이지");
+        next->set_sensitive(content_.page + 1 < content_.pages);
+        next->signal_clicked().connect([this] { move_pdf(content_.page + 1, PdfFocus::NEXT); });
+        bar->pack_start(*next, false, false);
+
+        auto *facts = Gtk::make_managed<Gtk::Label>(content_.detail);
+        facts->get_style_context()->add_class("fs-dim");
+        facts->set_xalign(1);
+        bar->pack_start(*facts);
+        body_.pack_start(*bar, false, false);
+        body_.show_all();
+        number->set_visible_child("counter");
+        const auto focus = std::exchange(pdf_focus_, PdfFocus::NONE);
+        if (focus != PdfFocus::NONE) {
+            auto *control = focus == PdfFocus::PREVIOUS && prev->get_sensitive() ? prev
+                            : focus == PdfFocus::NEXT && next->get_sensitive()   ? next
+                                                                                 : nullptr;
+            (control ? static_cast<Gtk::Widget *>(control) : well)->grab_focus();
+        }
+    }
+#endif
+
     void render(Content content) {
         content_ = std::move(content);
         reset_body();
-        set_mode(content_.mode,
-                 content_.view == View::CSV || content_.view == View::HEX ? content_.detail : "",
-                 content_.view == View::CSV);
+        bool detail = content_.view == View::CSV || content_.view == View::HEX;
+#if FILESCOPE_HAVE_LIBARCHIVE
+        detail |= content_.view == View::ARCHIVE;
+#endif
+        set_mode(content_.mode, detail ? content_.detail : "", content_.view == View::CSV);
+#if FILESCOPE_HAVE_LIBARCHIVE
+        render_entry_header();
+#endif
         switch (content_.view) {
         case View::MESSAGE:
             label(content_.message, "fs-empty-title");
@@ -455,7 +1044,11 @@ class Preview::Impl final {
             }
             break;
         case View::TEXT:
-            if (show_text_) {
+            if (show_text_
+#if FILESCOPE_HAVE_LIBARCHIVE
+                && entry_.empty()
+#endif
+            ) {
                 show_text_();
                 return;
             }
@@ -474,8 +1067,22 @@ class Preview::Impl final {
         case View::HEX:
             render_hex();
             break;
+#if FILESCOPE_HAVE_LIBARCHIVE
+        case View::ARCHIVE:
+            render_archive();
+            break;
+#endif
+#if FILESCOPE_HAVE_POPPLER
+        case View::PDF:
+            render_pdf();
+            break;
+#endif
         }
-        if (content_.open && (content_.view != View::HEX || show_text_)) {
+        if (content_.open && (content_.view != View::HEX || show_text_)
+#if FILESCOPE_HAVE_LIBARCHIVE
+            && entry_.empty()
+#endif
+        ) {
             auto *open = Gtk::make_managed<Gtk::Button>("기본 프로그램으로 열기");
             open->signal_clicked().connect(open_default_);
             body_.pack_start(*open, false, false);
@@ -489,9 +1096,9 @@ class Preview::Impl final {
         const auto image = content_.image;
         const int width = image->get_width();
         const int height = image->get_height();
-        name(*well,
-             "이미지 미리보기: " + presentation::display_path(Glib::path_get_basename(path_)) +
-                 ", " + std::to_string(width) + "×" + std::to_string(height));
+        name(*well, "이미지 미리보기: " +
+                        presentation::display_path(Glib::path_get_basename(preview_path())) + ", " +
+                        std::to_string(width) + "×" + std::to_string(height));
         well->signal_draw().connect([well, image, width, height, fitted = image](
                                         const Cairo::RefPtr<Cairo::Context> &cr) mutable {
             const auto w = well->get_allocated_width();
@@ -511,14 +1118,19 @@ class Preview::Impl final {
             cr->paint();
             return true;
         });
-        well->add_events(Gdk::BUTTON_PRESS_MASK);
-        well->signal_button_press_event().connect([this](GdkEventButton *event) {
-            if (event->type == GDK_2BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY) {
-                open_default_();
-                return true;
-            }
-            return false;
-        });
+#if FILESCOPE_HAVE_LIBARCHIVE
+        if (entry_.empty())
+#endif
+        {
+            well->add_events(Gdk::BUTTON_PRESS_MASK);
+            well->signal_button_press_event().connect([this](GdkEventButton *event) {
+                if (event->type == GDK_2BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY) {
+                    open_default_();
+                    return true;
+                }
+                return false;
+            });
+        }
         body_.pack_start(*well);
         label(content_.detail, "fs-change-path");
     }
@@ -527,7 +1139,6 @@ class Preview::Impl final {
         if (content_.view != View::CSV) {
             return;
         }
-        reset_body();
         const auto &csv = content_.csv;
         if (csv.truncated) {
             label("처음 10,000행·256열만 보입니다", "fs-preview-notice");
@@ -548,9 +1159,10 @@ class Preview::Impl final {
         auto model = Glib::wrap(gtk_list_store_newv(static_cast<int>(types.size()), types.data()));
         table->set_fixed_height_mode(true);
         table->get_style_context()->add_class("fs-preview-csv");
-        name(*table, "CSV 표: " + presentation::display_path(Glib::path_get_basename(path_)) +
-                         ", " + std::to_string(csv.rows.size()) + "행 " +
-                         std::to_string(csv.columns) + "열");
+        name(*table,
+             "CSV 표: " + presentation::display_path(Glib::path_get_basename(preview_path())) +
+                 ", " + std::to_string(csv.rows.size()) + "행 " + std::to_string(csv.columns) +
+                 "열");
         const std::size_t first = header_.get_active() ? 1 : 0;
         auto layout = table->create_pango_layout("");
         std::unordered_map<std::string_view, int> widths;
@@ -648,16 +1260,19 @@ class Preview::Impl final {
     }
 
     Gtk::TextView &draw_code(bool text) {
-        auto *code = Gtk::make_managed<Gtk::TextView>();
+        auto *code = text ? &make_preview_text_view() : Gtk::make_managed<Gtk::TextView>();
         auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
         code->set_editable(false);
         code->set_monospace(true);
         code->get_buffer()->set_text(content_.text);
         code->get_style_context()->add_class("fs-change-diff");
         code->get_style_context()->add_class("fs-preview-code");
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
         if (text) {
-            enable_preview_line_numbers(*code);
+            detail_.set_text(set_preview_language(*code, preview_path()));
+            detail_.set_visible(!detail_.get_text().empty());
         }
+#endif
         name(*code, text ? "파일 내용" : "HEX");
         scroll->add(*code);
         body_.pack_start(*scroll);
@@ -718,7 +1333,7 @@ class Preview::Impl final {
                 return;
             }
             focus_hex_ = true;
-            load(path_, directory_, deleted_, offset);
+            request_content(offset);
         });
         bar->pack_start(*entry, false, false);
         auto &code = draw_code(false);
@@ -745,9 +1360,18 @@ class Preview::Impl final {
     void move_hex(bool forward) {
         const auto offset = content_.offset;
         if ((forward && content_.size - offset > kPage) || (!forward && offset != 0)) {
-            load(path_, directory_, deleted_,
-                 forward ? offset + kPage : offset - std::min<std::uint64_t>(offset, kPage));
+            request_content(forward ? offset + kPage
+                                    : offset - std::min<std::uint64_t>(offset, kPage));
         }
+    }
+
+    const std::string &preview_path() const {
+#if FILESCOPE_HAVE_LIBARCHIVE
+        if (!entry_.empty()) {
+            return entry_;
+        }
+#endif
+        return path_;
     }
 
     Gtk::Box &box_;
@@ -766,6 +1390,14 @@ class Preview::Impl final {
     bool directory_ = false;
     bool deleted_ = false;
     bool focus_hex_ = false;
+#if FILESCOPE_HAVE_LIBARCHIVE
+    ArchiveColumns archive_columns_;
+    std::string entry_;
+    bool focus_archive_ = false;
+#endif
+#if FILESCOPE_HAVE_POPPLER
+    PdfFocus pdf_focus_ = PdfFocus::NONE;
+#endif
     Content content_;
 };
 
@@ -777,5 +1409,8 @@ void Preview::show_file(std::string path, bool directory, bool deleted) {
     impl_->load(std::move(path), directory, deleted);
 }
 void Preview::clear() { impl_->clear(); }
+#if FILESCOPE_HAVE_LIBARCHIVE
+bool Preview::archive_list_has_focus() const { return impl_->archive_list_has_focus(); }
+#endif
 
 } // namespace filescope::ui

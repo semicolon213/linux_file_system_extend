@@ -7,6 +7,14 @@ target_link_libraries(filescope_ui
           filescope_diff filescope_his filescope_search filescope_trash filescope_pre filescope_disk
           filescope_dev filescope_automation
           PkgConfig::AYATANA)
+if(TARGET filescope_arc)
+  target_link_libraries(filescope_ui PRIVATE filescope_arc filescope_opt_libarchive)
+endif()
+foreach(feature gtksourceview poppler)
+  if(TARGET filescope_opt_${feature})
+    target_link_libraries(filescope_ui PRIVATE filescope_opt_${feature})
+  endif()
+endforeach()
 filescope_configure_target(filescope_ui)
 
 foreach(state active paused warning)
