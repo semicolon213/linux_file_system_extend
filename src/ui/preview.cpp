@@ -337,9 +337,14 @@ Content read_content(const std::string &path, bool directory, bool deleted,
             return image_content(path, data.file_size, cancel);
         }
 #if FILESCOPE_HAVE_LIBARCHIVE
+        const bool archive_extension = extension == ".zip" || extension == ".tar" ||
+                                       extension == ".7z" || extension == ".gz" ||
+                                       extension == ".xz" || extension == ".rar";
         const auto cancellable = Glib::wrap(cancel, true);
         auto listing = arc::list(path, {}, cancellable);
-        if (listing) {
+        // A zero-filled file is indistinguishable from an empty, uncompressed tar.
+        if (listing && (archive_extension || !listing.value().entries.empty() ||
+                        data.bytes.find_first_not_of('\0') != std::string::npos)) {
             Content content;
             content.view = View::ARCHIVE;
             content.mode = "압축 목록";
@@ -350,9 +355,8 @@ Content read_content(const std::string &path, bool directory, bool deleted,
             }
             return content;
         }
-        if (listing.error().code != core::ErrorCode::NOT_SUPPORTED &&
-            (extension == ".zip" || extension == ".tar" || extension == ".7z" ||
-             extension == ".gz" || extension == ".xz" || extension == ".rar")) {
+        if (!listing && archive_extension &&
+            listing.error().code != core::ErrorCode::NOT_SUPPORTED) {
             return message("압축 목록을 읽을 수 없습니다",
                            presentation::display_path(listing.error().message), true, "압축 목록");
         }
