@@ -51,6 +51,8 @@ class IndexStore {
     bool body_limited(std::int64_t root);
 
     std::optional<Doc> find(const std::string &path);
+    std::vector<std::string> existing_paths(std::int64_t root, const std::string &path,
+                                            const std::string &after);
     std::int64_t put(std::int64_t root, const std::string &path, const core::Entry &entry,
                      bool hidden, Body state, const std::string &body);
     void erase(std::int64_t root, const std::string &path, bool subtree);
@@ -58,7 +60,7 @@ class IndexStore {
     void clear_seen();
     void mark_seen(std::int64_t id);
     bool prune_unseen(std::int64_t root, const std::string &path, bool include_path);
-    IndexResult query(std::int64_t root, const IndexQuery &query, dev_t device,
+    IndexResult query(std::int64_t root, const IndexQuery &query, dev_t device, bool hidden_scope,
                       const std::atomic<bool> &stopping);
 
     std::uint64_t docs = 0;

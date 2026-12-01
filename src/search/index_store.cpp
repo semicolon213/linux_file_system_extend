@@ -364,6 +364,20 @@ std::optional<Doc> IndexStore::find(const std::string &path) {
     return query.row() ? std::optional(query.doc()) : std::nullopt;
 }
 
+std::vector<std::string> IndexStore::existing_paths(std::int64_t root, const std::string &path,
+                                                    const std::string &after) {
+    auto query =
+        prepare("SELECT path FROM docs WHERE root_id=?1 AND path>?2 AND path>=?3 AND path<?4 "
+                "ORDER BY path LIMIT 500");
+    query.scope(root, path, false);
+    query.blob(2, after);
+    std::vector<std::string> result;
+    while (query.row()) {
+        result.push_back(query.bytes(0));
+    }
+    return result;
+}
+
 std::int64_t IndexStore::put(std::int64_t root, const std::string &path, const core::Entry &entry,
                              bool hidden, Body state, const std::string &body) {
     auto insert =
@@ -456,20 +470,22 @@ bool IndexStore::prune_unseen(std::int64_t root, const std::string &path, bool i
 }
 
 IndexResult IndexStore::query(std::int64_t root, const IndexQuery &query, dev_t device,
-                              const std::atomic<bool> &stopping) {
+                              bool hidden_scope, const std::atomic<bool> &stopping) {
     const auto source =
         query.content.empty() ? "docs" : "docs JOIN docs_fts ON docs.id=docs_fts.rowid";
-    auto stmt =
-        prepare(std::string("SELECT path FROM ") + source + " WHERE " + kScope +
-                (query.content.empty() ? "" : " AND docs_fts MATCH ?12") +
-                " AND (?5 OR hidden=0) AND instr(name_fold,?6)>0"
-                " AND (?7 IS NULL OR (ext<>'' AND instr(?7,CAST(char(0)||ext||char(0) AS BLOB))>0))"
-                " AND ((?8 IS NULL AND ?9 IS NULL) OR type=0)"
-                " AND (?8 IS NULL OR size>=?8) AND (?9 IS NULL OR size<=?9)"
-                " AND (?10 IS NULL OR mtime_ns>=?10) AND (?11 IS NULL OR mtime_ns<?11)"
-                " ORDER BY path");
+    auto stmt = prepare(
+        std::string("SELECT path FROM ") + source + " WHERE root_id=?1 AND path>=?3 AND path<?4" +
+        (query.content.empty() ? "" : " AND docs_fts MATCH ?12") +
+        " AND (?5 OR hidden=0 OR (?13 AND instr(substr(path,length(?3)),X'2F2E')=0))"
+        " AND instr(name_fold,?6)>0"
+        " AND (?7 IS NULL OR (ext<>'' AND instr(?7,CAST(char(0)||ext||char(0) AS BLOB))>0))"
+        " AND ((?8 IS NULL AND ?9 IS NULL) OR type=0)"
+        " AND (?8 IS NULL OR size>=?8) AND (?9 IS NULL OR size<=?9)"
+        " AND (?10 IS NULL OR mtime_ns>=?10) AND (?11 IS NULL OR mtime_ns<?11)"
+        " ORDER BY path");
     stmt.scope(root, query.root, false);
     stmt.integer(5, query.show_hidden);
+    stmt.integer(13, hidden_scope);
     stmt.text(6, query.text.casefold().raw());
     if (!query.extensions.empty()) {
         stmt.blob(7, extension_filter(query.extensions));

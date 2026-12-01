@@ -192,6 +192,7 @@ struct Scan {
     dev_t device = 0;
     std::vector<Directory> stack;
     std::optional<Candidate> first;
+    std::optional<std::string> verify_after;
     bool pruning = false;
     bool limited = false;
 };
@@ -277,6 +278,7 @@ class Index::Impl {
 
     std::vector<IndexedRoot> roots() const {
         std::vector<IndexedRoot> result;
+        result.reserve(visible_.size());
         for (const auto &[path, info] : visible_) {
             result.push_back(info);
         }
@@ -382,7 +384,9 @@ class Index::Impl {
                 struct stat info {};
                 const auto fd = open_root(root->info.path);
                 const auto device = fd && fstat(fd.get(), &info) == 0 ? info.st_dev : dev_t{0};
-                auto result = store_.query(root->id, query, device, stopping_);
+                const bool hidden_scope = query.root != root->info.path &&
+                                          hidden_path(relative_path(root->info.path, query.root));
+                auto result = store_.query(root->id, query, device, hidden_scope, stopping_);
                 result.pending = pending_count(*root);
                 result.stale = state(*root) != RootIndexState::READY;
                 return result;
@@ -828,13 +832,13 @@ class Index::Impl {
             auto request = std::move(scans_.front());
             scans_.pop_front();
             auto &root = roots_.at(request.root);
+            auto &scan = scan_.emplace(std::move(request));
             const auto started = attempt<void>([&]() -> core::Status {
-                scan_.emplace(std::move(request));
-                begin_scan(root, *scan_);
+                begin_scan(root, scan);
                 return {};
             });
             if (!started) {
-                finish_failed_scan(root);
+                finish_failed_scan(root, scan);
                 return;
             }
         }
@@ -849,14 +853,14 @@ class Index::Impl {
         root.info.docs = root.info.docs + store_.docs - before;
         root.dirty = true;
         if (!step) {
-            finish_failed_scan(root);
+            finish_failed_scan(root, scan);
         } else if (done && !stopping_) {
             const auto finished = attempt<void>([&]() -> core::Status {
                 finish_scan(root, scan);
                 return {};
             });
             if (!finished) {
-                finish_failed_scan(root);
+                finish_failed_scan(root, scan);
             } else {
                 scan_.reset();
             }
@@ -872,6 +876,10 @@ class Index::Impl {
         store_.clear_seen();
         scan.device = info.st_dev;
         if (scan.request.full) {
+            if (root.info.docs != 0 && store_.docs >= options_.limits.max_docs) {
+                // Refresh existing paths before an unindexed entry can stop the walk at the cap.
+                scan.verify_after.emplace();
+            }
             auto directory = internal::read_directory(std::move(fd));
             if (!directory) {
                 throw core::error_from_errno(errno, "read index root", root.info.path);
@@ -934,6 +942,27 @@ class Index::Impl {
     }
 
     bool scan_step(Root &root, Scan &scan) {
+        if (scan.verify_after) {
+            const auto paths = store_.existing_paths(root.id, root.info.path, *scan.verify_after);
+            store_.transaction([&] {
+                for (const auto &path : paths) {
+                    if (stopping_) {
+                        break;
+                    }
+                    if (const auto candidate = find_candidate(root, path, scan.device)) {
+                        index_candidate(root, *candidate, false);
+                    } else {
+                        store_.erase(root.id, path, false);
+                    }
+                }
+            });
+            if (paths.size() < kBatch) {
+                scan.verify_after.reset();
+            } else {
+                scan.verify_after = paths.back();
+            }
+            return false;
+        }
         if (scan.pruning) {
             bool done = false;
             store_.transaction([&] {
@@ -979,8 +1008,8 @@ class Index::Impl {
         root.dirty = true;
     }
 
-    void finish_failed_scan(Root &root) {
-        if (!scan_->request.full) {
+    void finish_failed_scan(Root &root, const Scan &scan) {
+        if (!scan.request.full) {
             --root.pending;
         }
         scan_.reset();
