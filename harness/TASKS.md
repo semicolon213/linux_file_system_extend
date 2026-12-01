@@ -28,35 +28,35 @@
 | R1-T05 nav C++ 포팅 | APPROVED (2eab368, R1 QA PASS 8c469a9) | R1-T01 |
 | R1-T06 ui | APPROVED (a148ce3, R1 QA PASS 8c469a9) | R1-T03, R1-T04, R1-T05, R1-T07 |
 | R1-T07 dash | APPROVED (08424c7, R1 QA PASS 8c469a9) | R1-T01 |
-| R2-T00 R1 QA Low 정리 (N1~N3) | VERIFY (7e980f5 병합, R2 묶음 QA 대기) | R1 APPROVED |
-| R2-T01 R2 빌드 기반 | VERIFY (4849475 병합, R2 묶음 QA 대기) | R1 APPROVED |
-| R2-T02 fs R2 보조 API | VERIFY (e81de30 병합, R2 묶음 QA 대기) | R2 계약 승인, R2-T00 |
-| R2-T03 diff | VERIFY (35111c2 병합, R2 묶음 QA 대기) | R2 계약 승인, R2-T01 |
-| R2-T04 his 저장소 | VERIFY (a0a85b1 병합, R2 묶음 QA 대기) | ADR-0009 승인, R2-T01 |
-| R2-T05 his 자동 버전·복원 | VERIFY (74fcebe 병합, R2 묶음 QA 대기) | R2-T02, R2-T04 |
-| R2-T06 mon 일시 정지 | VERIFY (82a7c77 병합, R2 묶음 QA 대기) | R2 계약 승인(완료) |
-| R2-T07 trash | VERIFY (264d259 병합, R2 묶음 QA 대기) | R2 계약 승인, R2-T01, R2-T02 |
-| R2-T08 search | VERIFY (51cac30 병합, R2 묶음 QA 대기) | R2 계약 승인, R2-T01 |
-| R2-T09 ui 변경 내용 패널 | VERIFY (38c4cad 병합, R2 묶음 QA 대기) | R2-T00, R2-T03, R2-T05 |
-| R2-T10 ui 트레이·요약 창·일시 정지 | VERIFY (cde40b1 병합, R2 묶음 QA 대기) | R2-T06, R2-T09 |
-| R2-T11 ui 검색·휴지통·미리보기 | VERIFY (c08cce1 병합, R2 묶음 QA 대기) | R2-T07, R2-T08, R2-T10, U-10 시안 확정 |
-| R2-F01 his 종료 테스트 간헐 실패, GCC 고정 | VERIFY (f6b1cd2 병합, R2 묶음 QA 대기) | R2-T05 |
-| R2-F02 트레이 생성 API 교체 (QA N1) | VERIFY (a12201c 병합, N1 해소 확인) | R2 QA |
-| R2-F03 새 Ubuntu LTS 빌드 호환 (트레이 deprecated) | VERIFY (6b9f39a 병합, 사용자 VM 빌드 확인 대기) | 사용자 수동 점검 |
-| R2-F04 로그·집계 범위와 파일 메뉴 (사용자 결정) | VERIFY (ce62d5c 병합) | 사용자 수동 점검 |
-| R2-F05 수동 점검 결함 묶음 (취소·덮어쓰기·휴지통·갱신·번호·감시 해제) | VERIFY (ebfe104 병합) | R2-F04 |
-| R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2) | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 (2026-11-30) |
-| R3-T01 R3 빌드 기반 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
-| R3-T02 search 조건 확장 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
-| R3-T03 trash 지정 위치 복원·충돌 정책 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
-| R3-T04 diff compare_binary | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3 계약 |
-| R3-T05 his 타임라인·이름 추적·체크포인트 (DB v2) | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T00 |
-| R3-T06 disk | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T01 |
-| R3-T07 pre | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T01 |
-| R3-T08 dev | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T01 |
-| R3-T09 ui 검색·휴지통·이력 화면 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
-| R3-T10 ui 디스크 화면 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
-| R3-T11 ui 미리보기·개발 도구 화면 | VERIFY (035ab31까지 병합, R3 묶음 QA 대기) | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R2-T00 R1 QA Low 정리 (N1~N3) | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R1 APPROVED |
+| R2-T01 R2 빌드 기반 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R1 APPROVED |
+| R2-T02 fs R2 보조 API | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2 계약 승인, R2-T00 |
+| R2-T03 diff | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2 계약 승인, R2-T01 |
+| R2-T04 his 저장소 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | ADR-0009 승인, R2-T01 |
+| R2-T05 his 자동 버전·복원 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2-T02, R2-T04 |
+| R2-T06 mon 일시 정지 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2 계약 승인(완료) |
+| R2-T07 trash | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2 계약 승인, R2-T01, R2-T02 |
+| R2-T08 search | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2 계약 승인, R2-T01 |
+| R2-T09 ui 변경 내용 패널 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2-T00, R2-T03, R2-T05 |
+| R2-T10 ui 트레이·요약 창·일시 정지 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2-T06, R2-T09 |
+| R2-T11 ui 검색·휴지통·미리보기 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2-T07, R2-T08, R2-T10, U-10 시안 확정 |
+| R2-F01 his 종료 테스트 간헐 실패, GCC 고정 | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2-T05 |
+| R2-F02 트레이 생성 API 교체 (QA N1) | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2 QA |
+| R2-F03 새 Ubuntu LTS 빌드 호환 (트레이 deprecated) | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | 사용자 수동 점검 |
+| R2-F04 로그·집계 범위와 파일 메뉴 (사용자 결정) | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | 사용자 수동 점검 |
+| R2-F05 수동 점검 결함 묶음 (취소·덮어쓰기·휴지통·갱신·번호·감시 해제) | APPROVED (R2 QA PASS 767e00d, F07은 R3 QA 포함, 사용자 VM 수동 점검 결과 미수신) | R2-F04 |
+| R3-T00 his 기준 스냅샷 순회 오류 처리 (R2 QA N2) | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3 계약 (2026-11-30) |
+| R3-T01 R3 빌드 기반 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3 계약 |
+| R3-T02 search 조건 확장 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3 계약 |
+| R3-T03 trash 지정 위치 복원·충돌 정책 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3 계약 |
+| R3-T04 diff compare_binary | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3 계약 |
+| R3-T05 his 타임라인·이름 추적·체크포인트 (DB v2) | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T00 |
+| R3-T06 disk | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T01 |
+| R3-T07 pre | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T01 |
+| R3-T08 dev | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T01 |
+| R3-T09 ui 검색·휴지통·이력 화면 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T02~T05, R3-T07, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T10 ui 디스크 화면 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
+| R3-T11 ui 미리보기·개발 도구 화면 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T12 libarchive·GtkSourceView (선택) | 대체됨 → R4-B (R4-T10~T12) | - |
 | R4-T00 R4-A 빌드 기반 (automation 모듈, search SQLite 허용) | READY | R4 계약 (2026-12-01) |
 | R4-T01 search 색인·FTS5·이벤트 동기화 | READY (병합은 R4-T00 뒤) | R4 계약 |
