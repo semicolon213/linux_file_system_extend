@@ -250,7 +250,14 @@ scrollbar slider { background: @fs_scroll_thumb; min-width: 8px; min-height: 8px
 .fs-summary-empty { padding: 12px 16px; }
 .fs-summary-foot { padding: 8px 12px; border-top: 1px solid @fs_line; }
 .fs-summary-primary { border-color: @fs_ink_2; color: @fs_ink; }
-)CSS";
+)CSS"
+#if FILESCOPE_HAVE_GTKSOURCEVIEW
+                    R"CSS(
+.fs-change-diff.fs-source-preview { font-family: "Ubuntu Mono", monospace; font-size: 13px; }
+.fs-change-diff.fs-source-preview text { background: @fs_bg_2; }
+)CSS"
+#endif
+    ;
 
 struct Palette {
     static constexpr double kBgR = 16.0 / 255.0;
@@ -4697,6 +4704,11 @@ class MainWindow::Impl : public sigc::trackable {
                     }
                     auto *tab = current_tab();
                     if (tab && (event->keyval == GDK_KEY_Up || event->keyval == GDK_KEY_Down)) {
+#if FILESCOPE_HAVE_LIBARCHIVE
+                        if (quick_preview_->archive_list_has_focus()) {
+                            return false;
+                        }
+#endif
                         Gtk::TreeModel::Path path;
                         Gtk::TreeViewColumn *column = nullptr;
                         tab->tree->get_cursor(path, column);
