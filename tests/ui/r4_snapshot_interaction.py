@@ -4,6 +4,7 @@ import sys
 
 from history_interaction import focused, label, select_file
 from interaction import click, close, find, key, named, replace_text, row, run, wait
+from r2_interaction import navigate
 from gi.repository import Atspi
 
 
@@ -64,8 +65,7 @@ def exercise(app, folder):
 
 
 def close_during_restore(app, folder, paths):
-    click(find(app, "감시 중지"))
-    find(app, "감시 시작")
+    navigate(app, folder.parent)
     snapshots = create_snapshot(app, folder, "종료 점검")
     for path in paths:
         path.write_bytes(b"changed")
@@ -87,7 +87,7 @@ if __name__ == "__main__":
         (folder / name).write_text("original")
     binary = str(Path(sys.argv[1]).resolve())
     run(binary, lambda app: exercise(app, folder))
-    bulk = folder.with_name("bulk")
+    bulk = folder.parent.parent / "bulk"
     bulk.mkdir()
     paths = [bulk / f"restore-{i:04}.txt" for i in range(720)]
     saved = b"x" * (128 << 10)
