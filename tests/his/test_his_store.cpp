@@ -95,6 +95,22 @@ his::FileHistory load(his::History &history, const std::string &path) {
     return std::move(result).value();
 }
 
+his::DirSnapshot snapshot(his::History &history, const std::string &root,
+                          const std::string &label = "snapshot") {
+    auto result = await<his::DirSnapshot>(
+        [&](his::DirSnapshotSlot done) { history.create_dir_snapshot_async(root, label, done); });
+    g_assert_true(result.ok());
+    return std::move(result).value();
+}
+
+his::DirRestorePlan restore_plan(his::History &history, his::DirSnapshotId id, bool extras) {
+    auto result = await<his::DirRestorePlan>([&](his::DirRestorePlanSlot done) {
+        history.plan_dir_restore_async(id, extras, done);
+    });
+    g_assert_true(result.ok());
+    return std::move(result).value();
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): event sequence precedes its timestamp.
 core::Event event(core::EventKind kind, const std::string &path, std::uint64_t seq,
                   std::int64_t at) {
@@ -615,6 +631,21 @@ void test_rename_depth_cycle_and_retention() {
     g_assert_true(deep.previous_paths.back() == fixture.path("n1"));
     const auto cycle = load(*fixture.history, fixture.path("a"));
     g_assert_true(cycle.previous_paths == std::vector<std::string>{fixture.path("b")});
+
+    const auto second_path = fixture.path("second");
+    const auto third_path = fixture.path("third");
+    fixture.capture(second_path, "second-version");
+    const auto rename_at = g_get_real_time();
+    auto second_to_third = event(core::EventKind::RENAME, third_path, 36, rename_at + 20);
+    second_to_third.old_path = second_path;
+    auto first_to_second = event(core::EventKind::RENAME, second_path, 37, rename_at + 10);
+    first_to_second.old_path = fixture.path("first");
+    fixture.history->record_events(
+        {core::make_event(std::move(second_to_third)), core::make_event(std::move(first_to_second))});
+    const auto bounded = load(*fixture.history, second_path);
+    g_assert_cmpuint(bounded.versions.size(), ==, 1);
+    g_assert_cmpstr(bounded.versions.front().path.c_str(), ==, second_path.c_str());
+    g_assert_true(bounded.previous_paths.empty());
 
     fixture.history.reset();
     const auto versions = fixture.sql("SELECT * FROM versions");

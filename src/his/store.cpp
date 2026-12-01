@@ -1760,7 +1760,7 @@ class Store::Impl {
 
   private:
     std::vector<HistoryPath> history_paths(const std::string &path) {
-        std::vector<HistoryPath> paths{{path, std::nullopt}};
+        std::vector<HistoryPath> paths{{path, std::numeric_limits<std::int64_t>::max()}};
         constexpr std::size_t max_renames = 32;
         while (paths.size() <= max_renames) {
             const auto &step = paths.back();
