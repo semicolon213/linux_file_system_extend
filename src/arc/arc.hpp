@@ -16,8 +16,8 @@ namespace filescope::arc {
 struct Limits {
     std::uint64_t max_archive_bytes = 2ull * 1024 * 1024 * 1024;
     std::uint32_t max_entries = 10000;
-    std::uint64_t max_entry_bytes = 4u * 1024u * 1024u;
-    std::uint64_t max_document_xml_bytes = 16u * 1024u * 1024u;
+    std::uint64_t max_entry_bytes = std::uint64_t{4} * 1024 * 1024;
+    std::uint64_t max_document_xml_bytes = std::uint64_t{16} * 1024 * 1024;
 };
 
 struct Entry {
