@@ -114,8 +114,7 @@ Content image_content(const std::string &path, std::uint64_t size, GCancellable 
             }
             offset += count;
         }
-        static_cast<void>(cleanup.release());
-        loader->close();
+        cleanup.release()->close();
         if (oversized) {
             return message("이미지가 커서 미리 보지 않습니다", facts, true, "이미지");
         }
@@ -604,7 +603,8 @@ class Preview::Impl final {
                 g_value_set_static_string(&values[col + 1], csv.rows[i][col].c_str());
             }
             gtk_list_store_insert_with_valuesv(model->gobj(), nullptr, -1, indices.data(),
-                                               values.data(), csv.rows[i].size() + 1);
+                                               values.data(),
+                                               static_cast<int>(csv.rows[i].size() + 1));
         }
         for (auto &value : values) {
             g_value_unset(&value);
