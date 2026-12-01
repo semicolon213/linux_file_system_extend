@@ -369,6 +369,16 @@ void test_limits() {
     const auto rescanned = query(*index, input);
     g_assert_cmpuint(rescanned.hits.size(), ==, 100);
     g_assert_cmpuint(paths(rescanned).count(removed), ==, 0);
+
+    std::size_t updates = 0;
+    index->signal_root_changed().connect([&](const auto &) { ++updates; });
+    index->set_watched(fixture.root, false);
+    std::this_thread::sleep_for(650ms);
+    index->set_watched(fixture.root, true);
+    std::this_thread::sleep_for(650ms);
+    g_assert_false(query(*index, input).hits.empty());
+    g_assert_cmpuint(updates, ==, 1);
+    g_assert_true(has_state(*index, RootIndexState::LIMITED));
 }
 
 bool becomes(Index &index, const IndexQuery &input, const std::set<std::string> &expected) {
@@ -401,6 +411,14 @@ void test_watcher() {
     bool active = false;
     bool overflow_was_stale = false;
     bool pending = false;
+    std::optional<Clock::time_point> last_signal;
+    index->signal_root_changed().connect([&](const auto &) {
+        const auto now = Clock::now();
+        if (last_signal) {
+            g_assert_true(now - *last_signal >= 495ms);
+        }
+        last_signal = now;
+    });
     watcher->signal_state().connect([&](const auto &info, const auto &) {
         if (info.state == mon::WatchState::ACTIVE || (info.state == mon::WatchState::DEGRADED &&
                                                       info.reason != mon::WatchReason::OVERFLOW)) {

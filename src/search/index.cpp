@@ -204,6 +204,12 @@ struct Pending {
     bool subtree;
 };
 
+// Shared through the delivery lock so a stalled main loop keeps only the latest state.
+struct RootUpdate {
+    std::optional<IndexedRoot> queued;
+    Clock::time_point signal_after{};
+};
+
 struct Root {
     std::int64_t id;
     IndexedRoot info;
@@ -214,7 +220,7 @@ struct Root {
     bool scanning = false;
     std::uint64_t pending = 0;
     bool dirty = true;
-    Clock::time_point next_signal{};
+    std::shared_ptr<RootUpdate> update = std::make_shared<RootUpdate>();
 };
 
 } // namespace
@@ -534,17 +540,34 @@ class Index::Impl {
             if (!root.dirty) {
                 continue;
             }
-            if (root.next_signal > now) {
-                next = std::min(next, root.next_signal);
-                continue;
-            }
-            root.dirty = false;
             root.info.state = state(root);
             root.info.pending = pending_count(root);
-            root.next_signal = now + kSignalInterval;
-            post([info = root.info](Impl &main) {
-                main.visible_.insert_or_assign(info.path, info);
-                main.changed.emit(info);
+            const auto &update = root.update;
+            {
+                const std::lock_guard<std::mutex> lock(delivery_mutex_);
+                if (update->queued) {
+                    update->queued = root.info;
+                    root.dirty = false;
+                    continue;
+                }
+                if (update->signal_after > now) {
+                    next = std::min(next, update->signal_after);
+                    continue;
+                }
+                update->queued = root.info;
+            }
+            root.dirty = false;
+            post([update](Impl &main) {
+                std::optional<IndexedRoot> info;
+                {
+                    const std::lock_guard<std::mutex> lock(main.delivery_mutex_);
+                    info.swap(update->queued);
+                    update->signal_after = Clock::now() + kSignalInterval;
+                }
+                if (info) {
+                    main.visible_.insert_or_assign(info->path, *info);
+                    main.changed.emit(*info);
+                }
             });
         }
         return next;
