@@ -406,10 +406,10 @@ std::string deletion_error(const core::Error &error) {
 class ChangePanel::Impl : public sigc::trackable {
   public:
     Impl(Gtk::Box &owner, job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-         WatchRoot watch_root, OpenGitLog open_git_log)
+         WatchRoot watch_root, OpenGitLog open_git_log, sigc::slot<void> refresh_trash)
         : owner_(owner), queue_(queue), notify_(std::move(notify)),
           folder_events_(std::move(folder_events)), watch_root_(std::move(watch_root)),
-          open_git_log_(std::move(open_git_log)) {
+          open_git_log_(std::move(open_git_log)), refresh_trash_(std::move(refresh_trash)) {
         owner_.get_accessible()->set_name("변경 내용");
         owner_.get_style_context()->add_class("fs-change-panel");
 
@@ -459,6 +459,8 @@ class ChangePanel::Impl : public sigc::trackable {
         compare_at_.reset();
         checkpoint_.reset();
         checkpoint_folder_.reset();
+        snapshot_.reset();
+        snapshot_failures_.reset();
         history_page_ = HistoryPage::CHANGES;
         versions_only_ = false;
         refresh();
@@ -547,6 +549,20 @@ class ChangePanel::Impl : public sigc::trackable {
         draw_checkpoint_confirmation();
     }
 
+    void create_snapshot(const std::string &folder) {
+        if (!history_ || history_->state() == his::State::DISABLED || snapshot_work_) {
+            return;
+        }
+        if (showing_text()) {
+            close_text();
+        }
+        set_target({folder, true, false, {}, 0});
+        snapshot_.reset();
+        snapshot_failures_.reset();
+        switch_history(HistoryPage::SNAPSHOTS);
+        draw_checkpoint_confirmation(true);
+    }
+
     void open_text(const std::string &path, bool edit) {
         if (text_editing_ || path.empty()) {
             return;
@@ -611,13 +627,17 @@ class ChangePanel::Impl : public sigc::trackable {
     }
 
     void set_trash_target(const std::string &path, bool info_missing,
-                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere) {
+                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere,
+                          bool is_protected, const sigc::slot<void> &protection) {
         const bool same = trash_mode_ && trash_path_ == path &&
-                          trash_info_missing_ == info_missing &&
+                          trash_info_missing_ == info_missing && trash_protected_ == is_protected &&
+                          trash_protection_.empty() == protection.empty() &&
                           trash_restore_.empty() == restore.empty() &&
                           trash_elsewhere_.empty() == elsewhere.empty();
         trash_restore_ = restore;
         trash_elsewhere_ = elsewhere;
+        trash_protection_ = protection;
+        trash_protected_ = is_protected;
         if (same) {
             return;
         }
@@ -1074,6 +1094,8 @@ class ChangePanel::Impl : public sigc::trackable {
                 draw_folder();
             } else if (history_page_ == HistoryPage::TIMELINE) {
                 draw_timeline();
+            } else if (history_page_ == HistoryPage::SNAPSHOTS) {
+                draw_snapshots();
             } else {
                 draw_checkpoints();
             }
@@ -1099,6 +1121,12 @@ class ChangePanel::Impl : public sigc::trackable {
         auto &elsewhere =
             append_button(*head_, "다른 위치로 복원…", [this] { trash_elsewhere_(); });
         elsewhere.set_sensitive(!trash_elsewhere_.empty());
+        auto &protect = append_button(*head_, trash_protected_ ? "보호 해제" : "보호",
+                                      [this] { trash_protection_(); });
+        protect.set_sensitive(!trash_protection_.empty());
+        if (trash_protected_) {
+            append_label(*body_, "보호됨 · 자동 정리와 비우기에서 빠집니다", "fs-empty-copy");
+        }
         if (trash_info_missing_) {
             append_label(*body_, "원래 위치 정보가 없어 다른 위치로만 복원할 수 있습니다");
             return;
@@ -1580,7 +1608,13 @@ class ChangePanel::Impl : public sigc::trackable {
         return *view;
     }
 
-    enum class HistoryPage : std::uint8_t { CHANGES, TIMELINE, CHECKPOINTS, CHECKPOINT_CHANGES };
+    enum class HistoryPage : std::uint8_t {
+        CHANGES,
+        TIMELINE,
+        CHECKPOINTS,
+        CHECKPOINT_CHANGES,
+        SNAPSHOTS
+    };
 
     void switch_history(HistoryPage page) {
         history_page_ = page;
@@ -1615,8 +1649,19 @@ class ChangePanel::Impl : public sigc::trackable {
         append_button(*modes, "체크포인트", [this] {
             switch_history(HistoryPage::CHECKPOINTS);
         }).set_sensitive(history_page_ != HistoryPage::CHECKPOINTS);
+        append_button(*modes, "스냅샷", [this] {
+            snapshot_.reset();
+            snapshot_failures_.reset();
+            switch_history(HistoryPage::SNAPSHOTS);
+        }).set_sensitive(history_page_ != HistoryPage::SNAPSHOTS);
         body_->pack_start(*modes, false, false);
         modes->show();
+        if (history_page_ == HistoryPage::SNAPSHOTS) {
+            checkpoint_create_ = &append_button(*body_, "스냅샷 만들기…",
+                                                [this] { draw_checkpoint_confirmation(true); });
+            checkpoint_create_->set_sensitive(!snapshot_work_);
+            return;
+        }
         checkpoint_create_ =
             &append_button(*body_, "체크포인트 만들기", [this] { draw_checkpoint_confirmation(); });
         const bool watched = can_checkpoint(target_.path);
@@ -2089,35 +2134,47 @@ class ChangePanel::Impl : public sigc::trackable {
         });
     }
 
-    void draw_checkpoint_confirmation() {
-        const auto watched = watch_root_(target_.path);
-        if (confirmation_ || !watched || !can_checkpoint(target_.path)) {
+    void draw_checkpoint_confirmation(bool snapshot = false) {
+        const auto root =
+            snapshot ? std::optional<std::string>(target_.path) : watch_root_(target_.path);
+        if (confirmation_ || !root ||
+            (snapshot ? snapshot_work_.has_value() : !can_checkpoint(target_.path))) {
             return;
         }
         confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
         confirmation_->get_style_context()->add_class("fs-change-confirm");
         body_->pack_start(*confirmation_, false, false);
         body_->reorder_child(*confirmation_, 0);
-        append_label(*confirmation_, "체크포인트 만들기", "fs-empty-title");
+        append_label(*confirmation_, snapshot ? "스냅샷 만들기" : "체크포인트 만들기",
+                     "fs-empty-title");
         auto &label = append_label(*confirmation_, "메모");
         auto *memo = Gtk::make_managed<Gtk::Entry>();
         memo->set_placeholder_text("예: 발표 리허설 전");
-        memo->get_accessible()->set_name("체크포인트 메모");
+        memo->get_accessible()->set_name(snapshot ? "스냅샷 메모" : "체크포인트 메모");
         label.set_mnemonic_widget(*memo);
         confirmation_->pack_start(*memo, false, false);
         auto &bytes = append_label(*confirmation_, "0 / 200 바이트", "fs-change-meta");
         bytes.set_xalign(1.0F);
-        append_label(*confirmation_,
-                     "지금 시각을 표시합니다. 버전을 따로 고정하지 않아 "
-                     "보관 한도에 따라 이전 버전이 정리될 수 있습니다",
-                     "fs-empty-copy");
+        append_label(
+            *confirmation_,
+            snapshot ? "이 폴더 아래 파일 내용을 지금 상태로 보관합니다. "
+                       "큰 파일(8 MiB 초과)·민감 파일·.git 같은 폴더는 내용 없이 목록만 남습니다"
+                     : "지금 시각을 표시합니다. 버전을 따로 고정하지 않아 "
+                       "보관 한도에 따라 이전 버전이 정리될 수 있습니다",
+            "fs-empty-copy");
         auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
         confirmation_->pack_start(*buttons, false, false);
         auto &cancel = append_button(*buttons, "취소", [this] { cancel_confirmation(); });
-        auto &create = append_button(*buttons, "만들기", [this, root = *watched, memo] {
+        auto &create = append_button(*buttons, "만들기", [this, root = *root, memo, snapshot] {
             const auto text = memo->get_text();
-            if (text.empty() || text.bytes() > 200 || !can_checkpoint(target_.path) ||
-                watch_root_(target_.path) != root) {
+            if (text.empty() || text.bytes() > 200) {
+                return;
+            }
+            if (snapshot) {
+                begin_snapshot(root, text);
+                return;
+            }
+            if (!can_checkpoint(target_.path) || watch_root_(target_.path) != root) {
                 return;
             }
             cancel_confirmation();
@@ -2136,6 +2193,347 @@ class ChangePanel::Impl : public sigc::trackable {
         });
         confirmation_->show_all();
         cancel.grab_focus();
+    }
+
+    void begin_snapshot(const std::string &root, const Glib::ustring &memo) {
+        if (snapshot_work_ || !life_ || !history_) {
+            return;
+        }
+        snapshot_work_ = root;
+        snapshot_.reset();
+        snapshot_failures_.reset();
+        refresh();
+        history_->create_dir_snapshot_async(root, memo,
+                                            sigc::mem_fun(*this, &Impl::snapshot_created));
+    }
+
+    bool finish_snapshot_work() {
+        const bool current = snapshot_work_ && target_.path == *snapshot_work_ && !trash_mode_ &&
+                             history_page_ == HistoryPage::SNAPSHOTS;
+        snapshot_work_.reset();
+        snapshot_restoring_ = false;
+        if (!current && checkpoint_create_ && history_page_ == HistoryPage::SNAPSHOTS) {
+            checkpoint_create_->set_sensitive(true);
+        }
+        return current;
+    }
+
+    void snapshot_created(core::Result<his::DirSnapshot> result) {
+        if (!life_) {
+            return;
+        }
+        if (finish_snapshot_work()) {
+            refresh();
+        }
+        if (result.ok()) {
+            const auto &snapshot = result.value();
+            notify_("스냅샷을 만들었습니다: " + snapshot.label + " · 파일 " +
+                        std::to_string(snapshot.files) + " · " + format_bytes(snapshot.total_bytes),
+                    true);
+        } else if (result.error().code == core::ErrorCode::TOO_LARGE) {
+            notify_("⚠ 폴더가 커서 스냅샷을 만들 수 없습니다(파일 2만 개 또는 256 MB 넘음)", false);
+        } else {
+            notify_("⚠ 스냅샷을 만들 수 없습니다 · " + result.error().message, false);
+        }
+    }
+
+    void draw_snapshots() {
+        if (snapshot_work_ == target_.path) {
+            auto *row = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+            auto *spinner = Gtk::make_managed<Gtk::Spinner>();
+            row->pack_start(*spinner, false, false);
+            append_label(*row, snapshot_restoring_ ? "되돌리는 중…" : "스냅샷 만드는 중…",
+                         "fs-data");
+            body_->pack_start(*row, false, false);
+            row->show_all();
+            spinner->start();
+            return;
+        }
+        if (snapshot_) {
+            draw_snapshot_preview(*snapshot_);
+            return;
+        }
+        append_button(*body_, "← 변경 내용으로", [this] { switch_history(HistoryPage::CHANGES); });
+        append_label(*body_, "폴더 이력 · " + display_path(Glib::path_get_basename(target_.path)),
+                     "fs-empty-title");
+        folder_history_actions();
+        auto &loading = history_skeleton();
+        history_->list_dir_snapshots_async(
+            target_.path,
+            sigc::bind(sigc::mem_fun(*this, &Impl::snapshots_loaded), generation_, &loading));
+    }
+
+    void snapshots_loaded(core::Result<std::vector<his::DirSnapshot>> result,
+                          std::uint64_t generation, Gtk::Box *loading) {
+        if (!life_ || generation != generation_) {
+            return;
+        }
+        clear(*loading);
+        if (!result.ok()) {
+            history_error(*loading, result.error(), [this] { refresh(); });
+            return;
+        }
+        const auto snapshots = std::move(result).value();
+        if (snapshots.empty()) {
+            append_label(*loading, "스냅샷이 없습니다", "fs-empty-title");
+            return;
+        }
+        auto *list = Gtk::make_managed<Gtk::ListBox>();
+        list->get_accessible()->set_name("스냅샷 목록");
+        list->set_activate_on_single_click(false);
+        body_->pack_start(*list, false, false);
+        for (const auto &snapshot : snapshots) {
+            auto *row = Gtk::make_managed<Gtk::ListBoxRow>();
+            row->get_accessible()->set_name(snapshot.label);
+            row->set_size_request(-1, 44);
+            auto *line = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 4);
+            auto *title = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+            append_label(*title, "◫ " + snapshot.label);
+            auto facts = timeline_time(snapshot.created_at_us) + " · 파일 " +
+                         std::to_string(snapshot.files) + " · " +
+                         format_bytes(snapshot.total_bytes);
+            if (snapshot.not_stored > 0) {
+                facts += " · 내용 없음 " + std::to_string(snapshot.not_stored);
+            }
+            append_label(*title, facts, "fs-change-meta");
+            line->pack_start(*title, true, true);
+            auto &remove =
+                append_button(*line, "×", [this, id = snapshot.id] { delete_snapshot(id); });
+            remove.set_size_request(22, 22);
+            remove.get_accessible()->set_name("스냅샷 삭제: " + snapshot.label);
+            row->add(*line);
+            list->append(*row);
+        }
+        list->signal_row_activated().connect([this, snapshots](Gtk::ListBoxRow *row) {
+            snapshot_ = snapshots.at(static_cast<std::size_t>(row->get_index()));
+            snapshot_trash_extra_ = false;
+            refresh();
+        });
+        list->signal_key_press_event().connect(
+            [this, list, snapshots](GdkEventKey *event) {
+                const auto *focused = dynamic_cast<Gtk::ListBoxRow *>(list->get_focus_child());
+                const auto *row = focused ? focused : list->get_selected_row();
+                if (event->keyval != GDK_KEY_Delete || !row) {
+                    return false;
+                }
+                delete_snapshot(snapshots.at(static_cast<std::size_t>(row->get_index())).id);
+                return true;
+            },
+            false);
+        list->show_all();
+        append_label(*body_, "폴더당 최근 스냅샷 20개를 보관합니다", "fs-change-meta");
+    }
+
+    void delete_snapshot(his::DirSnapshotId id) {
+        history_->delete_dir_snapshot_async(
+            id, [this, generation = generation_](const auto &result) {
+                if (!life_) {
+                    return;
+                }
+                if (result.ok()) {
+                    notify_("스냅샷을 지웠습니다", true);
+                } else {
+                    notify_("⚠ 스냅샷을 지울 수 없습니다 · " + result.error().message, false);
+                }
+                if (generation == generation_) {
+                    refresh();
+                }
+            });
+    }
+
+    void draw_snapshot_preview(const his::DirSnapshot &snapshot) {
+        append_button(*body_, "← 스냅샷 목록", [this] {
+            snapshot_.reset();
+            snapshot_failures_.reset();
+            refresh();
+        });
+        append_label(*body_, "◫ " + snapshot.label + "로 되돌리기", "fs-empty-title");
+        auto *extra = Gtk::make_managed<Gtk::CheckButton>("스냅샷에 없는 새 파일은 휴지통으로");
+        extra->get_accessible()->set_name(extra->get_label());
+        extra->set_active(snapshot_trash_extra_);
+        body_->pack_start(*extra, false, false);
+        extra->show();
+        if (snapshot_failures_) {
+            draw_snapshot_failures(snapshot.root, *snapshot_failures_);
+        }
+        auto &loading = history_skeleton();
+        auto plan = [this, extra, &loading, id = snapshot.id] {
+            snapshot_trash_extra_ = extra->get_active();
+            extra->set_sensitive(false);
+            history_->plan_dir_restore_async(
+                id, snapshot_trash_extra_,
+                sigc::bind(sigc::mem_fun(*this, &Impl::snapshot_plan_loaded), generation_, &loading,
+                           extra));
+        };
+        extra->signal_toggled().connect([this, &loading, plan] {
+            cancel_confirmation();
+            restore_ = nullptr;
+            clear(loading);
+            auto *spinner = Gtk::make_managed<Gtk::Spinner>();
+            loading.pack_start(*spinner, false, false);
+            spinner->show();
+            spinner->start();
+            plan();
+        });
+        plan();
+    }
+
+    struct SnapshotColumns : Gtk::TreeModel::ColumnRecord {
+        SnapshotColumns() {
+            add(action);
+            add(path);
+            add(size);
+            add(reason);
+        }
+        Gtk::TreeModelColumn<Glib::ustring> action, path, size, reason;
+    };
+
+    void snapshot_plan_loaded(core::Result<his::DirRestorePlan> result, std::uint64_t generation,
+                              Gtk::Box *loading, Gtk::CheckButton *extra) {
+        if (!life_ || generation != generation_) {
+            return;
+        }
+        extra->set_sensitive(true);
+        clear(*loading);
+        if (!result.ok()) {
+            history_error(*loading, result.error(), [this] { refresh(); });
+            return;
+        }
+        const auto &plan = result.value();
+        append_label(*loading,
+                     "되돌릴 파일 " + std::to_string(plan.restore_count) + " · 만들 폴더 " +
+                         std::to_string(plan.create_dir_count) + " · 휴지통으로 " +
+                         std::to_string(plan.trash_count) + " · 되돌릴 수 없음 " +
+                         std::to_string(plan.unrestorable_count) + " · 같음 " +
+                         std::to_string(plan.unchanged),
+                     "fs-data");
+        if (plan.items.empty()) {
+            append_label(*loading, "지금 폴더가 스냅샷과 같습니다");
+        } else {
+            auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+            scroll->set_propagate_natural_height(true);
+            scroll->set_max_content_height(288);
+            const auto model = Gtk::ListStore::create(snapshot_columns_);
+            auto *table = Gtk::make_managed<Gtk::TreeView>(model);
+            table->get_accessible()->set_name("스냅샷 복원 미리보기");
+            table->set_tooltip_column(snapshot_columns_.reason.index());
+            const std::array<const char *, 4> actions{"↺ 되돌림", "+ 폴더", "→ 휴지통", "– 불가"};
+            for (const auto &item : plan.items) {
+                const auto row = *model->append();
+                row[snapshot_columns_.action] = actions.at(static_cast<std::size_t>(item.action));
+                row[snapshot_columns_.path] = relative_path(target_.path, item.path);
+                row[snapshot_columns_.size] =
+                    item.action == his::DirRestoreAction::RESTORE ? format_bytes(item.size) : "—";
+                row[snapshot_columns_.reason] = Glib::Markup::escape_text(item.reason);
+            }
+            table->append_column("동작", snapshot_columns_.action);
+            table->append_column("상대 경로", snapshot_columns_.path);
+            table->append_column("크기", snapshot_columns_.size);
+            for (int i = 0; i < 3; ++i) {
+                auto *column = table->get_column(i);
+                auto *cell = static_cast<Gtk::CellRendererText *>(column->get_first_cell());
+                cell->set_fixed_size(-1, 24);
+                if (i != 0) {
+                    cell->property_family() = "monospace";
+                }
+                if (i == 1) {
+                    cell->property_ellipsize() = Pango::ELLIPSIZE_MIDDLE;
+                    column->set_expand(true);
+                    column->set_resizable(true);
+                }
+            }
+            scroll->add(*table);
+            loading->pack_start(*scroll, true, true);
+            scroll->show_all();
+        }
+        if (plan.truncated) {
+            append_label(*loading, "처음 5,000개만 보입니다", "fs-change-meta");
+        }
+        restore_ = &append_button(*loading, "복원…",
+                                  [this, files = plan.restore_count, trash = plan.trash_count] {
+                                      confirm_snapshot_restore(files, trash);
+                                  });
+        restore_->get_style_context()->add_class("suggested-action");
+        restore_->set_sensitive(!snapshot_work_ &&
+                                (plan.restore_count || plan.create_dir_count || plan.trash_count));
+    }
+
+    void confirm_snapshot_restore(std::uint32_t files, std::uint32_t trash) {
+        if (confirmation_ || snapshot_work_ || !snapshot_) {
+            return;
+        }
+        confirmation_ = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 6);
+        confirmation_->get_style_context()->add_class("fs-change-confirm");
+        body_->pack_start(*confirmation_, false, false);
+        body_->reorder_child(*confirmation_, 0);
+        append_label(
+            *confirmation_,
+            std::to_string(files) +
+                "개 파일을 스냅샷 내용으로 되돌립니다. 지금 내용은 이력에 버전으로 남습니다");
+        if (trash > 0) {
+            append_label(*confirmation_,
+                         std::to_string(trash) +
+                             "개는 휴지통으로 옮깁니다. 휴지통에서 되살릴 수 있습니다");
+        }
+        auto *buttons = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 6);
+        confirmation_->pack_start(*buttons, false, false);
+        auto &back = append_button(*buttons, "돌아가기", [this] { cancel_confirmation(); });
+        auto &restore = append_button(*buttons, "되돌리기", [this, id = snapshot_->id] {
+            snapshot_work_ = target_.path;
+            snapshot_restoring_ = true;
+            snapshot_failures_.reset();
+            const bool extra = snapshot_trash_extra_;
+            refresh();
+            history_->restore_dir_async(id, extra, fs::Confirmation::CONFIRMED,
+                                        sigc::mem_fun(*this, &Impl::snapshot_restored));
+        });
+        restore.get_style_context()->add_class("fs-danger-confirm");
+        confirmation_->show_all();
+        back.grab_focus();
+    }
+
+    void snapshot_restored(core::Result<his::DirRestoreResult> result) {
+        if (!life_) {
+            return;
+        }
+        const bool current = finish_snapshot_work();
+        if (result.ok()) {
+            const auto &restored = result.value();
+            if (restored.trashed > 0) {
+                refresh_trash_();
+            }
+            notify_("되돌렸습니다: 파일 " + std::to_string(restored.restored) + " · 폴더 " +
+                        std::to_string(restored.created_dirs) + " · 휴지통 " +
+                        std::to_string(restored.trashed),
+                    true);
+            if (!restored.failed.empty() && current && snapshot_) {
+                snapshot_failures_ = std::move(result).value();
+            } else if (!restored.failed.empty()) {
+                notify_("⚠ 일부 항목을 되돌리지 못했습니다", false);
+            }
+        } else {
+            notify_("⚠ 스냅샷을 되돌릴 수 없습니다 · " + result.error().message, false);
+        }
+        if (current) {
+            refresh();
+        }
+    }
+
+    void draw_snapshot_failures(const std::string &root, const his::DirRestoreResult &result) {
+        auto *band = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL, 4);
+        band->get_style_context()->add_class("fs-band");
+        body_->pack_start(*band, false, false);
+        append_label(*band, std::to_string(result.failed.size()) +
+                                (result.failed_more ? "+개" : "개") + "를 되돌리지 못했습니다");
+        auto *details = Gtk::make_managed<Gtk::Expander>("자세히");
+        details->get_accessible()->set_name("복원 실패 자세히");
+        auto *rows = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_VERTICAL);
+        for (const auto &[path, reason] : result.failed) {
+            append_label(*rows, relative_path(root, path) + " · " + reason.message);
+        }
+        details->add(*rows);
+        band->pack_start(*details, false, false);
+        band->show_all();
     }
 
     void checkpoint_created(core::Result<his::Checkpoint> result, std::uint64_t generation) {
@@ -2350,6 +2748,8 @@ class ChangePanel::Impl : public sigc::trackable {
     std::shared_ptr<TextSave> text_save_result_;
     std::string text_path_, trash_path_;
     bool trash_info_missing_ = false;
+    bool trash_protected_ = false;
+    sigc::slot<void> trash_protection_;
     sigc::slot<void> trash_restore_, trash_elsewhere_;
     bool text_editing_ = false, edit_after_read_ = false, writing_text_ = false;
     bool text_conflict_ = false, text_overwrite_confirmation_ = false, trash_mode_ = false;
@@ -2358,6 +2758,7 @@ class ChangePanel::Impl : public sigc::trackable {
     FolderEvents folder_events_;
     WatchRoot watch_root_;
     OpenGitLog open_git_log_;
+    sigc::slot<void> refresh_trash_;
     bool git_available_ = false;
     his::History *history_ = nullptr;
     Target target_;
@@ -2393,16 +2794,24 @@ class ChangePanel::Impl : public sigc::trackable {
     Gtk::Label *timeline_empty_ = nullptr;
     std::optional<his::Checkpoint> checkpoint_;
     std::optional<Target> checkpoint_folder_;
+    SnapshotColumns snapshot_columns_;
+    std::optional<his::DirSnapshot> snapshot_;
+    std::optional<std::string> snapshot_work_;
+    std::optional<his::DirRestoreResult> snapshot_failures_;
+    bool snapshot_trash_extra_ = false;
+    bool snapshot_restoring_ = false;
     bool enabled_ = true;
     bool comparing_ = false;
     bool pending_write_ = false;
 };
 
 ChangePanel::ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-                         WatchRoot watch_root, OpenGitLog open_git_log)
+                         WatchRoot watch_root, OpenGitLog open_git_log,
+                         sigc::slot<void> refresh_trash)
     : Gtk::Box(Gtk::ORIENTATION_VERTICAL),
       impl_(std::make_unique<Impl>(*this, queue, std::move(notify), std::move(folder_events),
-                                   std::move(watch_root), std::move(open_git_log))) {
+                                   std::move(watch_root), std::move(open_git_log),
+                                   std::move(refresh_trash))) {
     set_no_show_all(true);
     for (auto *child : get_children()) {
         child->show_all();
@@ -2431,6 +2840,8 @@ bool ChangePanel::cancel_confirmation() { return impl_->cancel_confirmation(); }
 
 void ChangePanel::create_checkpoint(const std::string &folder) { impl_->create_checkpoint(folder); }
 
+void ChangePanel::create_snapshot(const std::string &folder) { impl_->create_snapshot(folder); }
+
 void ChangePanel::open_text(const std::string &path, bool edit) { impl_->open_text(path, edit); }
 
 bool ChangePanel::text_key(GdkEventKey *event) { return impl_->text_key(event); }
@@ -2441,8 +2852,9 @@ bool ChangePanel::finish_text_job(job::JobId id, const std::optional<core::Error
 
 void ChangePanel::set_trash_target(const std::string &path, bool info_missing,
                                    const sigc::slot<void> &restore,
-                                   const sigc::slot<void> &elsewhere) {
-    impl_->set_trash_target(path, info_missing, restore, elsewhere);
+                                   const sigc::slot<void> &elsewhere, bool is_protected,
+                                   const sigc::slot<void> &protection) {
+    impl_->set_trash_target(path, info_missing, restore, elsewhere, is_protected, protection);
 }
 
 void ChangePanel::shutdown() { impl_->shutdown(); }

@@ -37,7 +37,7 @@ class ChangePanel final : public Gtk::Box {
     using WatchRoot = std::function<std::optional<std::string>(const std::string &)>;
     using OpenGitLog = std::function<void(const std::string &)>;
     ChangePanel(job::JobQueue &queue, Notify notify, FolderEvents folder_events,
-                WatchRoot watch_root, OpenGitLog open_git_log);
+                WatchRoot watch_root, OpenGitLog open_git_log, sigc::slot<void> refresh_trash);
     ~ChangePanel() override;
 
     void set_history(his::History *history, const std::string &reason = {});
@@ -48,11 +48,13 @@ class ChangePanel final : public Gtk::Box {
     void version_added(const his::Version &version);
     bool cancel_confirmation();
     void create_checkpoint(const std::string &folder);
+    void create_snapshot(const std::string &folder);
     void open_text(const std::string &path, bool edit);
     bool text_key(GdkEventKey *event);
     bool finish_text_job(job::JobId id, const std::optional<core::Error> &error);
     void set_trash_target(const std::string &path, bool info_missing,
-                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere);
+                          const sigc::slot<void> &restore, const sigc::slot<void> &elsewhere,
+                          bool is_protected = false, const sigc::slot<void> &protection = {});
     void shutdown();
 
   private:
