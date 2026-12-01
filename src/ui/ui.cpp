@@ -6,11 +6,13 @@
 #include "core/event.hpp"
 #include "core/path.hpp"
 #include "dash/dash.hpp"
+#include "disk/disk.hpp"
 #include "fs/fs.hpp"
 #include "job/job.hpp"
 #include "mon/mon.hpp"
 #include "nav/nav.hpp"
 #include "ui/change_panel.hpp"
+#include "ui/disk_view.hpp"
 #include "ui/tray.hpp"
 
 #include <algorithm>
@@ -182,6 +184,22 @@ entry.fs-invalid, .fs-search-conditions entry.fs-invalid { border-color: @fs_ink
 .fs-up { color: @fs_up; } .fs-down { color: @fs_down; } .fs-dim { color: @fs_dim; }
 .fs-data { font-family: "Ubuntu Mono", "Noto Sans Mono", monospace; }
 .fs-status { min-height: 28px; background: @fs_raise; border-top: 1px solid @fs_line; color: @fs_dim; padding: 0 12px; font-size: 12px; }
+.fs-status button { min-height: 24px; border: 0; color: @fs_dim; }
+.fs-disk-usage, .fs-disk-tools, .fs-disk-tab { border-bottom: 1px solid @fs_line; padding: 0 12px; }
+.fs-disk-usage { min-height: 56px; background: @fs_bg; }
+.fs-disk-tools { min-height: 38px; }
+.fs-disk-tab { min-height: 34px; }
+.fs-disk-tools button, .fs-disk-compact { min-height: 24px; }
+.fs-disk-result-tabs button { min-height: 36px; border-width: 0 1px 0 0; border-radius: 0; color: @fs_dim; }
+.fs-disk-result-tabs button:checked { color: @fs_ink; box-shadow: inset 0 -2px @fs_sel; }
+.fs-disk-primary, .fs-disk-compact.fs-disk-primary { background: @fs_ink; color: @fs_bg; }
+.fs-disk-primary:hover { background: @fs_ink_2; }
+.fs-disk-summary { padding: 4px 12px; color: @fs_ink_2; font-size: 12px; }
+.fs-disk-map-path { min-height: 30px; padding: 0 12px; }
+.fs-disk-table { -GtkTreeView-vertical-separator: 0; }
+.fs-disk-table header button.fs-disk-metric { color: @fs_ink; }
+.fs-disk-tag { color: @fs_dim; border: 1px solid @fs_line; border-radius: 4px; padding: 0 4px; font-size: 12px; }
+.fs-disk-warning { color: @fs_ink; font-weight: 600; }
 .fs-job { background: @fs_raise; border-top: 1px solid @fs_line; padding: 6px 12px; }
 .fs-toast { background: @fs_raise; color: @fs_ink; border: 1px solid @fs_line_float; border-radius: 4px; padding: 8px 12px; }
 .fs-change-panel { background: @fs_bg_2; border-left: 1px solid @fs_line; }
@@ -768,11 +786,13 @@ class MainWindow::Impl : public sigc::trackable {
         if (trash_restore_check_) {
             trash_restore_check_->cancel();
         }
-        searcher_.reset();
         watcher_events_.disconnect();
         watcher_state_.disconnect();
         watcher_.reset();
         queue_.shutdown();
+        searcher_.reset();
+        disk_view_->close();
+        disk_analyzer_.reset();
         panel_->shutdown();
         if (history_) {
             history_->shutdown();
@@ -998,6 +1018,15 @@ class MainWindow::Impl : public sigc::trackable {
         set_accessible(*panel_toggle_, "변경 내용 패널");
         panel_toggle_->set_active(panel_visible);
         header_->pack_end(*panel_toggle_);
+        auto *main_menu_button = Gtk::make_managed<Gtk::MenuButton>();
+        main_menu_button->set_image_from_icon_name("open-menu-symbolic");
+        set_accessible(*main_menu_button, "메인 메뉴");
+        auto *main_menu = Gtk::make_managed<Gtk::Menu>();
+        add_class(*main_menu, "fs-file-menu");
+        append_menu_action(*main_menu, "디스크 사용량", sigc::mem_fun(*this, &Impl::open_disk));
+        main_menu->show_all();
+        main_menu_button->set_popup(*main_menu);
+        header_->pack_end(*main_menu_button);
 
         content_ = Gtk::make_managed<Gtk::Paned>(Gtk::ORIENTATION_HORIZONTAL);
         root_->pack_start(*content_, true, true);
@@ -1084,10 +1113,18 @@ class MainWindow::Impl : public sigc::trackable {
         auto *scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
         scroll->add(*tree);
         sidebar_->pack_start(*scroll, true, true);
+        auto *system = Gtk::make_managed<Gtk::Label>("시스템");
+        system->set_xalign(0.0F);
+        add_class(*system, "fs-sidebar-title");
+        sidebar_->pack_start(*system, false, false);
         trash_button_ = Gtk::make_managed<Gtk::Button>("휴지통");
         trash_button_->set_relief(Gtk::RELIEF_NONE);
         trash_button_->signal_clicked().connect(sigc::mem_fun(*this, &Impl::open_trash));
         sidebar_->pack_start(*trash_button_, false, false);
+        auto *disk_button = Gtk::make_managed<Gtk::Button>("디스크 사용량");
+        disk_button->set_relief(Gtk::RELIEF_NONE);
+        disk_button->signal_clicked().connect(sigc::mem_fun(*this, &Impl::open_disk));
+        sidebar_->pack_start(*disk_button, false, false);
         content_->add1(*sidebar_);
     }
 
@@ -1208,6 +1245,10 @@ class MainWindow::Impl : public sigc::trackable {
         center_->add(*folder_page_, "folders");
         build_results();
         build_trash();
+        disk_view_ = Gtk::make_managed<DiskView>(
+            *disk_analyzer_, [this] { leave_results(true); },
+            sigc::mem_fun(*this, &Impl::open_disk_item));
+        center_->add(*disk_view_, "disk");
         work->pack_start(*center_, true, true);
         panel_ = Gtk::make_managed<ChangePanel>(
             queue_,
@@ -1623,8 +1664,12 @@ class MainWindow::Impl : public sigc::trackable {
     }
 
     bool leave_results(bool focus = false) {
-        if (center_->get_visible_child_name() == "folders") {
+        const auto page = center_->get_visible_child_name();
+        if (page == "folders") {
             return false;
+        }
+        if (page == "disk") {
+            disk_view_->close();
         }
         search_timer_.disconnect();
         if (search_id_ != 0) {
@@ -1672,6 +1717,9 @@ class MainWindow::Impl : public sigc::trackable {
         }
         if (search_id_ != 0) {
             searcher_->cancel(std::exchange(search_id_, 0));
+        }
+        if (center_->get_visible_child_name() == "disk") {
+            disk_view_->close();
         }
         close_address();
         location_->set_visible_child("crumbs");
@@ -1944,6 +1992,32 @@ class MainWindow::Impl : public sigc::trackable {
     }
 
     bool in_trash() const { return center_->get_visible_child_name() == "trash"; }
+
+    void open_disk() {
+        auto *tab = current_tab();
+        if (!tab || tab->pending_history || center_->get_visible_child_name() == "disk") {
+            return;
+        }
+        leave_results();
+        close_address();
+        center_->set_visible_child("disk");
+        panel_->set_target({});
+        disk_view_->open(tab->history.current());
+    }
+
+    void open_disk_item(const std::string &path, bool select) {
+        auto *tab = current_tab();
+        if (!tab) {
+            return;
+        }
+        if (select && Glib::path_get_basename(path).front() == '.') {
+            tab->show_hidden = true;
+        }
+        navigate(select ? Glib::path_get_dirname(path) : path, true);
+        if (select && path != "/") {
+            tab->pending_selection = path;
+        }
+    }
 
     void build_trash_filters(Gtk::Box &bar) {
         trash_text_filter_ = Gtk::make_managed<Gtk::SearchEntry>();
@@ -2769,8 +2843,14 @@ class MainWindow::Impl : public sigc::trackable {
 
         status_ = Gtk::make_managed<Gtk::Label>("0개 항목");
         status_->set_xalign(0.0F);
-        add_class(*status_, "fs-status");
-        root_->pack_start(*status_, false, false);
+        auto *bar = Gtk::make_managed<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 8);
+        add_class(*bar, "fs-status");
+        disk_free_ = Gtk::make_managed<Gtk::Button>("디스크 사용 가능 —");
+        disk_free_->set_tooltip_text("디스크 사용량");
+        disk_free_->signal_clicked().connect(sigc::mem_fun(*this, &Impl::open_disk));
+        bar->pack_start(*status_, false, false);
+        bar->pack_start(*disk_free_, false, false);
+        root_->pack_start(*bar, false, false);
     }
 
     void connect_models() {
@@ -2851,6 +2931,7 @@ class MainWindow::Impl : public sigc::trackable {
         tab->selection_changed =
             tab->tree->get_selection()->signal_changed().connect([this, current = tab.get()] {
                 if (current && current_tab() == current) {
+                    current->scroll_restore.disconnect();
                     update_status();
                     update_panel_target(*current);
                 }
@@ -3217,26 +3298,27 @@ class MainWindow::Impl : public sigc::trackable {
             tab->history = std::move(*tab->pending_history);
             tab->pending_history.reset();
         }
-        const auto selection = tab->tree->get_selection();
         const auto adjustment = tab->tree->get_vadjustment();
         const double scroll_offset = adjustment->get_value();
-        std::string cursor_file;
-        Gtk::TreeViewColumn *cursor_column = nullptr;
-        std::vector<std::string> selected;
         if (background) {
-            Gtk::TreeModel::Path cursor_path;
-            tab->tree->get_cursor(cursor_path, cursor_column);
-            if (!cursor_path.empty()) {
-                cursor_file = (*tab->model->get_iter(cursor_path))[file_columns_.path];
-            }
-            for (const auto &path : selection->get_selected_rows()) {
-                const auto entry = tab->model->get_iter(path);
-                selected.push_back((*entry)[file_columns_.path]);
-            }
             tab->selection_changed.block();
+            std::unordered_set<std::string> present;
+            present.reserve(result.value().size());
+            for (const auto &entry : result.value()) {
+                present.insert(core::path_join(tab->history.current(), entry.name));
+            }
+            for (auto iter = tab->rows.begin(); iter != tab->rows.end();) {
+                if (present.count(iter->first) == 0U) {
+                    tab->model->erase(iter->second);
+                    iter = tab->rows.erase(iter);
+                } else {
+                    ++iter;
+                }
+            }
+        } else {
+            tab->rows.clear();
+            tab->model->clear();
         }
-        tab->rows.clear();
-        tab->model->clear();
         auto entries = std::move(result.value());
         const auto filename_key = [](const std::string &name) {
             const auto folded = Glib::ustring(display_path(name)).casefold();
@@ -3252,38 +3334,42 @@ class MainWindow::Impl : public sigc::trackable {
                       const int order = filename_key(left.name).compare(filename_key(right.name));
                       return order == 0 ? left.name < right.name : order < 0;
                   });
+        // Keep surviving rows so GTK retains selection, cursor, and accessible cells.
+        auto next = tab->model->children().begin();
+        const auto end = tab->model->children().end();
         for (const auto &entry : entries) {
-            append_entry(*tab, entry);
-        }
-        if (const auto cursor = tab->rows.find(cursor_file); cursor != tab->rows.end()) {
-            const auto path = tab->model->get_path(cursor->second);
-            if (cursor_column) {
-                tab->tree->set_cursor(path, *cursor_column);
+            const auto path = core::path_join(tab->history.current(), entry.name);
+            if (const auto existing = tab->rows.find(path); existing != tab->rows.end()) {
+                if (existing->second == next) {
+                    ++next;
+                } else {
+                    tab->model->move(existing->second, next);
+                }
+                populate_entry(*existing->second, entry);
             } else {
-                tab->tree->set_cursor(path);
-            }
-            selection->unselect_all();
-        }
-        for (const auto &path : selected) {
-            const auto entry = tab->rows.find(path);
-            if (entry != tab->rows.end()) {
-                selection->select(entry->second);
+                const auto iter = next == end ? tab->model->append() : tab->model->insert(next);
+                (*iter)[file_columns_.name] = display_path(entry.name);
+                (*iter)[file_columns_.path] = path;
+                tab->rows.emplace(path, iter);
+                populate_entry(*iter, entry);
             }
         }
         if (background) {
             tab->selection_changed.unblock();
-            if (current_tab() == tab &&
-                static_cast<std::size_t>(selection->count_selected_rows()) != selected.size()) {
+            if (current_tab() == tab) {
                 update_panel_target(*tab);
             }
         }
         tab->state->set_visible_child(entries.empty() ? "empty" : "list");
         if (background && !entries.empty() && !tab->pending_selection && !tab->pending_change) {
-            // GTK recomputes the adjustment bounds after the model changes.
-            tab->scroll_restore = Glib::signal_idle().connect([adjustment, scroll_offset] {
-                adjustment->set_value(scroll_offset);
-                return false;
-            });
+            // shortcut: GTK may validate inserted rows across frames, use a layout completion
+            // notification if GTK exposes one.
+            tab->scroll_restore = Glib::signal_timeout().connect(
+                [adjustment, scroll_offset] {
+                    adjustment->set_value(scroll_offset);
+                    return false;
+                },
+                75, Glib::PRIORITY_DEFAULT_IDLE);
         }
         if (tab->pending_selection) {
             if (select_file(*tab, *tab->pending_selection) && current_tab() == tab &&
@@ -3308,29 +3394,44 @@ class MainWindow::Impl : public sigc::trackable {
         }
     }
 
-    void append_entry(Tab &tab, const core::Entry &entry) {
-        const auto iter = tab.model->append();
-        const auto &row = *iter;
-        row[file_columns_.name] = display_path(entry.name);
-        const auto path = core::path_join(tab.history.current(), entry.name);
-        row[file_columns_.path] = path;
-        tab.rows.emplace(path, iter);
-        row[file_columns_.size] =
+    void populate_entry(const Gtk::TreeModel::Row &row, const core::Entry &entry) {
+        const Glib::ustring size =
             entry.type == core::FileType::DIRECTORY ? "—" : format_bytes(entry.size);
-        row[file_columns_.delta] = "—";
-        row[file_columns_.event] = "";
-        row[file_columns_.modified] = format_time(entry.mtime_ns / 1000, false);
+        const Glib::ustring modified = format_time(entry.mtime_ns / 1000, false);
         std::ostringstream mode;
         mode << std::oct << std::setw(4) << std::setfill('0') << (entry.mode & 07777U);
-        row[file_columns_.mode] = mode.str();
-        row[file_columns_.is_dir] = entry.type == core::FileType::DIRECTORY ||
-                                    (entry.type == core::FileType::SYMLINK &&
-                                     entry.target_type == core::FileType::DIRECTORY);
+        const Glib::ustring permissions = mode.str();
+        const bool is_dir = entry.type == core::FileType::DIRECTORY ||
+                            (entry.type == core::FileType::SYMLINK &&
+                             entry.target_type == core::FileType::DIRECTORY);
+        if (row.get_value(file_columns_.size) != size) {
+            row[file_columns_.size] = size;
+        }
+        if (row.get_value(file_columns_.modified) != modified) {
+            row[file_columns_.modified] = modified;
+        }
+        if (row.get_value(file_columns_.mode) != permissions) {
+            row[file_columns_.mode] = permissions;
+        }
+        if (row.get_value(file_columns_.is_dir) != is_dir) {
+            row[file_columns_.is_dir] = is_dir;
+        }
+        if (row.get_value(file_columns_.delta) != "—") {
+            row[file_columns_.delta] = "—";
+        }
+        if (!row.get_value(file_columns_.event).empty() || row.get_value(file_columns_.deleted)) {
+            row[file_columns_.event] = "";
+            row[file_columns_.deleted] = false;
+            row[file_columns_.tick_start] = 0;
+        }
     }
 
     void update_navigation(Tab &tab) {
         if (current_tab() == &tab) {
             set_session_folder(tab.history.current());
+            const auto usage = disk::usage(tab.history.current());
+            disk_free_->set_label("디스크 사용 가능 " +
+                                  (usage.ok() ? format_bytes(usage.value().available_bytes) : "—"));
         }
         back_->set_sensitive(tab.history.can_back());
         forward_->set_sensitive(tab.history.can_forward());
@@ -3530,6 +3631,10 @@ class MainWindow::Impl : public sigc::trackable {
     }
 
     bool on_key(GdkEventKey *event) {
+        if (center_->get_visible_child_name() == "disk" &&
+            location_->get_visible_child_name() != "address" && disk_view_->handle_key(event)) {
+            return true;
+        }
         if (panel_toggle_->get_active() && panel_->text_key(event)) {
             return true;
         }
@@ -4992,6 +5097,9 @@ class MainWindow::Impl : public sigc::trackable {
     Gtk::TreeView *log_tree_ = nullptr;
     CandleChart *chart_ = nullptr;
     Gtk::Label *status_ = nullptr;
+    Gtk::Button *disk_free_ = nullptr;
+    std::unique_ptr<disk::Analyzer> disk_analyzer_ = std::make_unique<disk::Analyzer>();
+    DiskView *disk_view_ = nullptr;
     Gtk::Revealer *overflow_ = nullptr;
     Gtk::Label *overflow_label_ = nullptr;
     Gtk::Revealer *toast_ = nullptr;
