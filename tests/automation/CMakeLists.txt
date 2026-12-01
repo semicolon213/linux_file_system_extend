@@ -1,0 +1,5 @@
+add_executable(test_automation test_automation.cpp)
+target_link_libraries(test_automation PRIVATE filescope_automation filescope_test_support)
+filescope_configure_target(test_automation)
+filescope_add_test(automation test_automation)
+set_tests_properties(automation PROPERTIES LABELS unit)
