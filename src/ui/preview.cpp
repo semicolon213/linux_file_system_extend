@@ -878,7 +878,7 @@ class Preview::Impl final {
 #endif
 
 #if FILESCOPE_HAVE_POPPLER
-    enum class PdfFocus { NONE, WELL, PREVIOUS, NEXT };
+    enum class PdfFocus : std::uint8_t { NONE, WELL, PREVIOUS, NEXT };
 
     void show_pdf_loading() {
         reset_body();
