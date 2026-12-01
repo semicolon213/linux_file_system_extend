@@ -142,8 +142,9 @@ class OrganizeDialog final : public Gtk::Dialog {
   public:
     OrganizeDialog(Gtk::Window &parent, const std::string &folder)
         : Gtk::Dialog("정리 규칙 · " + display_path(Glib::path_get_basename(folder)), parent,
-                      Gtk::DIALOG_MODAL | Gtk::DIALOG_USE_HEADER_BAR),
+                      Gtk::DIALOG_USE_HEADER_BAR),
           folder_(folder) {
+        set_modal(true);
         set_default_size(640, 520);
         build();
         reset_rules();

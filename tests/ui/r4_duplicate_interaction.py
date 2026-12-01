@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 
-from history_interaction import focused, label
+from history_interaction import focused, label, label_has
 from interaction import (click, close, descendants, find, focus_window, key, named, replace_text,
                          row, run, showing, wait)
 from r2_interaction import navigate
@@ -31,6 +31,7 @@ def expand(app):
     click(group)
     key("Return")
     wait("three expanded duplicate files", lambda: table.get_table_iface().get_n_rows() == 4)
+    assert all(row(table, f"{name} 고르기") for name in ("a.bin", "b.bin", "c.bin"))
     return table
 
 
@@ -92,6 +93,8 @@ def exercise(app, folder, large):
     navigate(app, large)
     open_duplicates(app)
     start(app)
+    wait("duplicate stage is visible", lambda: any(
+        label_has(app, stage) for stage in ("1/3 크기 모으는 중", "2/3 앞부분 비교", "3/3 전체 비교")))
     find(app, "취소 Esc", Atspi.Role.PUSH_BUTTON)
     key("Escape")
     label(app, "중복 찾기를 취소했습니다")

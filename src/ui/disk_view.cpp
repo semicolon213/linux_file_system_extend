@@ -1314,6 +1314,8 @@ class DiskView::Impl : public sigc::trackable {
                 duplicate_tree_->expand_row(path, false);
             }
         });
+        duplicate_tree_->signal_row_expanded().connect(
+            sigc::mem_fun(*this, &Impl::name_duplicate_selectors));
         duplicate_tree_->signal_key_press_event().connect(
             [this](GdkEventKey *event) {
                 if (event->keyval != GDK_KEY_space) {
@@ -1332,6 +1334,25 @@ class DiskView::Impl : public sigc::trackable {
         hideable(*duplicate_result_);
         duplicate_result_->set_focus_chain({&results, actions, duplicate_confirm_});
         results_->add(*page, "duplicates", "중복");
+    }
+
+    void name_duplicate_selectors(const Gtk::TreeModel::iterator &group,
+                                  const Gtk::TreeModel::Path &path) {
+        auto *table = ATK_TABLE(duplicate_tree_->get_accessible()->gobj());
+        int index = path[0] + 1;
+        for (auto sibling = duplicate_store_->children().begin(); sibling != group; ++sibling) {
+            if (duplicate_tree_->row_expanded(duplicate_store_->get_path(sibling))) {
+                index += static_cast<int>(sibling->children().size());
+            }
+        }
+        for (const auto &file : group->children()) {
+            const std::unique_ptr<AtkObject, decltype(&g_object_unref)> cell(
+                atk_table_ref_at(table, index++, 0), g_object_unref);
+            if (cell) {
+                const auto name = file.get_value(columns_.name) + " 고르기";
+                atk_object_set_name(cell.get(), name.c_str());
+            }
+        }
     }
 
     void build_duplicate_confirmation() {
@@ -1387,7 +1408,7 @@ class DiskView::Impl : public sigc::trackable {
         const auto text = duplicate_minimum_->get_text().raw();
         std::uint64_t size = 0;
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), size);
-        const auto factor = std::array<std::uint64_t, 3>{1, 1024, 1024 * 1024}.at(
+        const auto factor = std::array<std::uint64_t, 3>{1, 1024, std::uint64_t{1024} * 1024}.at(
             static_cast<std::size_t>(duplicate_unit_->get_active_row_number()));
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || size == 0 ||
             size > std::numeric_limits<std::uint64_t>::max() / factor) {
@@ -1503,6 +1524,7 @@ class DiskView::Impl : public sigc::trackable {
             for (const auto &path : group.paths) {
                 const auto row = *duplicate_store_->append(parent->children());
                 fill_path(row, path, "text-x-generic-symbolic");
+                row[columns_.location] = Glib::path_get_dirname(row.get_value(columns_.location));
                 const auto date = dates.find(path);
                 row[columns_.date] = date == dates.end() ? "—" : format_time(date->second, false);
                 row[columns_.file] = true;
@@ -1577,7 +1599,7 @@ class DiskView::Impl : public sigc::trackable {
         hide_duplicate_confirmation();
         const auto result = trash_(duplicate_selected_);
         if (result) {
-            duplicate_job_ = result.value();
+            duplicate_job_ = result;
             update_duplicate_selection();
         }
         duplicate_tree_->grab_focus();

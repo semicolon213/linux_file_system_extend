@@ -75,6 +75,9 @@ def exercise(app, folder):
     assert (folder / "Documents" / "c (1).pdf").read_text() == "source"
     assert (folder / ".hidden.png").exists()
     assert (folder / "unmatched").exists()
+    vanished = folder / "vanished.zip"
+    vanished.write_text("source")
+    (folder / "remaining.png").write_text("source")
     focus_window(frame)
 
     dialog = menu(app, folder, blank=True)
@@ -84,7 +87,14 @@ def exercise(app, folder):
     wait("rule added for this run", lambda: len(fields(dialog, "규칙 이름")) == 5)
     key("Delete")
     wait("Delete removes the focused rule", lambda: len(fields(dialog, "규칙 이름")) == 4)
-    click(find(dialog, "취소", Atspi.Role.PUSH_BUTTON))
+    preview = find(dialog, "미리보기", Atspi.Role.PUSH_BUTTON)
+    wait("restored rules allow preview", lambda: sensitive(preview))
+    click(preview)
+    label(dialog, "옮길 파일 2")
+    vanished.unlink()
+    click(find(dialog, "2개 옮기기", Atspi.Role.PUSH_BUTTON))
+    label(app, "일부 정리 규칙을 실행할 수 없습니다")
+    wait("another destination still moves", lambda: (folder / "Images/remaining.png").is_file())
     close(app)
 
 

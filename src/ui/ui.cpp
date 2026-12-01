@@ -2355,20 +2355,36 @@ class MainWindow::Impl : public sigc::trackable {
         if (!tab || tab->pending_history || shutdown_) {
             return;
         }
-        const auto request = preview_organize(window_, tab->history.current());
+        auto request = preview_organize(window_, tab->history.current());
         if (!request || shutdown_) {
             return;
         }
-        const auto jobs = automation::apply(queue_, request->plan, request->policy);
-        if (!jobs) {
-            show_band("⚠ 정리 규칙을 실행할 수 없습니다 · " + display_path(jobs.error().message),
-                      false);
-        } else if (jobs.value().empty()) {
-            show_band("⚠ 옮길 수 있는 파일이 없습니다", false);
-        } else {
+        // Register each destination's jobs before a later destination can fail submission.
+        std::map<std::string, automation::Plan> destinations;
+        for (const auto &path : request->plan.create_dirs) {
+            destinations[path].create_dirs.push_back(path);
+        }
+        for (auto &move : request->plan.moves) {
+            destinations[move.target_dir].moves.push_back(std::move(move));
+        }
+        std::optional<core::Error> error;
+        bool submitted = false;
+        for (const auto &[path, plan] : destinations) {
+            const auto jobs = automation::apply(queue_, plan, request->policy);
+            if (!jobs) {
+                error = jobs.error();
+                continue;
+            }
             for (const auto id : jobs.value()) {
                 handle_job_submit(id, "정리 규칙으로 이동");
+                submitted = true;
             }
+        }
+        if (error) {
+            show_band("⚠ 일부 정리 규칙을 실행할 수 없습니다 · " + display_path(error->message),
+                      false);
+        } else if (!submitted) {
+            show_band("⚠ 옮길 수 있는 파일이 없습니다", false);
         }
     }
 
