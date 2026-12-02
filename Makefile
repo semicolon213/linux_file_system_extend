@@ -56,3 +56,5 @@ minimal:
 	$(MAKE) architecture
 	FILESCOPE_SCREENSHOT_DIR="$(CURDIR)/build/minimal/ui-screenshots" \
 		./scripts/e2e-smoke.sh ./build/minimal/filescope
+	bash tests/ui/run.sh build/minimal/filescope r4-preview
+	bash tests/ui/run.sh build/minimal/filescope r4-terminal
