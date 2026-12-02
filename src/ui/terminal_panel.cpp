@@ -17,7 +17,15 @@ namespace {
 constexpr int kMaxTabs = 8;
 
 std::string local_directory(VteTerminal *terminal) {
+#if VTE_CHECK_VERSION(0, 78, 0)
+    // The variant preserves the OSC 7 URI text, including dot segments.
+    std::unique_ptr<GVariant, decltype(&g_variant_unref)> termprop(
+        vte_terminal_ref_termprop_variant_by_id(terminal, VTE_PROPERTY_ID_CURRENT_DIRECTORY_URI),
+        g_variant_unref);
+    const char *uri = termprop ? g_variant_get_string(termprop.get(), nullptr) : nullptr;
+#else
     const char *uri = vte_terminal_get_current_directory_uri(terminal);
+#endif
     if (!uri) {
         return {};
     }
@@ -120,16 +128,21 @@ class TerminalPanel::Tab : public Gtk::Box {
         widget->get_accessible()->set_name("터미널: " + Glib::filename_display_name(folder_));
         widget->signal_key_press_event().connect(
             [this](GdkEventKey *event) { return panel_.terminal_key(*this, event); }, false);
-        g_signal_connect(terminal, "current-directory-uri-changed",
-                         G_CALLBACK(+[](VteTerminal *vte, gpointer data) {
-                             auto &tab = *static_cast<Tab *>(data);
-                             tab.reported_folder = local_directory(vte);
-                             tab.panel_.refresh_header();
-                             if (tab.follow) {
-                                 tab.panel_.go_to(tab);
-                             }
-                         }),
-                         this);
+#if VTE_CHECK_VERSION(0, 78, 0)
+        const auto *directory_signal = "termprop-changed::" VTE_TERMPROP_CURRENT_DIRECTORY_URI;
+        auto directory_changed = +[](VteTerminal *vte, const char *, gpointer data) {
+#else
+        const auto *directory_signal = "current-directory-uri-changed";
+        auto directory_changed = +[](VteTerminal *vte, gpointer data) {
+#endif
+            auto &tab = *static_cast<Tab *>(data);
+            tab.reported_folder = local_directory(vte);
+            tab.panel_.refresh_header();
+            if (tab.follow) {
+                tab.panel_.go_to(tab);
+            }
+        };
+        g_signal_connect(terminal, directory_signal, G_CALLBACK(directory_changed), this);
         g_signal_connect(terminal, "child-exited",
                          G_CALLBACK(+[](VteTerminal *, int status, gpointer data) {
                              const auto code = std::to_string(

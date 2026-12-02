@@ -45,7 +45,8 @@ filescope_optional_dependency(POPPLER poppler-glib)
 filescope_optional_dependency(VTE vte-2.91)
 
 function(filescope_configure_target target)
-  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror
+    -Wno-error=deprecated-declarations)
   if(FILESCOPE_SANITIZER)
     target_compile_options(${target} PRIVATE -fsanitize=${FILESCOPE_SANITIZER} -fno-omit-frame-pointer)
     target_link_options(${target} PRIVATE -fsanitize=${FILESCOPE_SANITIZER} -fno-omit-frame-pointer)
