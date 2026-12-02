@@ -928,8 +928,12 @@ class Store::Impl {
                 history.deleted_at_us = statement.integer(0);
             }
         }
-        const auto paths =
-            latest_only ? std::vector<HistoryPath>{{path, std::nullopt}} : history_paths(path);
+        std::vector<HistoryPath> paths;
+        if (latest_only) {
+            paths.push_back(HistoryPath{path, std::nullopt});
+        } else {
+            paths = history_paths(path);
+        }
         for (const auto &step : paths) {
             if (step.before) {
                 history.previous_paths.push_back(step.path);
@@ -995,9 +999,12 @@ class Store::Impl {
         }
         const auto path = core::canonicalize(query.path);
         const auto [start, end] = prefix_range(path);
-        const auto paths = !query.subtree && query.follow_renames
-                               ? history_paths(path)
-                               : std::vector<HistoryPath>{{path, std::nullopt}};
+        std::vector<HistoryPath> paths;
+        if (!query.subtree && query.follow_renames) {
+            paths = history_paths(path);
+        } else {
+            paths.push_back(HistoryPath{path, std::nullopt});
+        }
         std::string text = "WITH scope(path,before_us) AS (VALUES ";
         for (std::size_t index = 0; index < paths.size(); ++index) {
             if (index != 0) {
