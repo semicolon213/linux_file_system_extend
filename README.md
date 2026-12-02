@@ -2,7 +2,7 @@
 
 터미널이나 IDE에서 바뀐 파일을 새로고침 없이 바로 보여 주고, 바뀌기 전 버전으로 되돌릴 수 있는 Linux 파일 탐색기입니다. Ubuntu LTS에서 돌아가는 네이티브 GTK3 앱으로, C++17과 gtkmm-3.0으로 만들었습니다.
 
-**진행 상태:** R2(이력·검색·미리보기·휴지통) 구현과 독립 QA를 마쳤고, 실제 Ubuntu 수동 점검 1차에서 나온 결함까지 고쳤습니다. 남은 수동 점검 몇 항목을 확인하면 R2를 승인합니다.
+**진행 상태:** R0~R4를 모두 구현했고 릴리스마다 독립 QA를 통과했습니다(R4 QA PASS, 2026-12-02). 실제 Ubuntu 데스크톱 수동 점검과 화면 캡처가 남았습니다.
 
 [![C++](https://img.shields.io/badge/C++-17-00599C?logo=cplusplus)](https://isocpp.org/)
 [![GTK](https://img.shields.io/badge/GTK-3%20%2F%20gtkmm--3.0-7FE719?logo=gtk)](https://www.gtkmm.org/)
@@ -27,6 +27,11 @@ FileScope는 리눅스 커널의 inotify로 외부 변경을 받아 목록과 �
 - **되돌리기와 삭제 복구:** 고른 버전으로 되돌리기(확인 필요), 지워진 파일을 이력에서 원래 자리로 복원합니다.
 - **트레이와 요약 창:** 창을 닫아도 감시를 이어 가고, 트레이 메뉴에서 요약 창 열기, 일시 정지, 종료를 합니다.
 - **검색·휴지통·미리보기:** 이름 검색(링크 루프, 마운트 경계 처리), 시스템 휴지통 복원·비우기, 텍스트 미리보기와 편집(외부 수정 충돌 감지).
+- **검색 확장과 색인(R3·R4):** 내용·정규식·glob·크기·날짜 조건, 입력 중 실시간 검색, SQLite FTS5 색인으로 10만 파일에서 이름 검색 약 17ms.
+- **이력 확장(R3·R4):** 이름이 바뀌어도 이어지는 이력, 폴더 타임라인, 체크포인트, 바이너리 비교, 폴더 스냅샷과 복원.
+- **휴지통 확장(R3·R4):** 다른 위치로 복원과 충돌 처리, 삭제 시각 정렬, 자동 정리·용량 제한(기본 꺼짐), 보호 항목.
+- **디스크(R3·R4):** 사용량, 폴더 집계와 트리맵, 큰 항목·빈 파일·깨진 링크, 파티션 목록, 중복 파일 찾기.
+- **미리보기와 개발 도구(R3·R4):** 이미지·CSV·HEX, Quick Look(Space), 압축 파일 탐색, docx·odt 비교, 코드 강조, PDF, Git 상태·브랜치·로그, 내장 터미널, 확장자 기반 정리 규칙. 압축·코드 강조·PDF·터미널은 선택 패키지이며, 없으면 빌드에서 빠지고 화면에서 숨겨집니다.
 
 ## 화면
 
@@ -102,21 +107,21 @@ GCC 15와 libayatana-appindicator3 0.5.94가 들어간 새 Ubuntu에서는 트�
 ## 개발 방식
 
 - **역할을 나눠 진행합니다.** Claude가 Coordinator로 요구사항을 작업 단위로 나누고 계약 문서를 관리하며, 구현은 Codex가 맡습니다. Coordinator는 보고가 아니라 실제 diff와 게이트 종료 코드로 판단합니다. [WORKFLOW](harness/WORKFLOW.md)
-- **릴리스 단위로 독립 QA를 받습니다.** 구현 대화와 분리된 세션이 요구사항과 실제 diff를 기준으로 검증하고 PASS·FAIL·BLOCKED로 판정합니다. [R1 QA](docs/qa/r1-qa-report.md), [R2 QA](docs/qa/r2-qa-report.md)
+- **릴리스 단위로 독립 QA를 받습니다.** 구현 대화와 분리된 세션이 요구사항과 실제 diff를 기준으로 검증하고 PASS·FAIL·BLOCKED로 판정합니다. [R1 QA](docs/qa/r1-qa-report.md), [R2 QA](docs/qa/r2-qa-report.md), R3·R4 QA 결과는 [PROGRESS](harness/PROGRESS.md)
 - **작업 상태와 결정은 문서로 남깁니다.** 작업 지시와 수용 조건은 [TASKS](harness/TASKS.md), 진행 기록과 사용자 결정은 [PROGRESS](harness/PROGRESS.md)에 있습니다.
 
 ## 테스트
 
-아래는 R2 묶음 QA(2026-11-26, WSL Ubuntu 24.04, GCC 13.3) 결과입니다.
+아래는 R4 묶음 QA(2026-12-02, WSL Ubuntu 24.04, GCC 13.3) 결과입니다.
 
 | 검사 | 결과 |
 |---|---|
-| `make verify` (Debug·ASan·UBSan·TSan 빌드, 포맷, lint, 아키텍처, e2e) | 프리셋별 27/27 통과 |
-| `make integration` | 6/6 통과 |
-| `make stress` | 10,000건 / 10초(999건/초), 누락 없음. 이력 일괄 커밋 P95 5.4ms |
-| `make benchmark` | 10만 파일 등록 0.25초. 이력 기준 스냅샷 2만 파일 34초, 그동안 조회 P95 4ms |
-| `make ui-interaction` | Xvfb UI 자동화 20묶음 통과 |
-| `make tsan` 10회 반복 | 10/10 통과 |
+| `make lint` · `make verify` 구성(Debug·ASan·UBSan·TSan, 포맷, 아키텍처, e2e) | 모두 통과 |
+| `make minimal` (선택 패키지 없이 빌드) | 44/44 통과, 압축·코드 강조·PDF·터미널 화면 숨김 확인 |
+| `make integration` / `make stress` | 12/12, 5/5 통과 |
+| `make benchmark` | 색인 10만 파일 첫 색인 2.0초·이름 질의 17ms, 스냅샷 2만 파일 생성 0.8초, 중복 찾기 1만 파일 0.27초 |
+| `make ui-interaction` | Xvfb UI 자동화 3회 연속 통과(PASS 45줄) |
+| TSan 5회 반복 | 5/5 통과 |
 
 실제 Ubuntu 데스크톱이 필요한 항목(GNOME 트레이, 한국어 글꼴, 실제 편집기 저장, 화면 읽기)은 [R2 QA 보고서](docs/qa/r2-qa-report.md) 끝의 수동 점검 체크리스트로 확인합니다. 게이트 정의는 [TESTING](docs/TESTING.md)에 있습니다.
 
@@ -126,6 +131,8 @@ Ubuntu 22.04 이상, GCC, CMake, Ninja가 필요합니다.
 
 ```bash
 sudo apt install build-essential cmake ninja-build pkg-config libgtk-3-dev libgtkmm-3.0-dev libsqlite3-dev libayatana-appindicator3-dev xvfb clang-format clang-tidy
+# 선택 기능(압축·코드 강조·PDF·터미널)
+sudo apt install libarchive-dev libgtksourceview-4-dev libpoppler-glib-dev libvte-2.91-dev
 git clone https://github.com/semicolon213/linux_file_system_extend.git
 cd linux_file_system_extend
 make build
@@ -141,15 +148,16 @@ make build
 | `make stress` / `make benchmark` | 이벤트 부하, 대용량 폴더 성능 측정 |
 | `make ui-interaction` | Xvfb에서 UI 자동화 테스트 |
 | `make asan` / `make ubsan` / `make tsan` | 메모리·정의되지 않은 동작·스레드 경쟁 검사 |
+| `make minimal` | 선택 패키지 없이 빌드·테스트 |
 
 - 의존성과 코딩 규칙: [ENGINEERING](docs/ENGINEERING.md)
 - 트레이 아이콘은 GNOME에서 AppIndicator 확장(`ubuntu-appindicators@ubuntu.com`)이 켜져 있어야 보입니다. 꺼져 있으면 창을 닫을 때 앱이 종료됩니다.
 
 ## 아쉬운 점과 앞으로 할 것
 
-- **수동 점검 마무리가 남았습니다.** 1차 점검 결함(복사 취소, 덮어쓰기 확인, 휴지통 실패 표시, 목록 자동 갱신, 감시 해제)은 고쳤고, 실제 Ubuntu에서 다시 확인하는 단계입니다.
-- **기준 스냅샷이 일부 오류에서 조용히 멈춥니다.** 권한 오류가 아닌 읽기 오류에서 스냅샷이 알림 없이 끝납니다. 데이터 손실은 없어 R3로 미뤘습니다.
-- **R3 범위는 아직 정하지 않았습니다.** 후보는 디스크 사용량, 개발 도구 연동, 자동화, 백업과 docx·odt 내부 비교입니다. [PRD §3](docs/PRD.md)
+- **실제 데스크톱 수동 점검이 남았습니다.** 자동 게이트는 Xvfb에서 돌기 때문에 GNOME 트레이, 한국어 글꼴, 화면 읽기, 실제 편집기 연동은 Ubuntu에서 직접 확인해야 합니다.
+- **알려진 외부 라이브러리 경고:** libayatana-appindicator3의 96바이트 누수와 GUI TSan 실행 시 GLib·Pango·Cairo 내부 보고가 있습니다. FileScope 코드의 문제는 아닌 것으로 확인했습니다.
+- **미룬 기능:** 백업, 나머지 자동화(트리거·규칙 저장), 동영상·음악 미리보기, 디스크로 압축 풀기. [PRD §3](docs/PRD.md)
 
 ## 문서
 
