@@ -111,6 +111,9 @@ def exercise(app, home, newline_folder, manual, following, available):
          lambda: "remote.invalid" in (value := terminal_text(active))
          and value.rstrip().endswith("filescope>"))
     assert not named(frame, "여기로 이동")
+    via_context = home / "context" / ".." / manual.name
+    report_directory(via_context, "localhost")
+    label(panel, str(via_context))
     report_directory(manual, socket.gethostname())
     label(panel, str(manual))
     breadcrumb = find(frame, "현재 경로")
