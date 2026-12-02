@@ -58,18 +58,18 @@
 | R3-T10 ui 디스크 화면 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T06, R3-T09, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T11 ui 미리보기·개발 도구 화면 | APPROVED (d3c7ed9, R3 QA PASS 2026-12-01) | R3-T07, R3-T08, R3-T10, R3 화면 시안 3c57c9c(2026-11-30 추천안 채택) |
 | R3-T12 libarchive·GtkSourceView (선택) | 대체됨 → R4-B (R4-T10~T12) | - |
-| R4-T00 R4-A 빌드 기반 (automation 모듈, search SQLite 허용) | READY | R4 계약 (2026-12-01) |
-| R4-T01 search 색인·FTS5·이벤트 동기화 | READY (병합은 R4-T00 뒤) | R4 계약 |
-| R4-T02 his 디렉터리 스냅샷·복원 (DB v3) | READY | R4 계약 |
-| R4-T03 trash 자동 정리·용량 제한·보호 | READY | R4 계약 |
-| R4-T04 disk 파티션·중복 | READY | R4 계약 |
-| R4-T05 automation 정리 규칙 | READY (병합은 R4-T00 뒤) | R4 계약 |
-| R4-T06 ui 색인 검색·스냅샷·휴지통 정책 화면 | READY | R4-T01, R4-T02, R4-T03, R3-T11 병합, R4 화면 시안(2026-12-01 추천안 채택, 이 계약 커밋) |
-| R4-T07 ui 파티션·중복·정리 규칙 화면 | READY | R4-T04, R4-T05, R4-T06, R4 화면 시안(2026-12-01 추천안 채택) |
-| R4-T10 R4-B 선택 의존성 빌드 기반 | READY (WSL 패키지 설치 확인 2026-12-01) | 사용자 apt 설치 확인 |
-| R4-T11 arc (libarchive) | READY | R4-T10 |
-| R4-T12 ui 압축 탐색·문서 비교·코드 강조·PDF | READY | R4-T10, R4-T11, R4-T07 |
-| R4-T13 ui 내장 터미널 | READY | R4-T10, R4-T12 |
+| R4-T00 R4-A 빌드 기반 (automation 모듈, search SQLite 허용) | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4 계약 (2026-12-01) |
+| R4-T01 search 색인·FTS5·이벤트 동기화 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4 계약 |
+| R4-T02 his 디렉터리 스냅샷·복원 (DB v3) | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4 계약 |
+| R4-T03 trash 자동 정리·용량 제한·보호 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4 계약 |
+| R4-T04 disk 파티션·중복 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4 계약 |
+| R4-T05 automation 정리 규칙 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4 계약 |
+| R4-T06 ui 색인 검색·스냅샷·휴지통 정책 화면 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4-T01, R4-T02, R4-T03, R3-T11 병합, R4 화면 시안(2026-12-01 추천안 채택, 이 계약 커밋) |
+| R4-T07 ui 파티션·중복·정리 규칙 화면 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4-T04, R4-T05, R4-T06, R4 화면 시안(2026-12-01 추천안 채택) |
+| R4-T10 R4-B 선택 의존성 빌드 기반 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | 사용자 apt 설치 확인 |
+| R4-T11 arc (libarchive) | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4-T10 |
+| R4-T12 ui 압축 탐색·문서 비교·코드 강조·PDF | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4-T10, R4-T11, R4-T07 |
+| R4-T13 ui 내장 터미널 | APPROVED (b78970e, R4 QA PASS 2026-12-02) | R4-T10, R4-T12 |
 
 의존 순서: R0-002 → R1-T01 → {R1-T02, R1-T04, R1-T05, R1-T07 병렬} → R1-T03(T02 필요) → R1-T06. 독립 QA는 R1 전체를 묶어 한 번 한다(R0-002 포함, PROGRESS 미결 사항 E-6).
 
