@@ -127,12 +127,10 @@ GCC 15와 libayatana-appindicator3 0.5.94가 들어간 새 Ubuntu에서는 트�
 
 ## 실행 방법
 
-Ubuntu 22.04 이상, GCC, CMake, Ninja가 필요합니다.
+Ubuntu 22.04 이상이 필요합니다. 첫 줄이 필수·선택 의존성을 한 번에 설치합니다. 뒤쪽 네 개(libarchive, gtksourceview, poppler, vte)는 선택이라 빼도 빌드되며, 빼면 압축·코드 강조·PDF·터미널 기능만 숨겨집니다.
 
 ```bash
-sudo apt install build-essential cmake ninja-build pkg-config libgtk-3-dev libgtkmm-3.0-dev libsqlite3-dev libayatana-appindicator3-dev xvfb clang-format clang-tidy
-# 선택 기능(압축·코드 강조·PDF·터미널)
-sudo apt install libarchive-dev libgtksourceview-4-dev libpoppler-glib-dev libvte-2.91-dev
+sudo apt install -y build-essential cmake ninja-build pkg-config libgtk-3-dev libgtkmm-3.0-dev libsqlite3-dev libayatana-appindicator3-dev xvfb clang-format clang-tidy libarchive-dev libgtksourceview-4-dev libpoppler-glib-dev libvte-2.91-dev
 git clone https://github.com/semicolon213/linux_file_system_extend.git
 cd linux_file_system_extend
 make build
